@@ -1,1 +1,0 @@
-{"version":3,"file":"callback.controller.d.ts","sourceRoot":"","sources":["../../src/callback/callback.controller.ts"],"names":[],"mappings":"AACA,OAAO,EAAE,eAAe,EAAE,MAAM,oBAAoB,CAAC;AACrD,OAAO,EAAE,WAAW,EAAE,MAAM,mBAAmB,CAAC;AAEhD,qBACa,kBAAkB;IACjB,OAAO,CAAC,WAAW;gBAAX,WAAW,EAAE,eAAe;IAG1C,QAAQ,CAAU,QAAQ,EAAE,WAAW,GAAG,OAAO,CAAC,GAAG,CAAC;CAG7D"}

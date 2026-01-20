@@ -1,1 +1,0 @@
-{"version":3,"file":"waitlist.controller.d.ts","sourceRoot":"","sources":["../src/waitlist.controller.ts"],"names":[],"mappings":"AAEA,cAAM,WAAW;IACf,KAAK,EAAG,MAAM,CAAC;IACf,WAAW,EAAG,MAAM,CAAC;IACrB,OAAO,EAAG,MAAM,CAAC;IACjB,QAAQ,EAAG,MAAM,CAAC;IAClB,MAAM,EAAG,MAAM,CAAC;CACjB;AAED,qBACa,kBAAkB;IAEvB,aAAa,CAAS,IAAI,EAAE,WAAW;;;CAK9C"}
