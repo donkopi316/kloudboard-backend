@@ -1,0 +1,1 @@
+{"version":3,"file":"create-meeting.dto.d.ts","sourceRoot":"","sources":["../../../src/meetings/dto/create-meeting.dto.ts"],"names":[],"mappings":"AAEA,qBAAa,gBAAgB;IAE3B,KAAK,EAAG,MAAM,CAAC;IAIf,WAAW,CAAC,EAAE,MAAM,CAAC;IAGrB,YAAY,EAAG,MAAM,CAAC;IAItB,aAAa,CAAC,EAAE,MAAM,CAAC;CACxB"}

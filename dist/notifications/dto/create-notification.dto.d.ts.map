@@ -1,0 +1,1 @@
+{"version":3,"file":"create-notification.dto.d.ts","sourceRoot":"","sources":["../../../src/notifications/dto/create-notification.dto.ts"],"names":[],"mappings":"AAEA,qBAAa,qBAAqB;IAEhC,IAAI,EAAG,MAAM,CAAC;IAGd,KAAK,EAAG,MAAM,CAAC;IAIf,OAAO,CAAC,EAAE,MAAM,CAAC;IAIjB,SAAS,CAAC,EAAE,MAAM,CAAC;CACpB"}

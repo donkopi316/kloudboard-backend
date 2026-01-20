@@ -1,0 +1,353 @@
+import {
+  Controller,
+  Get,
+  Put,
+  Post,
+  Delete,
+  Body,
+  Query,
+  UseGuards,
+  Request,
+  Param,
+  HttpException,
+  HttpStatus,
+} from '@nestjs/common';
+import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
+import { ProjectsService } from './projects.service';
+import { UpdateProjectDto } from './dto/update-project.dto';
+import { AddTeamMemberDto } from './dto/add-team-member.dto';
+import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
+import { InviteTeamMemberDto } from './dto/invite-team-member.dto';
+import { extractAccessToken } from '../common/utils/request.util';
+
+@Controller('api/projects')
+@UseGuards(SupabaseAuthGuard)
+export class ProjectsController {
+  constructor(private projectsService: ProjectsService) {}
+
+  @Get(':projectId/videos/completed')
+  async getCompletedVideos(
+    @Param('projectId') projectId: string,
+    @Query('userId') userId: string,
+    @Request() req: any,
+  ) {
+    try {
+      if (!req.user || !req.user.userId) {
+        throw new HttpException(
+          'User not authenticated',
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+      
+      const accessToken = extractAccessToken(req);
+      const targetUserId = userId || req.user.userId;
+      
+      const result = await this.projectsService.getCompletedVideos(projectId, targetUserId, accessToken || undefined);
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      throw new HttpException(
+        message || 'Failed to fetch completed videos',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Get()
+  async getProjects(@Request() req: any) {
+    try {
+      if (!req.user || !req.user.userId) {
+        throw new HttpException(
+          'User not authenticated',
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+      
+      const accessToken = extractAccessToken(req);
+      if (!accessToken) {
+        throw new HttpException(
+          'No access token provided',
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+      
+      return await this.projectsService.getProjects(req.user.userId, accessToken);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(
+        message || 'Failed to fetch projects',
+        status,
+      );
+    }
+  }
+
+  @Get(':projectId/videos')
+  async getVideos(@Param('projectId') projectId: string, @Request() req: any) {
+    const url = req.url || req.path || '';
+    if (url.includes('/videos/completed')) {
+      throw new HttpException('Route not found', HttpStatus.NOT_FOUND);
+    }
+    try {
+      if (!req.user || !req.user.userId) {
+        throw new HttpException(
+          'User not authenticated',
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+      
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.getVideos(projectId, req.user.userId, accessToken || undefined);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      throw new HttpException(
+        message || 'Failed to fetch videos',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Get(':projectId')
+  async getProject(@Param('projectId') projectId: string, @Request() req: any) {
+    const url = req.url || req.path || '';
+    if (url.includes('/videos/completed')) {
+      throw new HttpException('Route not found', HttpStatus.NOT_FOUND);
+    }
+    
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.getProject(projectId, req.user.userId, accessToken || undefined);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      throw new HttpException(
+        message || 'Failed to fetch project',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Put(':projectId')
+  async updateProject(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() updateProjectDto: UpdateProjectDto,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.updateProject(
+        projectId,
+        req.user.userId,
+        updateProjectDto,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not have access')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      throw new HttpException(
+        message || 'Failed to update project',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Post(':projectId/team-members')
+  async addTeamMember(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() addTeamMemberDto: AddTeamMemberDto,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.addTeamMember(
+        projectId,
+        req.user.userId,
+        addTeamMemberDto,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not have access') || message.includes('admin')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      if (message.includes('already')) {
+        throw new HttpException(message, HttpStatus.BAD_REQUEST);
+      }
+      throw new HttpException(
+        message || 'Failed to add team member',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Put(':projectId/team-members/:memberId/role')
+  async updateMemberRole(
+    @Param('projectId') projectId: string,
+    @Param('memberId') memberId: string,
+    @Request() req: any,
+    @Body() updateMemberRoleDto: UpdateMemberRoleDto,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.updateMemberRole(
+        projectId,
+        req.user.userId,
+        memberId,
+        updateMemberRoleDto,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not have access') || message.includes('admin')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      throw new HttpException(
+        message || 'Failed to update member role',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Get(':projectId/team-with-names')
+  async getTeamWithNames(@Param('projectId') projectId: string, @Request() req: any) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.getTeamWithNames(projectId, req.user.userId, accessToken || undefined);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(
+        message || 'Failed to fetch team with names',
+        status,
+      );
+    }
+  }
+
+  @Get(':projectId/team')
+  async getTeam(@Param('projectId') projectId: string, @Request() req: any) {
+    try {
+      if (!req.user || !req.user.userId) {
+        throw new HttpException(
+          'Authentication required',
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+
+      const accessToken = extractAccessToken(req);
+      const result = await this.projectsService.getTeam(projectId, req.user.userId, accessToken || undefined);
+      
+      return result || { members: [], invitations: [] };
+    } catch (error: any) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
+      
+      return { members: [], invitations: [] };
+    }
+  }
+
+  @Delete(':projectId/team/:memberId')
+  async removeTeamMember(
+    @Param('projectId') projectId: string,
+    @Param('memberId') memberId: string,
+    @Request() req: any,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.removeTeamMember(projectId, memberId, req.user.userId, accessToken || undefined);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(
+        message || 'Failed to remove team member',
+        status,
+      );
+    }
+  }
+
+  @Get(':projectId/permissions')
+  async getPermissions(@Param('projectId') projectId: string, @Request() req: any) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.getPermissions(projectId, req.user.userId, accessToken || undefined);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(
+        message || 'Failed to fetch permissions',
+        status,
+      );
+    }
+  }
+
+  @Post(':projectId/team/invite')
+  async inviteTeamMember(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() inviteTeamMemberDto: InviteTeamMemberDto,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.inviteTeamMember(
+        projectId,
+        req.user.userId,
+        inviteTeamMemberDto,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      console.error('[ProjectsController] inviteTeamMember failed:', error);
+      const message = error instanceof Error ? error.message : '';
+      const status =
+        error instanceof HttpException
+          ? error.getStatus()
+          : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(
+        { error: message || 'Failed to invite team member' },
+        status,
+      );
+    }
+  }
+
+  @Delete(':projectId/invitations/:invitationId')
+  async cancelInvitation(
+    @Param('projectId') projectId: string,
+    @Param('invitationId') invitationId: string,
+    @Request() req: any,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.cancelInvitation(
+        projectId,
+        req.user.userId,
+        invitationId,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status =
+        error instanceof HttpException
+          ? error.getStatus()
+          : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(
+        message || 'Failed to cancel invitation',
+        status,
+      );
+    }
+  }
+}

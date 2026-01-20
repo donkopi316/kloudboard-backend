@@ -1,0 +1,245 @@
+import { Injectable, BadRequestException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import {
+  S3Client,
+  PutObjectCommand,
+  GetObjectCommand,
+  DeleteObjectCommand,
+  HeadObjectCommand,
+} from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+
+export const B2_BUCKETS = {
+  DRIVE_FILES: 'kloudboard-drive-files',
+  CHAT_ATTACHMENTS: 'kloudboard-chat-attachments',
+  USER_AVATARS: 'kloudboard-user-avatars',
+  PROJECT_LOGOS: 'kloudboard-project-logos',
+  DOCUMENT_IMAGES: 'kloudboard-document-images',
+} as const;
+
+export type B2Bucket = (typeof B2_BUCKETS)[keyof typeof B2_BUCKETS];
+
+@Injectable()
+export class B2Service {
+  private s3Client: S3Client;
+  private readonly MAX_FILE_SIZE = 100 * 1024 * 1024;
+
+  private readonly ALLOWED_MIME_TYPES = new Set([
+    'image/jpeg',
+    'image/png',
+    'image/gif',
+    'image/webp',
+    'image/svg+xml',
+    'application/pdf',
+    'text/plain',
+    'text/csv',
+    'text/markdown',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'video/mp4',
+    'video/webm',
+    'video/quicktime',
+    'audio/mpeg',
+    'audio/wav',
+    'audio/ogg',
+  ]);
+
+  constructor(private configService: ConfigService) {
+    const endpoint = this.configService.get<string>('B2_ENDPOINT');
+    const accessKeyId = this.configService.get<string>('B2_APPLICATION_KEY_ID');
+    const secretAccessKey =
+      this.configService.get<string>('B2_APPLICATION_KEY');
+    const region = this.configService.get<string>('B2_REGION');
+
+    if (!endpoint || !accessKeyId || !secretAccessKey) {
+      throw new Error(
+        'Missing B2 configuration. Required: B2_ENDPOINT, B2_APPLICATION_KEY_ID, B2_APPLICATION_KEY',
+      );
+    }
+
+    this.s3Client = new S3Client({
+      endpoint,
+      region: region || 'us-west-004',
+      credentials: {
+        accessKeyId,
+        secretAccessKey,
+      },
+      forcePathStyle: true,
+    });
+  }
+
+
+  async uploadFile(
+    bucket: B2Bucket,
+    key: string,
+    body: Buffer | Uint8Array,
+    contentType: string,
+    options?: {
+      cacheControl?: string;
+      metadata?: Record<string, string>;
+      skipTypeValidation?: boolean;
+    },
+  ): Promise<{ key: string; bucket: B2Bucket; url: string }> {
+    if (key.includes('..') || key.startsWith('/')) {
+      throw new BadRequestException('Invalid file key');
+    }
+
+    if (
+      !options?.skipTypeValidation &&
+      !this.ALLOWED_MIME_TYPES.has(contentType)
+    ) {
+      throw new BadRequestException(`File type not allowed: ${contentType}`);
+    }
+
+    if (body instanceof Buffer && body.length > this.MAX_FILE_SIZE) {
+      throw new BadRequestException('File too large');
+    }
+
+    try {
+      const command = new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        Body: body,
+        ContentType: contentType,
+        CacheControl: options?.cacheControl || 'max-age=31536000',
+        Metadata: options?.metadata,
+      });
+
+      await this.s3Client.send(command);
+
+      const endpoint = this.configService.get<string>('B2_ENDPOINT');
+      const baseUrl = endpoint ? endpoint.replace(/\/$/, '') : '';
+      const url = `${baseUrl}/${bucket}/${key}`;
+
+      return { key, bucket, url };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      throw new BadRequestException(`Failed to upload file: ${message}`);
+    }
+  }
+
+
+  async getSignedDownloadUrl(
+    bucket: B2Bucket,
+    key: string,
+    expiresInSeconds: number = 3600,
+  ): Promise<string> {
+    const safeExpiry = Math.min(expiresInSeconds, 86400);
+
+    if (key.includes('..') || key.startsWith('/')) {
+      throw new BadRequestException('Invalid file key');
+    }
+
+    try {
+      const command = new GetObjectCommand({
+        Bucket: bucket,
+        Key: key,
+      });
+
+      return await getSignedUrl(this.s3Client, command, {
+        expiresIn: safeExpiry,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      throw new BadRequestException(
+        `Failed to generate signed URL: ${message}`,
+      );
+    }
+  }
+
+
+  async getSignedUploadUrl(
+    bucket: B2Bucket,
+    key: string,
+    contentType: string,
+    expiresInSeconds: number = 3600,
+  ): Promise<string> {
+    const safeExpiry = Math.min(expiresInSeconds, 86400);
+
+    if (key.includes('..') || key.startsWith('/')) {
+      throw new BadRequestException('Invalid file key');
+    }
+
+    try {
+      const command = new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        ContentType: contentType,
+      });
+
+      return await getSignedUrl(this.s3Client, command, {
+        expiresIn: safeExpiry,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      throw new BadRequestException(
+        `Failed to generate signed upload URL: ${message}`,
+      );
+    }
+  }
+
+
+  async deleteFile(bucket: B2Bucket, key: string): Promise<void> {
+    if (key.includes('..') || key.startsWith('/')) {
+      throw new BadRequestException('Invalid file key');
+    }
+
+    try {
+      const command = new DeleteObjectCommand({
+        Bucket: bucket,
+        Key: key,
+      });
+
+      await this.s3Client.send(command);
+    } catch (error) {
+    }
+  }
+
+
+  async deleteMultipleFiles(bucket: B2Bucket, keys: string[]): Promise<void> {
+    for (const key of keys) {
+      await this.deleteFile(bucket, key);
+    }
+  }
+
+
+  async fileExists(bucket: B2Bucket, key: string): Promise<boolean> {
+    if (key.includes('..') || key.startsWith('/')) {
+      throw new BadRequestException('Invalid file key');
+    }
+
+    try {
+      const command = new HeadObjectCommand({
+        Bucket: bucket,
+        Key: key,
+      });
+
+      await this.s3Client.send(command);
+      return true;
+    } catch (error) {
+      const isNotFound = error instanceof Error && error.name === 'NotFound';
+      if (isNotFound) {
+        return false;
+      }
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      throw new BadRequestException(
+        `Failed to check file existence: ${message}`,
+      );
+    }
+  }
+
+
+  async fileToBuffer(file: File): Promise<Buffer> {
+    const arrayBuffer = await file.arrayBuffer();
+    return Buffer.from(arrayBuffer);
+  }
+
+
+  getPublicUrl(bucket: B2Bucket, key: string): string {
+    const endpoint = this.configService.get<string>('B2_ENDPOINT');
+    const baseUrl = endpoint ? endpoint.replace(/\/$/, '') : '';
+    return `${baseUrl}/${bucket}/${key}`;
+  }
+}

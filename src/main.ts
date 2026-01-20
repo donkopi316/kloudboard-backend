@@ -1,0 +1,124 @@
+import { NestFactory } from '@nestjs/core';
+import { ValidationPipe } from '@nestjs/common';
+import { AppModule } from './app.module';
+import { SupabaseService } from './supabase/supabase.service';
+import { JwtExceptionFilter } from './common/filters/jwt-exception.filter';
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+
+  const supabaseService = app.get(SupabaseService);
+
+  app.enableCors({
+    origin: process.env.FRONTEND_URL || 'http://localhost:3000',
+    credentials: true,
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    exposedHeaders: ['Authorization'],
+  });
+
+  app.use(async (req: any, res: any, next: any) => {
+    try {
+      const auth = req?.headers?.authorization;
+      
+      if (auth) {
+        const token = auth.replace('Bearer ', '').trim();
+        
+        try {
+          const supabase = await supabaseService.getAuthenticatedClient(token);
+          
+          try {
+            const getUserPromise = supabase.auth.getUser(token);
+            const wrapperTimeout = new Promise<never>((_, reject) => {
+              setTimeout(() => reject(new Error('getUser timeout after 45 seconds')), 45000);
+            });
+            
+            const result = await Promise.race([
+              getUserPromise,
+              wrapperTimeout,
+            ]) as Awaited<ReturnType<typeof supabase.auth.getUser>>;
+            
+            const { data: { user }, error } = result;
+            
+            if (user && !error) {
+              req.user = {
+                ...user,
+                userId: user.id,
+              };
+              
+              try {
+                const { data: betaData } = await supabase
+                  .from('beta_signups')
+                  .select('*')
+                  .eq('email', user?.email)
+                  .maybeSingle();
+                req.betaData = betaData;
+              } catch (betaError) {
+                req.betaData = null;
+              }
+              
+              req.supabase = supabase;
+            } else if (error) {
+              const isNetworkError = 
+                error?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
+                error?.message?.includes('timeout') ||
+                error?.message?.includes('fetch failed');
+              if (!isNetworkError) {
+                console.error('[Auth Middleware] getUser error:', error.message);
+              }
+            }
+          } catch (getUserError: any) {
+            const isNetworkError = 
+              getUserError?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
+              getUserError?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
+              getUserError?.cause?.code === 'EAI_AGAIN' ||
+              getUserError?.cause?.code === 'ENOTFOUND' ||
+              getUserError?.message?.includes('timeout') ||
+              getUserError?.message?.includes('fetch failed') ||
+              getUserError?.message?.includes('getaddrinfo') ||
+              getUserError?.name === 'AbortError' ||
+              getUserError?.cause?.syscall === 'getaddrinfo';
+            
+            if (isNetworkError) {
+              return;
+            }
+            
+            console.error('[Auth Middleware] Non-network error:', getUserError?.message);
+          }
+        } catch (authError: any) {
+          const isNetworkError = 
+            authError?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
+            authError?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
+            authError?.cause?.code === 'EAI_AGAIN' ||
+            authError?.cause?.code === 'ENOTFOUND' ||
+            authError?.message?.includes('timeout') ||
+            authError?.message?.includes('fetch failed') ||
+            authError?.message?.includes('getaddrinfo') ||
+            authError?.cause?.syscall === 'getaddrinfo';
+          
+          if (!isNetworkError) {
+            console.error('[Auth Middleware] Auth error:', authError?.message);
+          }
+        }
+      }
+    } catch (e: any) {
+      console.error('[Auth Middleware] Unexpected error:', e?.message);
+    } finally {
+      next();
+    }
+  });
+
+  app.useGlobalFilters(new JwtExceptionFilter());
+
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+    }),
+  );
+
+  const port = process.env.PORT || 5000;
+  await app.listen(port);
+  console.log(`Application is running on: http://localhost:${port}`);
+}
+bootstrap();

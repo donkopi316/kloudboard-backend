@@ -1,0 +1,52 @@
+import { Controller, Post, Body, Get, Req, UseGuards, HttpException, HttpStatus } from '@nestjs/common';
+import { AuthService } from './auth.service';
+import { SignUpDto } from './dto/sign-up.dto';
+import { SignInDto } from './dto/sign-in.dto';
+import { AuthResponseDto } from './dto/auth-response.dto';
+import { SupabaseAuthGuard } from './guards/supabase-auth.guard';
+
+@Controller('api/auth')
+export class AuthController {
+  constructor(private authService: AuthService) {}
+
+  @Post('signup')
+  async signUp(@Body() signUpDto: SignUpDto): Promise<AuthResponseDto> {
+    return this.authService.signUp(signUpDto);
+  }
+
+  @Post('signin')
+  async signIn(@Body() signInDto: SignInDto): Promise<AuthResponseDto> {
+    return this.authService.signIn(signInDto);
+  }
+
+  @Post('exchange-code')
+  async exchangeCode(@Body('code') code: string): Promise<AuthResponseDto> {
+    return this.authService.exchangeCodeForSession(code);
+  }
+
+  @Post('refresh')
+  async refreshToken(
+    @Body('refreshToken') refreshToken: string,
+  ): Promise<AuthResponseDto> {
+    return this.authService.refreshToken(refreshToken);
+  }
+
+  @Post('signout')
+  async signOut(@Req() req: any): Promise<AuthResponseDto> {
+    return this.authService.signOut(req.headers.authorization);
+  }
+
+  @Get('get-me')
+  @UseGuards(SupabaseAuthGuard)
+  async getMe(@Req() req: any): Promise<AuthResponseDto> {
+    if (!req.user || !req.user.userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+    
+    if (!req.betaData) {
+      req.betaData = null;
+    }
+    
+    return this.authService.getMe({user: req.user, betaData: req.betaData});
+  }
+}

@@ -1,0 +1,46 @@
+import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { AuthModule } from './auth/auth.module';
+import { SupabaseModule } from './supabase/supabase.module';
+import { ChatModule } from './chat/chat.module';
+import { DocumentsModule } from './documents/documents.module';
+import { ProjectsModule } from './projects/projects.module';
+import { EventsModule } from './events/events.module';
+import { NotificationsModule } from './notifications/notifications.module';
+import { MeetingsModule } from './meetings/meetings.module';
+import { InvitationsModule } from './invitations/invitations.module';
+import { UploadsModule } from './uploads/uploads.module';
+import { StorageModule } from './storage/storage.module';
+import { CallBackModule } from './callback/callback.module';
+import { DriveModule } from './drive/drive.module';
+import { BetaModule } from './beta/beta.module';
+import { MemoryModule } from './memory/memory.module';
+import { EconomyModule } from './economy/economy.module';
+import { FeedbackModule } from './feedback/feedback.module';
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({
+      isGlobal: true,
+      envFilePath: ['.env.local', '.env'],
+    }),
+    SupabaseModule,
+    StorageModule,
+    AuthModule,
+    ChatModule,
+    DocumentsModule,
+    ProjectsModule,
+    EventsModule,
+    NotificationsModule,
+    MeetingsModule,
+    InvitationsModule,
+    UploadsModule,
+    CallBackModule,
+    DriveModule,
+    BetaModule,
+    MemoryModule,
+    EconomyModule,
+    FeedbackModule,
+  ],
+})
+export class AppModule {}

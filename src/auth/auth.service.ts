@@ -1,0 +1,284 @@
+import {
+  Injectable,
+  BadRequestException,
+  UnauthorizedException,
+  HttpException,
+  HttpStatus,
+} from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { SupabaseService } from '../supabase/supabase.service';
+import { SignUpDto } from './dto/sign-up.dto';
+import { SignInDto } from './dto/sign-in.dto';
+import { AuthResponseDto } from './dto/auth-response.dto';
+
+@Injectable()
+export class AuthService {
+  constructor(
+    private supabaseService: SupabaseService,
+    private jwtService: JwtService,
+  ) {}
+
+  async signUp(signUpDto: SignUpDto): Promise<AuthResponseDto> {
+    try {
+      const supabase = this.supabaseService.getClient();
+
+      const { data, error } = await supabase.auth.signUp({
+        email: signUpDto.email,
+        password: signUpDto.password,
+        options: {
+          emailRedirectTo: `http://localhost:3000/auth/callback`,
+        },
+      });
+
+      if (error) {
+        console.error('[AUTH SERVICE] Signup error:', error);
+        throw new BadRequestException(error?.message || 'Sign up failed');
+      }
+
+      return {
+        success: true,
+        message:
+          'Sign up successful. Please check your email to confirm your account.',
+        data: {
+          user: {
+            id: data.user?.id || '',
+            email: data.user?.email || '',
+            user_metadata: data.user?.user_metadata || {},
+          },
+        },
+      };
+    } catch (error: any) {
+      const isNetworkError = 
+        error?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
+        error?.code === 'TIMEOUT' ||
+        error?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
+        error?.cause?.code === 'EAI_AGAIN' ||
+        error?.cause?.code === 'ENOTFOUND' ||
+        error?.message?.includes('timeout') ||
+        error?.message?.includes('fetch failed') ||
+        error?.message?.includes('getaddrinfo') ||
+        error?.cause?.syscall === 'getaddrinfo';
+      
+      if (isNetworkError) {
+        throw new HttpException(
+          {
+            statusCode: 503,
+            message: 'Unable to connect to authentication service. Please check your internet connection and try again.',
+            error: 'Service Unavailable',
+          },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      
+      if (!(error instanceof BadRequestException)) {
+        console.error('[AUTH SERVICE] Signup failed:', error);
+      }
+      throw new BadRequestException(
+        error instanceof BadRequestException ? error.message : 'Sign up failed',
+      );
+    }
+  }
+
+  async signIn(signInDto: SignInDto): Promise<AuthResponseDto> {
+    try {
+      const supabase = this.supabaseService.getClient();
+
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: signInDto.email,
+        password: signInDto.password,
+      });
+
+      if (error) {
+        console.error('[AUTH SERVICE] Supabase sign in error:', error);
+        if (error.message?.includes('Email not confirmed') || error.message?.includes('email_not_confirmed')) {
+          throw new UnauthorizedException('Please check your email and confirm your account before signing in.');
+        }
+        if (error.message?.includes('Invalid login credentials') || error.message?.includes('invalid_credentials')) {
+          throw new UnauthorizedException('Invalid email or password');
+        }
+        throw new UnauthorizedException(error.message || 'Invalid email or password');
+      }
+
+      if (!data.session || !data.user?.id || !data.user?.email) {
+        throw new UnauthorizedException('Invalid email or password');
+      }
+
+      return {
+        success: true,
+        message: 'Sign in successful',
+        data: {
+          user: {
+            id: data.user.id,
+            email: data.user.email,
+            user_metadata: data.user?.user_metadata || {},
+          },
+          session: {
+            access_token: data.session.access_token,
+            refresh_token: data.session.refresh_token,
+            expires_in: data.session.expires_in,
+          },
+        },
+      };
+    } catch (error: any) {
+      const isNetworkError = 
+        error?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
+        error?.code === 'TIMEOUT' ||
+        error?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
+        error?.cause?.code === 'EAI_AGAIN' ||
+        error?.cause?.code === 'ENOTFOUND' ||
+        error?.message?.includes('timeout') ||
+        error?.message?.includes('fetch failed') ||
+        error?.message?.includes('getaddrinfo') ||
+        error?.name === 'AbortError' ||
+        error?.cause?.syscall === 'getaddrinfo';
+      
+      if (isNetworkError) {
+        throw new HttpException(
+          {
+            statusCode: 503,
+            message: 'Unable to connect to authentication service. Please check your internet connection and try again.',
+            error: 'Service Unavailable',
+          },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      
+      if (error instanceof UnauthorizedException) {
+        throw error;
+      }
+      console.error('[AUTH SERVICE] Sign in error:', error);
+      throw new UnauthorizedException(
+        error?.message || 'Sign in failed',
+      );
+    }
+  }
+
+  async getMe(data: any): Promise<AuthResponseDto> {
+    try {
+      const userId = data.user?.userId || data.user?.id;
+      const userEmail = data.user?.email;
+      
+      if (!userId || !userEmail) {
+        throw new UnauthorizedException('User not authenticated');
+      }
+
+      return {
+        success: true,
+        data: {
+          user: {
+            id: userId,
+            email: userEmail,
+            user_metadata: {
+              ...(data.user.user_metadata || {}),
+              betaData: data.betaData,
+            },
+          },
+        },
+      };
+    } catch (error) {
+      if (error instanceof UnauthorizedException) {
+        throw error;
+      }
+      console.error('[AUTH SERVICE] getMe error:', error);
+      throw new UnauthorizedException('Failed to get user profile');
+    }
+  }
+
+  async refreshToken(refreshToken: string): Promise<AuthResponseDto> {
+    try {
+      const supabase = this.supabaseService.getClient();
+
+      const { data, error } = await supabase.auth.refreshSession({
+        refresh_token: refreshToken,
+      });
+
+      if (error || !data.session || !data.user?.id || !data.user?.email) {
+        throw new UnauthorizedException('Invalid refresh token');
+      }
+
+      return {
+        success: true,
+        message: 'Token refreshed successfully',
+        data: {
+          user: {
+            id: data.user.id,
+            email: data.user.email,
+            user_metadata: data.user?.user_metadata || {},
+          },
+          session: {
+            access_token: data.session.access_token,
+            refresh_token: data.session.refresh_token,
+            expires_in: data.session.expires_in,
+          },
+        },
+      };
+    } catch (error) {
+      throw new UnauthorizedException(
+        error instanceof UnauthorizedException
+          ? error.message
+          : 'Token refresh failed',
+      );
+    }
+  }
+
+  async signOut(authHeader?: string): Promise<AuthResponseDto> {
+    try {
+      const supabase = this.supabaseService.getClient();
+
+      const { error } = await supabase.auth.signOut();
+
+      if (error) {
+        throw new BadRequestException(error.message || 'Sign out failed');
+      }
+
+      return {
+        success: true,
+        message: 'Sign out successful',
+      };
+    } catch (error) {
+      throw new BadRequestException(
+        error instanceof BadRequestException
+          ? error.message
+          : 'Sign out failed',
+      );
+    }
+  }
+
+  async exchangeCodeForSession(code: string): Promise<AuthResponseDto> {
+    try {
+      const supabase = this.supabaseService.getClient();
+
+      const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+
+      if (error || !data.session || !data.user) {
+        throw new BadRequestException(
+          error?.message || 'Failed to exchange code for session',
+        );
+      }
+
+      return {
+        success: true,
+        message: 'Session established',
+        data: {
+          user: {
+            id: data.user.id || '',
+            email: data.user.email || '',
+            user_metadata: data.user?.user_metadata || {},
+          },
+          session: {
+            access_token: data.session.access_token,
+            refresh_token: data.session.refresh_token,
+            expires_in: data.session.expires_in,
+          },
+        },
+      };
+    } catch (error) {
+      console.error('[AUTH SERVICE] Code exchange failed:', error);
+      throw new BadRequestException(
+        error instanceof BadRequestException
+          ? error.message
+          : 'Code exchange failed',
+      );
+    }
+  }
+}

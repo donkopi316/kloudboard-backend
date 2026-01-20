@@ -1,0 +1,1 @@
+{"version":3,"file":"uploads.controller.d.ts","sourceRoot":"","sources":["../../src/uploads/uploads.controller.ts"],"names":[],"mappings":"AAaA,OAAO,EAAE,cAAc,EAAE,MAAM,mBAAmB,CAAC;AAEnD,qBAEa,iBAAiB;IAChB,OAAO,CAAC,cAAc;gBAAd,cAAc,EAAE,cAAc;IAI5C,YAAY,CAAY,GAAG,EAAE,GAAG,EAAkB,IAAI,EAAE,GAAG;;;;;CAgBlE"}

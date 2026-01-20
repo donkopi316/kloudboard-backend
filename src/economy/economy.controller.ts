@@ -1,0 +1,236 @@
+import {
+  Controller,
+  Get,
+  Post,
+  Delete,
+  Param,
+  Query,
+  Body,
+  UseGuards,
+  Request,
+  HttpException,
+  HttpStatus,
+} from '@nestjs/common';
+import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
+import { EconomyService } from './economy.service';
+import { extractAccessToken } from '../common/utils/request.util';
+
+@Controller('api/projects/:projectId/economy')
+@UseGuards(SupabaseAuthGuard)
+export class EconomyController {
+  constructor(private economyService: EconomyService) {}
+
+  @Get('income')
+  async getIncome(@Param('projectId') projectId: string, @Request() req: any) {
+    try {
+      const accessToken = extractAccessToken(req);
+      
+      return await this.economyService.getIncome(projectId, req.user.userId, accessToken);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch income';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Get('expenses')
+  async getExpenses(@Param('projectId') projectId: string, @Request() req: any) {
+    try {
+      const accessToken = extractAccessToken(req);
+      
+      return await this.economyService.getExpenses(projectId, req.user.userId, accessToken);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch expenses';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Get('recurring-costs')
+  async getRecurringCosts(@Param('projectId') projectId: string, @Request() req: any) {
+    try {
+      const accessToken = extractAccessToken(req);
+      
+      return await this.economyService.getRecurringCosts(projectId, req.user.userId, accessToken);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch recurring costs';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Delete('income/:incomeId')
+  async deleteIncome(
+    @Param('projectId') projectId: string,
+    @Param('incomeId') incomeId: string,
+    @Request() req: any,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      
+      return await this.economyService.deleteIncome(incomeId, req.user.userId, accessToken);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to delete income';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Delete('expenses/:expenseId')
+  async deleteExpense(
+    @Param('projectId') projectId: string,
+    @Param('expenseId') expenseId: string,
+    @Request() req: any,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      
+      return await this.economyService.deleteExpense(expenseId, req.user.userId, accessToken);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to delete expense';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Get('overview')
+  async getOverview(@Param('projectId') projectId: string, @Request() req: any) {
+    try {
+      const accessToken = extractAccessToken(req);
+      
+      return await this.economyService.getOverview(projectId, req.user.userId, accessToken);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch overview';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Get('generate-recurring')
+  async getGenerateRecurring(
+    @Param('projectId') projectId: string,
+    @Query('days') days: string,
+    @Request() req: any,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      
+      const daysNum = days ? parseInt(days, 10) : 30;
+      return await this.economyService.getGenerateRecurring(projectId, req.user.userId, accessToken, daysNum);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch recurring payouts';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Post('generate-recurring')
+  async postGenerateRecurring(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      
+      return await this.economyService.postGenerateRecurring(projectId, req.user.userId, accessToken);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to generate recurring payouts';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Get('payout-lines')
+  async getPayoutLines(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Query('status') status?: string,
+    @Query('freelancer_user_id') freelancerUserId?: string,
+    @Query('limit') limit?: string,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      
+      const limitNum = limit ? parseInt(limit, 10) : 100;
+      return await this.economyService.getPayoutLines(
+        projectId, 
+        req.user.userId, 
+        accessToken,
+        status,
+        freelancerUserId,
+        limitNum
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch payout lines';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Post('payout-lines/approve')
+  async approvePayoutLines(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() body: { payout_line_ids: string[] },
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      
+      return await this.economyService.approvePayoutLines(
+        projectId,
+        req.user.userId,
+        body.payout_line_ids,
+        accessToken
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to approve payout lines';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Post('payout-lines/deny')
+  async denyPayoutLines(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() body: { payout_line_ids: string[] },
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      
+      return await this.economyService.denyPayoutLines(
+        projectId,
+        req.user.userId,
+        body.payout_line_ids,
+        accessToken
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to deny payout lines';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Post('payout-lines/payout')
+  async executePayoutLines(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() body: { payout_line_ids: string[] },
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      
+      return await this.economyService.executePayoutLines(
+        projectId,
+        req.user.userId,
+        body.payout_line_ids,
+        accessToken
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to execute payouts';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+}

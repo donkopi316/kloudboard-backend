@@ -1,0 +1,187 @@
+import {
+  Body,
+  Controller,
+  Param,
+  Post,
+  Get,
+  Delete,
+  Patch,
+  Query,
+  UseGuards,
+  Request,
+  HttpException,
+  HttpStatus,
+} from '@nestjs/common';
+import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
+import { DriveService } from './drive.service';
+const multer = require('multer');
+
+interface CreateFolderDto {
+  name: string;
+  parentId?: string | null;
+}
+
+@Controller('api/projects/:projectId/drive/files')
+@UseGuards(SupabaseAuthGuard)
+export class DriveController {
+  constructor(private readonly driveService: DriveService) {}
+
+  @Get()
+  async getFiles(
+    @Param('projectId') projectId: string,
+    @Query('parent_id') parentId: string | undefined,
+    @Query('q') searchQuery: string | undefined,
+    @Request() req: any,
+  ) {
+    try {
+      if (!req.user || !req.user.userId) {
+        throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+      }
+
+      const authHeader = req.headers.authorization;
+      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
+        ? authHeader.slice(7) 
+        : null;
+
+      return await this.driveService.getFiles(projectId, req.user.userId, accessToken, parentId, searchQuery);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message || 'Failed to fetch files', status);
+    }
+  }
+
+  @Get(':fileId')
+  async getFile(
+    @Param('projectId') projectId: string,
+    @Param('fileId') fileId: string,
+    @Request() req: any,
+  ) {
+    try {
+      if (!req.user || !req.user.userId) {
+        throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+      }
+
+      const authHeader = req.headers.authorization;
+      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
+        ? authHeader.slice(7) 
+        : null;
+
+      return await this.driveService.getFile(projectId, fileId, req.user.userId, accessToken);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message || 'Failed to fetch file', status);
+    }
+  }
+
+  @Post()
+  async createFolderOrUpload(
+    @Param('projectId') projectId: string,
+    @Body() body: CreateFolderDto,
+    @Request() req: any,
+  ) {
+    if (!req.user?.userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+
+    const authHeader = req.headers.authorization;
+    const accessToken =
+      authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
+        : null;
+
+    const contentType: string = req.headers?.['content-type'] || '';
+
+    if (contentType.includes('multipart/form-data')) {
+      const upload = multer({ storage: multer.memoryStorage() }).single('file');
+
+      const { file, fields } = await new Promise<{
+        file: any;
+        fields: Record<string, any>;
+      }>((resolve, reject) => {
+        upload(req, {} as any, (err: any) => {
+          if (err) return reject(err);
+          resolve({ file: (req as any).file, fields: (req as any).body || {} });
+        });
+      });
+
+      if (!file) {
+        throw new HttpException('No file provided', HttpStatus.BAD_REQUEST);
+      }
+
+      const parentId =
+        typeof fields?.parent_id === 'string' ? fields.parent_id : null;
+
+      const result = await this.driveService.uploadFile({
+        projectId,
+        userId: req.user.userId,
+        accessToken,
+        file,
+        parentId,
+      });
+
+      if ((result as any)?.code === 'STORAGE_LIMIT_EXCEEDED') {
+        throw new HttpException(result, HttpStatus.PAYLOAD_TOO_LARGE);
+      }
+
+      return result;
+    }
+
+    return this.driveService.createFolder(
+      projectId,
+      body,
+      req.user.userId,
+      accessToken,
+    );
+  }
+
+  @Patch(':fileId')
+  async updateFile(
+    @Param('projectId') projectId: string,
+    @Param('fileId') fileId: string,
+    @Body() body: { name?: string },
+    @Request() req: any,
+  ) {
+    try {
+      if (!req.user || !req.user.userId) {
+        throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+      }
+
+      const authHeader = req.headers.authorization;
+      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
+        ? authHeader.slice(7) 
+        : null;
+
+      return await this.driveService.updateFile(projectId, fileId, body, req.user.userId, accessToken);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message || 'Failed to update file', status);
+    }
+  }
+
+  @Delete(':fileId')
+  async deleteFile(
+    @Param('projectId') projectId: string,
+    @Param('fileId') fileId: string,
+    @Request() req: any,
+  ) {
+    try {
+      if (!req.user || !req.user.userId) {
+        throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+      }
+
+      const authHeader = req.headers.authorization;
+      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
+        ? authHeader.slice(7) 
+        : null;
+
+      return await this.driveService.deleteFile(projectId, fileId, req.user.userId, accessToken);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message || 'Failed to delete file', status);
+    }
+  }
+}
