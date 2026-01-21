@@ -59,10 +59,14 @@ jobs:
 
             cd /home/ubuntu/kloudboard-backend
             $(which npm) install
+
             $(which npm) run build
+
             if $(which pm2) list | grep -q 'backend'; then
               $(which pm2) delete backend
             fi
+
             $(which pm2) start 'npm run start:prod' --name backend --time
+
             $(which pm2) save
           EOF
