@@ -1,0 +1,68 @@
+name: Kloud Test Backend Deployment
+
+on:
+  push:
+    branches: ["dev"]
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.PRIVATE_KEY_EC2 }}
+          SSH_HOST: ${{ secrets.REMOTE_HOST }}
+          SSH_USERNAME: ${{ secrets.REMOTE_USER }}
+        run: |
+          mkdir -p ~/.ssh/
+          echo "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          cat >>~/.ssh/config <<END
+          Host ec2
+            HostName $SSH_HOST
+            User $SSH_USERNAME
+            IdentityFile ~/.ssh/deploy_key
+            StrictHostKeyChecking no
+          END
+
+      - name: Check Target
+        if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
+        run: |
+          ssh ec2 << 'EOF'
+            cd /home/ubuntu
+            if ls -l | grep -q 'kloudboard-backend'; then
+              sudo rm -rf kloudboard-backend/
+            else
+              mkdir kloudboard-backend
+            fi
+          EOF
+
+      - name: Deploy to Server
+        uses: easingthemes/ssh-deploy@main
+        with:
+          SSH_PRIVATE_KEY: ${{ secrets.PRIVATE_KEY_EC2 }}
+          SOURCE: "./"
+          REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+          REMOTE_USER: ${{ secrets.REMOTE_USER }}
+          TARGET: ${{ secrets.REMOTE_TARGET }}
+
+      - name: Start/Retart the Server
+        if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
+        run: |
+          ssh ec2 << 'EOF'
+            export NVM_DIR="$HOME/.nvm"
+            [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh" # This loads nvm
+            [ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion" # This loads nvm bash_completion
+
+            cd /home/ubuntu/kloudboard-backend
+            $(which npm) install
+            $(which npm) run build
+            if $(which pm2) list | grep -q 'backend'; then
+              $(which pm2) delete backend
+            fi
+            $(which pm2) start 'npm run start:prod' --name backend --time
+            $(which pm2) save
+          EOF
