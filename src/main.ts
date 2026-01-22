@@ -10,7 +10,7 @@ async function bootstrap() {
 
   const supabaseService = app.get(SupabaseService);
 
-  const defaultOrigins = ["http://localhost:3000"];
+  const defaultOrigins = ["https://app.kloudboard.com", "http://localhost:3000"];
   const envOrigins = [
     process.env.FRONTEND_URL,
     process.env.FRONTEND_URLS,
