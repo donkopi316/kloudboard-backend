@@ -19,7 +19,7 @@ import { UpdateStageDto } from './dto/update-stage.dto';
 @Controller('api/projects/:projectId/stages')
 @UseGuards(SupabaseAuthGuard)
 export class StagesController {
-  constructor(private stagesService: StagesService) {}
+  constructor(private stagesService: StagesService) { }
 
   @Get()
   async getStages(@Param('projectId') projectId: string, @Request() req: any) {
@@ -27,7 +27,7 @@ export class StagesController {
       if (!req.user?.userId) {
         throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
       }
-      
+
       return await this.stagesService.getStages(projectId, req.user.userId);
     } catch (error) {
       const message = error instanceof Error ? error.message : '';

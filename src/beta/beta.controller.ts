@@ -19,7 +19,7 @@ export class BetaController {
   constructor(
     private betaService: BetaService,
     private supabaseService: SupabaseService,
-  ) {}
+  ) { }
 
   @Post('signup')
   async signup(@Body() betaSignupDto: BetaSignupDto) {
@@ -56,7 +56,7 @@ export class BetaController {
         if (email.includes('@') && email.length > 5) {
           return await this.betaService.checkBetaStatus(email);
         }
-      } catch {}
+      } catch { }
     }
 
     if (!email && req?.query?.email) {
@@ -69,7 +69,7 @@ export class BetaController {
           if (email.includes('@') && email.length > 5) {
             return await this.betaService.checkBetaStatus(email);
           }
-        } catch {}
+        } catch { }
       }
     }
 
@@ -85,7 +85,7 @@ export class BetaController {
             }
           }
         }
-      } catch {}
+      } catch { }
     }
 
     if (req.user?.email) {

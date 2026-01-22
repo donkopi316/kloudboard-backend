@@ -1,6 +1,3 @@
-
-
-
 export function extractAccessToken(req: any): string | undefined {
   const authHeader = req.headers?.authorization;
   return authHeader && authHeader.startsWith('Bearer ')

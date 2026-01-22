@@ -10,7 +10,7 @@ export class UploadsService {
   constructor(
     private supabaseService: SupabaseService,
     private b2Service: B2Service,
-  ) {}
+  ) { }
 
 
   async uploadAvatar(userId: string, file: any) {
@@ -40,7 +40,7 @@ export class UploadsService {
       const storagePath = `${userId}/${userData.avatar_url.split('/').pop()}`;
       await this.b2Service
         .deleteFile(B2_BUCKETS.USER_AVATARS, storagePath)
-        .catch(() => {});
+        .catch(() => { });
     }
 
     const fileExt = file.originalname.split('.').pop();

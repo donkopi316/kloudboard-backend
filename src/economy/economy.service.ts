@@ -3,11 +3,11 @@ import { SupabaseService } from '../supabase/supabase.service';
 
 @Injectable()
 export class EconomyService {
-  constructor(private supabaseService: SupabaseService) {}
+  constructor(private supabaseService: SupabaseService) { }
 
 
   async getIncome(projectId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -28,7 +28,7 @@ export class EconomyService {
 
 
   async getExpenses(projectId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -49,7 +49,7 @@ export class EconomyService {
 
 
   async deleteIncome(incomeId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -79,7 +79,7 @@ export class EconomyService {
 
 
   async deleteExpense(expenseId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -109,7 +109,7 @@ export class EconomyService {
 
 
   async getRecurringCosts(projectId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -137,9 +137,9 @@ export class EconomyService {
       const userIds = configs.map((c: any) => c.project_members?.user_id).filter(Boolean);
       const { data: usersData } = userIds.length > 0
         ? await supabase
-            .from('users')
-            .select('id, avatar_url, email')
-            .in('id', userIds)
+          .from('users')
+          .select('id, avatar_url, email')
+          .in('id', userIds)
         : { data: [] };
       const usersMap = new Map(usersData?.map((u: any) => [u.id, u]) || []);
 
@@ -209,7 +209,7 @@ export class EconomyService {
 
   async getOverview(projectId: string, userId: string, accessToken?: string) {
     try {
-      const supabase = accessToken 
+      const supabase = accessToken
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 
@@ -223,7 +223,7 @@ export class EconomyService {
         .single();
 
       const isAdmin = member?.role === 'admin' || member?.role === 'owner' || member?.role_tier === 'admin';
-      
+
       if (isAdmin) {
         return {
           view_type: 'admin',
@@ -269,7 +269,7 @@ export class EconomyService {
     limit: number = 100,
   ) {
     try {
-      const supabase = accessToken 
+      const supabase = accessToken
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 
@@ -315,7 +315,7 @@ export class EconomyService {
     accessToken?: string,
   ) {
     try {
-      const supabase = accessToken 
+      const supabase = accessToken
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 
@@ -345,7 +345,7 @@ export class EconomyService {
     payoutLineIds: string[],
     accessToken?: string,
   ) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -372,7 +372,7 @@ export class EconomyService {
     payoutLineIds: string[],
     accessToken?: string,
   ) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -400,7 +400,7 @@ export class EconomyService {
     days: number = 30,
   ) {
     try {
-      const supabase = accessToken 
+      const supabase = accessToken
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 
@@ -429,9 +429,9 @@ export class EconomyService {
       const userIds = members?.map((m: any) => m.user_id).filter(Boolean) || [];
       const { data: users } = userIds.length > 0
         ? await supabase
-            .from('users')
-            .select('id, email, full_name, avatar_url')
-            .in('id', userIds)
+          .from('users')
+          .select('id, email, full_name, avatar_url')
+          .in('id', userIds)
         : { data: [] };
 
       const memberMap = new Map(members?.map((m: any) => [m.id, m]) || []);
@@ -446,7 +446,7 @@ export class EconomyService {
 
         const member = memberMap.get(config.member_id);
         const user = member ? userMap.get(member.user_id) : null;
-        
+
         if (!user) return;
 
         let nextDate = new Date(now);
@@ -469,7 +469,7 @@ export class EconomyService {
         if (nextDate <= cutoff) {
           const periodStart = new Date(nextDate);
           const periodEnd = new Date(nextDate);
-          
+
           switch (config.frequency) {
             case 'weekly':
               periodEnd.setDate(periodEnd.getDate() + 7);
@@ -529,153 +529,153 @@ export class EconomyService {
     userId: string,
     accessToken: string | undefined,
   ) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
     await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
 
-      const { data: configs, error: configError } = await supabase
-        .from('member_payout_configs')
-        .select('*')
-        .eq('project_id', projectId)
-        .eq('payout_type', 'recurring');
+    const { data: configs, error: configError } = await supabase
+      .from('member_payout_configs')
+      .select('*')
+      .eq('project_id', projectId)
+      .eq('payout_type', 'recurring');
 
-      if (configError) {
-        throw new Error(`Failed to fetch payout configs: ${configError.message}`);
-      }
+    if (configError) {
+      throw new Error(`Failed to fetch payout configs: ${configError.message}`);
+    }
 
-      if (!configs || configs.length === 0) {
-        return { generated: 0, message: 'No recurring configs found' };
-      }
+    if (!configs || configs.length === 0) {
+      return { generated: 0, message: 'No recurring configs found' };
+    }
 
-      const memberIds = configs.map((c: any) => c.member_id);
-      const { data: members } = await supabase
-        .from('project_members')
-        .select('id, user_id, joined_at')
-        .in('id', memberIds);
+    const memberIds = configs.map((c: any) => c.member_id);
+    const { data: members } = await supabase
+      .from('project_members')
+      .select('id, user_id, joined_at')
+      .in('id', memberIds);
 
-      const userIds = members?.map((m: any) => m.user_id).filter(Boolean) || [];
-      const { data: users } = userIds.length > 0
-        ? await supabase
-            .from('users')
-            .select('id, email, full_name')
-            .in('id', userIds)
-        : { data: [] };
+    const userIds = members?.map((m: any) => m.user_id).filter(Boolean) || [];
+    const { data: users } = userIds.length > 0
+      ? await supabase
+        .from('users')
+        .select('id, email, full_name')
+        .in('id', userIds)
+      : { data: [] };
 
-      const memberMap = new Map(members?.map((m: any) => [m.id, m]) || []);
-      const userMap = new Map(users?.map((u: any) => [u.id, u]) || []);
+    const memberMap = new Map(members?.map((m: any) => [m.id, m]) || []);
+    const userMap = new Map(users?.map((u: any) => [u.id, u]) || []);
 
-      const now = new Date();
-      let generated = 0;
+    const now = new Date();
+    let generated = 0;
 
-      for (const config of configs) {
-        if (!config.frequency || config.amount <= 0) continue;
+    for (const config of configs) {
+      if (!config.frequency || config.amount <= 0) continue;
 
-        const member = memberMap.get(config.member_id);
-        const user = member ? userMap.get(member.user_id) : null;
-        if (!user) continue;
+      const member = memberMap.get(config.member_id);
+      const user = member ? userMap.get(member.user_id) : null;
+      if (!user) continue;
 
-        let nextDate = config.next_payment_date ? new Date(config.next_payment_date) : null;
-        if (!nextDate) {
-          nextDate = new Date(now);
-          switch (config.frequency) {
-            case 'weekly':
-              nextDate.setDate(nextDate.getDate() + 7);
-              break;
-            case 'biweekly':
-              nextDate.setDate(nextDate.getDate() + 14);
-              break;
-            case 'monthly':
-              nextDate.setMonth(nextDate.getMonth() + 1);
-              break;
-          }
-        }
-
-        if (nextDate > now) continue;
-
-        const periodStart = new Date(nextDate);
-        const periodEnd = new Date(nextDate);
+      let nextDate = config.next_payment_date ? new Date(config.next_payment_date) : null;
+      if (!nextDate) {
+        nextDate = new Date(now);
         switch (config.frequency) {
           case 'weekly':
-            periodEnd.setDate(periodEnd.getDate() + 7);
+            nextDate.setDate(nextDate.getDate() + 7);
             break;
           case 'biweekly':
-            periodEnd.setDate(periodEnd.getDate() + 14);
+            nextDate.setDate(nextDate.getDate() + 14);
             break;
           case 'monthly':
-            periodEnd.setMonth(periodEnd.getMonth() + 1);
+            nextDate.setMonth(nextDate.getMonth() + 1);
             break;
-        }
-
-        let amount = config.amount;
-        const metadata: any = {
-          payout_type: 'recurring',
-          period_start: periodStart.toISOString(),
-          period_end: periodEnd.toISOString(),
-          frequency: config.frequency,
-          base_amount: config.amount,
-        };
-
-        if (member?.joined_at) {
-          const joinedAt = new Date(member.joined_at);
-          if (joinedAt > periodStart) {
-            const daysInPeriod = (periodEnd.getTime() - periodStart.getTime()) / (1000 * 60 * 60 * 24);
-            const daysWorked = (periodEnd.getTime() - joinedAt.getTime()) / (1000 * 60 * 60 * 24);
-            if (daysWorked > 0 && daysInPeriod > 0) {
-              amount = config.amount * (daysWorked / daysInPeriod);
-              metadata.is_prorated = true;
-              metadata.proration_factor = daysWorked / daysInPeriod;
-              metadata.days_worked = daysWorked;
-              metadata.days_in_period = daysInPeriod;
-            }
-          }
-        }
-
-        const { error: insertError } = await supabase
-          .from('payout_lines')
-          .insert({
-            project_id: projectId,
-            video_id: null,
-            contributor_id: null,
-            freelancer_user_id: member.user_id,
-            video_title: null,
-            freelancer_email: user.email,
-            freelancer_name: user.full_name,
-            amount,
-            currency: config.currency || 'USD',
-            rate_source: 'profile',
-            payment_profile_id: null,
-            status: 'pending_approval',
-            needs_rate: false,
-            metadata,
-            created_at: new Date().toISOString(),
-          });
-
-        if (!insertError) {
-          generated++;
-
-          let newNextDate = new Date(periodEnd);
-          switch (config.frequency) {
-            case 'weekly':
-              newNextDate.setDate(newNextDate.getDate() + 7);
-              break;
-            case 'biweekly':
-              newNextDate.setDate(newNextDate.getDate() + 14);
-              break;
-            case 'monthly':
-              newNextDate.setMonth(newNextDate.getMonth() + 1);
-              break;
-          }
-
-          await supabase
-            .from('member_payout_configs')
-            .update({ next_payment_date: newNextDate.toISOString() })
-            .eq('id', config.id);
         }
       }
 
-      return { generated, message: `Generated ${generated} payout line(s)` };
+      if (nextDate > now) continue;
+
+      const periodStart = new Date(nextDate);
+      const periodEnd = new Date(nextDate);
+      switch (config.frequency) {
+        case 'weekly':
+          periodEnd.setDate(periodEnd.getDate() + 7);
+          break;
+        case 'biweekly':
+          periodEnd.setDate(periodEnd.getDate() + 14);
+          break;
+        case 'monthly':
+          periodEnd.setMonth(periodEnd.getMonth() + 1);
+          break;
+      }
+
+      let amount = config.amount;
+      const metadata: any = {
+        payout_type: 'recurring',
+        period_start: periodStart.toISOString(),
+        period_end: periodEnd.toISOString(),
+        frequency: config.frequency,
+        base_amount: config.amount,
+      };
+
+      if (member?.joined_at) {
+        const joinedAt = new Date(member.joined_at);
+        if (joinedAt > periodStart) {
+          const daysInPeriod = (periodEnd.getTime() - periodStart.getTime()) / (1000 * 60 * 60 * 24);
+          const daysWorked = (periodEnd.getTime() - joinedAt.getTime()) / (1000 * 60 * 60 * 24);
+          if (daysWorked > 0 && daysInPeriod > 0) {
+            amount = config.amount * (daysWorked / daysInPeriod);
+            metadata.is_prorated = true;
+            metadata.proration_factor = daysWorked / daysInPeriod;
+            metadata.days_worked = daysWorked;
+            metadata.days_in_period = daysInPeriod;
+          }
+        }
+      }
+
+      const { error: insertError } = await supabase
+        .from('payout_lines')
+        .insert({
+          project_id: projectId,
+          video_id: null,
+          contributor_id: null,
+          freelancer_user_id: member.user_id,
+          video_title: null,
+          freelancer_email: user.email,
+          freelancer_name: user.full_name,
+          amount,
+          currency: config.currency || 'USD',
+          rate_source: 'profile',
+          payment_profile_id: null,
+          status: 'pending_approval',
+          needs_rate: false,
+          metadata,
+          created_at: new Date().toISOString(),
+        });
+
+      if (!insertError) {
+        generated++;
+
+        let newNextDate = new Date(periodEnd);
+        switch (config.frequency) {
+          case 'weekly':
+            newNextDate.setDate(newNextDate.getDate() + 7);
+            break;
+          case 'biweekly':
+            newNextDate.setDate(newNextDate.getDate() + 14);
+            break;
+          case 'monthly':
+            newNextDate.setMonth(newNextDate.getMonth() + 1);
+            break;
+        }
+
+        await supabase
+          .from('member_payout_configs')
+          .update({ next_payment_date: newNextDate.toISOString() })
+          .eq('id', config.id);
+      }
+    }
+
+    return { generated, message: `Generated ${generated} payout line(s)` };
   }
 
 

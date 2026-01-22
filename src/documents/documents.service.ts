@@ -22,7 +22,7 @@ export class DocumentsService {
   constructor(
     private supabaseService: SupabaseService,
     private b2Service: B2Service,
-  ) {}
+  ) { }
 
 
   async getComments(documentId: string, markId?: string) {

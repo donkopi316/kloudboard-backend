@@ -9,7 +9,7 @@ import { MarkInboxReadDto } from './dto/mark-inbox-read.dto';
 
 @Injectable()
 export class ChatService {
-  constructor(private supabaseService: SupabaseService) {}
+  constructor(private supabaseService: SupabaseService) { }
 
 
   async getInbox(userId: string) {

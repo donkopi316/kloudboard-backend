@@ -18,16 +18,16 @@ import { ApproveMemoryDto } from './dto/approve-memory.dto';
 @Controller('api/memory')
 @UseGuards(AuthGuard('jwt'))
 export class MemoryController {
-  constructor(private memoryService: MemoryService) {}
+  constructor(private memoryService: MemoryService) { }
 
   @Get('active')
   async getActiveMemories(@Request() req: any) {
     try {
       const authHeader = req.headers.authorization;
-      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
-        ? authHeader.slice(7) 
+      const accessToken = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
         : null;
-      
+
       return await this.memoryService.getActiveMemories(req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch active memories';
@@ -40,10 +40,10 @@ export class MemoryController {
   async getPendingMemories(@Request() req: any) {
     try {
       const authHeader = req.headers.authorization;
-      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
-        ? authHeader.slice(7) 
+      const accessToken = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
         : null;
-      
+
       return await this.memoryService.getPendingMemories(req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch pending memories';
@@ -56,10 +56,10 @@ export class MemoryController {
   async deleteMemory(@Param('id') id: string, @Request() req: any) {
     try {
       const authHeader = req.headers.authorization;
-      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
-        ? authHeader.slice(7) 
+      const accessToken = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
         : null;
-      
+
       return await this.memoryService.deleteMemory(id, req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to delete memory';
@@ -72,10 +72,10 @@ export class MemoryController {
   async approveMemory(@Body() approveMemoryDto: ApproveMemoryDto, @Request() req: any) {
     try {
       const authHeader = req.headers.authorization;
-      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
-        ? authHeader.slice(7) 
+      const accessToken = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
         : null;
-      
+
       if (approveMemoryDto.action === 'approve') {
         return await this.memoryService.approveMemory(approveMemoryDto.memoryId, req.user.userId, accessToken);
       } else {
@@ -92,10 +92,10 @@ export class MemoryController {
   async approveAllMemories(@Body() body: { projectId: string }, @Request() req: any) {
     try {
       const authHeader = req.headers.authorization;
-      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
-        ? authHeader.slice(7) 
+      const accessToken = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
         : null;
-      
+
       return await this.memoryService.approveAllMemories(body.projectId, req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to approve all memories';

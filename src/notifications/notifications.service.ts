@@ -5,7 +5,7 @@ import { UpdateNotificationPreferencesDto } from './dto/update-notification-pref
 
 @Injectable()
 export class NotificationsService {
-  constructor(private supabaseService: SupabaseService) {}
+  constructor(private supabaseService: SupabaseService) { }
 
 
   async getNotifications(
@@ -149,7 +149,7 @@ export class NotificationsService {
     });
 
     try {
-      const supabase = accessToken 
+      const supabase = accessToken
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClientWithRLS(bypassRLS);
 

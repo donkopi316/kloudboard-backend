@@ -10,4 +10,4 @@ import { StorageModule } from '../storage/storage.module';
   controllers: [DriveController],
   providers: [DriveService],
 })
-export class DriveModule {}
+export class DriveModule { }

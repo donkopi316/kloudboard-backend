@@ -14,8 +14,8 @@ export class JwtExceptionFilter implements ExceptionFilter {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest();
-    
-    const isJwtError = 
+
+    const isJwtError =
       exception?.name === 'JsonWebTokenError' ||
       exception?.name === 'TokenExpiredError' ||
       exception?.name === 'NotBeforeError' ||
@@ -23,11 +23,11 @@ export class JwtExceptionFilter implements ExceptionFilter {
       exception?.message?.includes('token') ||
       exception instanceof UnauthorizedException ||
       (exception instanceof HttpException && exception.getStatus() === HttpStatus.UNAUTHORIZED);
-    
+
     if (!isJwtError && !(exception instanceof HttpException)) {
       throw exception;
     }
-    
+
     const status = exception instanceof HttpException ? exception.getStatus() : HttpStatus.UNAUTHORIZED;
     const message = exception.message || exception.name || 'Unauthorized';
 

@@ -11,4 +11,4 @@ import { AuthModule } from '../auth/auth.module';
   providers: [B2Service, StorageService],
   exports: [B2Service, StorageService],
 })
-export class StorageModule {}
+export class StorageModule { }

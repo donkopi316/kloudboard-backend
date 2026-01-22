@@ -16,7 +16,7 @@ import { MarkInboxReadDto } from './dto/mark-inbox-read.dto';
 @Controller('api/chat')
 @UseGuards(AuthGuard('jwt'))
 export class ChatController {
-  constructor(private chatService: ChatService) {}
+  constructor(private chatService: ChatService) { }
 
   @Get('inbox')
   async getInbox(@Request() req: any) {

@@ -18,13 +18,13 @@ import { extractAccessToken } from '../common/utils/request.util';
 @Controller('api/projects/:projectId/economy')
 @UseGuards(SupabaseAuthGuard)
 export class EconomyController {
-  constructor(private economyService: EconomyService) {}
+  constructor(private economyService: EconomyService) { }
 
   @Get('income')
   async getIncome(@Param('projectId') projectId: string, @Request() req: any) {
     try {
       const accessToken = extractAccessToken(req);
-      
+
       return await this.economyService.getIncome(projectId, req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch income';
@@ -37,7 +37,7 @@ export class EconomyController {
   async getExpenses(@Param('projectId') projectId: string, @Request() req: any) {
     try {
       const accessToken = extractAccessToken(req);
-      
+
       return await this.economyService.getExpenses(projectId, req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch expenses';
@@ -50,7 +50,7 @@ export class EconomyController {
   async getRecurringCosts(@Param('projectId') projectId: string, @Request() req: any) {
     try {
       const accessToken = extractAccessToken(req);
-      
+
       return await this.economyService.getRecurringCosts(projectId, req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch recurring costs';
@@ -67,7 +67,7 @@ export class EconomyController {
   ) {
     try {
       const accessToken = extractAccessToken(req);
-      
+
       return await this.economyService.deleteIncome(incomeId, req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to delete income';
@@ -84,7 +84,7 @@ export class EconomyController {
   ) {
     try {
       const accessToken = extractAccessToken(req);
-      
+
       return await this.economyService.deleteExpense(expenseId, req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to delete expense';
@@ -97,7 +97,7 @@ export class EconomyController {
   async getOverview(@Param('projectId') projectId: string, @Request() req: any) {
     try {
       const accessToken = extractAccessToken(req);
-      
+
       return await this.economyService.getOverview(projectId, req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch overview';
@@ -114,7 +114,7 @@ export class EconomyController {
   ) {
     try {
       const accessToken = extractAccessToken(req);
-      
+
       const daysNum = days ? parseInt(days, 10) : 30;
       return await this.economyService.getGenerateRecurring(projectId, req.user.userId, accessToken, daysNum);
     } catch (error) {
@@ -131,7 +131,7 @@ export class EconomyController {
   ) {
     try {
       const accessToken = extractAccessToken(req);
-      
+
       return await this.economyService.postGenerateRecurring(projectId, req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to generate recurring payouts';
@@ -150,11 +150,11 @@ export class EconomyController {
   ) {
     try {
       const accessToken = extractAccessToken(req);
-      
+
       const limitNum = limit ? parseInt(limit, 10) : 100;
       return await this.economyService.getPayoutLines(
-        projectId, 
-        req.user.userId, 
+        projectId,
+        req.user.userId,
         accessToken,
         status,
         freelancerUserId,
@@ -175,7 +175,7 @@ export class EconomyController {
   ) {
     try {
       const accessToken = extractAccessToken(req);
-      
+
       return await this.economyService.approvePayoutLines(
         projectId,
         req.user.userId,
@@ -197,7 +197,7 @@ export class EconomyController {
   ) {
     try {
       const accessToken = extractAccessToken(req);
-      
+
       return await this.economyService.denyPayoutLines(
         projectId,
         req.user.userId,
@@ -219,7 +219,7 @@ export class EconomyController {
   ) {
     try {
       const accessToken = extractAccessToken(req);
-      
+
       return await this.economyService.executePayoutLines(
         projectId,
         req.user.userId,

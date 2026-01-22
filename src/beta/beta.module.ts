@@ -9,4 +9,4 @@ import { SupabaseModule } from '../supabase/supabase.module';
   providers: [BetaService],
   exports: [BetaService],
 })
-export class BetaModule {}
+export class BetaModule { }

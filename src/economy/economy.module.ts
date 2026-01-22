@@ -10,4 +10,4 @@ import { AuthModule } from '../auth/auth.module';
   providers: [EconomyService],
   exports: [EconomyService],
 })
-export class EconomyModule {}
+export class EconomyModule { }

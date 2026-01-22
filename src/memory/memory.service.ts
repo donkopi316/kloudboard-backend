@@ -3,11 +3,11 @@ import { SupabaseService } from '../supabase/supabase.service';
 
 @Injectable()
 export class MemoryService {
-  constructor(private supabaseService: SupabaseService) {}
+  constructor(private supabaseService: SupabaseService) { }
 
 
   async getActiveMemories(userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -26,7 +26,7 @@ export class MemoryService {
 
 
   async getPendingMemories(userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -44,7 +44,7 @@ export class MemoryService {
 
 
   async deleteMemory(memoryId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -72,7 +72,7 @@ export class MemoryService {
 
 
   async approveMemory(memoryId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -116,7 +116,7 @@ export class MemoryService {
 
 
   async rejectMemory(memoryId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -146,7 +146,7 @@ export class MemoryService {
 
 
   async approveAllMemories(projectId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -209,7 +209,7 @@ export class MemoryService {
     const isOwner = project.user_id === userId;
 
     if (isOwner) {
-      return; 
+      return;
     }
 
     const { data: member, error: memberError } = await supabase

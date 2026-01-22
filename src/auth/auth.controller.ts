@@ -7,7 +7,7 @@ import { SupabaseAuthGuard } from './guards/supabase-auth.guard';
 
 @Controller('api/auth')
 export class AuthController {
-  constructor(private authService: AuthService) {}
+  constructor(private authService: AuthService) { }
 
   @Post('signup')
   async signUp(@Body() signUpDto: SignUpDto): Promise<AuthResponseDto> {
@@ -42,11 +42,11 @@ export class AuthController {
     if (!req.user || !req.user.userId) {
       throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
     }
-    
+
     if (!req.betaData) {
       req.betaData = null;
     }
-    
-    return this.authService.getMe({user: req.user, betaData: req.betaData});
+
+    return this.authService.getMe({ user: req.user, betaData: req.betaData });
   }
 }

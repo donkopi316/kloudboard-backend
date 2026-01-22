@@ -12,4 +12,4 @@ import { AuthModule } from '../auth/auth.module';
   providers: [ProjectsService, StagesService],
   exports: [ProjectsService, StagesService],
 })
-export class ProjectsModule {}
+export class ProjectsModule { }

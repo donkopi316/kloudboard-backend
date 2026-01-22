@@ -15,7 +15,7 @@ import { InvitationsService } from './invitations.service';
 @Controller('api/invitations')
 @UseGuards(AuthGuard('jwt'))
 export class InvitationsController {
-  constructor(private invitationsService: InvitationsService) {}
+  constructor(private invitationsService: InvitationsService) { }
 
   @Get()
   async getPendingInvitations(@Request() req: any) {

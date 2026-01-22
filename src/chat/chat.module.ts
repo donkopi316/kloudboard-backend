@@ -9,4 +9,4 @@ import { SupabaseModule } from '../supabase/supabase.module';
   providers: [ChatService],
   exports: [ChatService],
 })
-export class ChatModule {}
+export class ChatModule { }

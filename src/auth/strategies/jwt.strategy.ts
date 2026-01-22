@@ -25,11 +25,11 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (!payload) {
       throw new UnauthorizedException('Token verification failed');
     }
-    
+
     if (!payload.sub) {
       throw new UnauthorizedException('Invalid token payload');
     }
-    
+
     return {
       userId: payload.sub,
       email: payload.email,

@@ -13,11 +13,11 @@ import { randomUUID } from 'crypto';
 
 @Injectable()
 export class ProjectsService {
-  constructor(private supabaseService: SupabaseService) {}
+  constructor(private supabaseService: SupabaseService) { }
 
 
   async getProjects(userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -35,7 +35,7 @@ export class ProjectsService {
 
 
   async getProject(projectId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -69,7 +69,7 @@ export class ProjectsService {
     updateProjectDto: UpdateProjectDto,
     accessToken?: string,
   ) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -113,7 +113,7 @@ export class ProjectsService {
     addTeamMemberDto: AddTeamMemberDto,
     accessToken?: string,
   ) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -342,7 +342,7 @@ export class ProjectsService {
     updateMemberRoleDto: UpdateMemberRoleDto,
     accessToken?: string,
   ) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -383,7 +383,7 @@ export class ProjectsService {
 
 
   async getVideos(projectId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -403,7 +403,7 @@ export class ProjectsService {
 
   async getCompletedVideos(projectId: string, userId: string, accessToken?: string) {
     try {
-      const supabase = accessToken 
+      const supabase = accessToken
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 
@@ -455,11 +455,11 @@ export class ProjectsService {
     try {
       let supabase;
       try {
-        supabase = accessToken 
+        supabase = accessToken
           ? await this.supabaseService.getAuthenticatedClient(accessToken)
           : this.supabaseService.getClient();
       } catch (networkError: any) {
-        const isNetworkError = 
+        const isNetworkError =
           networkError?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
           networkError?.code === 'TIMEOUT' ||
           networkError?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
@@ -469,7 +469,7 @@ export class ProjectsService {
           networkError?.message?.includes('fetch failed') ||
           networkError?.message?.includes('getaddrinfo') ||
           networkError?.cause?.syscall === 'getaddrinfo';
-        
+
         if (isNetworkError) {
           return { members: [], invitations: [] };
         }
@@ -483,25 +483,25 @@ export class ProjectsService {
           .select('user_id')
           .eq('id', projectId)
           .single();
-        
+
         project = projectResult.data;
-        
+
         if (projectResult.error) {
-          const isNetworkError = 
+          const isNetworkError =
             projectResult.error.message?.includes('timeout') ||
             projectResult.error.message?.includes('fetch failed');
-          
+
           if (isNetworkError) {
             return { members: [], invitations: [] };
           }
         }
       } catch (queryError: any) {
-        const isNetworkError = 
+        const isNetworkError =
           queryError?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
           queryError?.cause?.code === 'EAI_AGAIN' ||
           queryError?.message?.includes('timeout') ||
           queryError?.message?.includes('fetch failed');
-        
+
         if (isNetworkError) {
           return { members: [], invitations: [] };
         }
@@ -523,10 +523,10 @@ export class ProjectsService {
             .single();
 
           if (memberError) {
-            const isNetworkError = 
+            const isNetworkError =
               memberError.message?.includes('timeout') ||
               memberError.message?.includes('fetch failed');
-            
+
             if (isNetworkError) {
               return { members: [], invitations: [] };
             }
@@ -539,11 +539,11 @@ export class ProjectsService {
           if (memberError instanceof ForbiddenException) {
             throw memberError;
           }
-          const isNetworkError = 
+          const isNetworkError =
             memberError?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
             memberError?.message?.includes('timeout') ||
             memberError?.message?.includes('fetch failed');
-          
+
           if (isNetworkError) {
             return { members: [], invitations: [] };
           }
@@ -560,23 +560,23 @@ export class ProjectsService {
           .order('created_at', { ascending: true });
 
         if (membersError) {
-          const isNetworkError = 
+          const isNetworkError =
             membersError.message?.includes('timeout') ||
             membersError.message?.includes('fetch failed');
-          
+
           if (isNetworkError) {
             return { members: [], invitations: [] };
           }
           return { members: [], invitations: [] };
         }
-        
+
         members = membersData || [];
       } catch (membersError: any) {
-        const isNetworkError = 
+        const isNetworkError =
           membersError?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
           membersError?.message?.includes('timeout') ||
           membersError?.message?.includes('fetch failed');
-        
+
         if (isNetworkError) {
           return { members: [], invitations: [] };
         }
@@ -590,7 +590,7 @@ export class ProjectsService {
           .select('*')
           .eq('project_id', projectId)
           .eq('status', 'pending');
-        
+
         if (!invError) {
           invitations = invs || [];
         }
@@ -609,7 +609,7 @@ export class ProjectsService {
 
   async getTeamWithNames(projectId: string, userId: string, accessToken?: string) {
     try {
-      const supabase = accessToken 
+      const supabase = accessToken
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 
@@ -654,9 +654,9 @@ export class ProjectsService {
       const userIds = members.map((m: any) => m.user_id).filter(Boolean);
       const { data: users } = userIds.length > 0
         ? await supabase
-            .from('users')
-            .select('id, email, full_name, avatar_url')
-            .in('id', userIds)
+          .from('users')
+          .select('id, email, full_name, avatar_url')
+          .in('id', userIds)
         : { data: [] };
 
       const userMap = new Map(users?.map((u: any) => [u.id, u]) || []);
@@ -687,7 +687,7 @@ export class ProjectsService {
     userId: string,
     accessToken?: string,
   ) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
@@ -722,7 +722,7 @@ export class ProjectsService {
 
   async getPermissions(projectId: string, userId: string, accessToken?: string) {
     try {
-      const supabase = accessToken 
+      const supabase = accessToken
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 

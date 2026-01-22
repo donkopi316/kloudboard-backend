@@ -14,7 +14,7 @@ const supabaseAgent = new Agent({
 
 async function fetchWithTimeout(input: string | URL | Request, init?: RequestInit): Promise<Response> {
   const controller = new AbortController();
-  
+
   const timeout = setTimeout(() => {
     controller.abort();
   }, 60000);
@@ -22,7 +22,7 @@ async function fetchWithTimeout(input: string | URL | Request, init?: RequestIni
   try {
     const existingSignal = init?.signal;
     let finalSignal = controller.signal;
-    
+
     if (existingSignal) {
       const merged = new AbortController();
       existingSignal.addEventListener('abort', () => merged.abort());
@@ -37,23 +37,23 @@ async function fetchWithTimeout(input: string | URL | Request, init?: RequestIni
     };
 
     const response = await fetch(input, fetchInit);
-    
+
     clearTimeout(timeout);
     return response;
   } catch (error: any) {
     clearTimeout(timeout);
-    
+
     if (error.name === 'AbortError' || error.code === 'UND_ERR_CONNECT_TIMEOUT' || error.cause?.code === 'UND_ERR_CONNECT_TIMEOUT') {
       const timeoutError = new Error(`Request timeout after 60 seconds`);
       (timeoutError as any).code = 'TIMEOUT';
       (timeoutError as any).cause = error.cause || error;
       throw timeoutError;
     }
-    
+
     if (error.cause?.code === 'EAI_AGAIN' || error.cause?.code === 'ENOTFOUND' || error.cause?.syscall === 'getaddrinfo') {
       (error as any).cause = error.cause;
     }
-    
+
     throw error;
   }
 }

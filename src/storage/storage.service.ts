@@ -34,7 +34,7 @@ export interface TeamCounts {
 
 @Injectable()
 export class StorageService {
-  constructor(private readonly supabaseService: SupabaseService) {}
+  constructor(private readonly supabaseService: SupabaseService) { }
 
 
   async getStorageQuota(
@@ -43,7 +43,7 @@ export class StorageService {
     accessToken?: string,
   ): Promise<{ quota: StorageQuota; teamCounts: TeamCounts }> {
     try {
-      const supabase = accessToken 
+      const supabase = accessToken
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 

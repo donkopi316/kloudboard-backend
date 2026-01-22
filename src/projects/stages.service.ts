@@ -10,7 +10,7 @@ import { UpdateStageDto } from './dto/update-stage.dto';
 
 @Injectable()
 export class StagesService {
-  constructor(private supabaseService: SupabaseService) {}
+  constructor(private supabaseService: SupabaseService) { }
 
 
   private async verifyProjectAccess(projectId: string, userId: string) {

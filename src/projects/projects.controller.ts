@@ -23,7 +23,7 @@ import { extractAccessToken } from '../common/utils/request.util';
 @Controller('api/projects')
 @UseGuards(SupabaseAuthGuard)
 export class ProjectsController {
-  constructor(private projectsService: ProjectsService) {}
+  constructor(private projectsService: ProjectsService) { }
 
   @Get(':projectId/videos/completed')
   async getCompletedVideos(
@@ -38,10 +38,10 @@ export class ProjectsController {
           HttpStatus.UNAUTHORIZED,
         );
       }
-      
+
       const accessToken = extractAccessToken(req);
       const targetUserId = userId || req.user.userId;
-      
+
       const result = await this.projectsService.getCompletedVideos(projectId, targetUserId, accessToken || undefined);
       return result;
     } catch (error) {
@@ -65,7 +65,7 @@ export class ProjectsController {
           HttpStatus.UNAUTHORIZED,
         );
       }
-      
+
       const accessToken = extractAccessToken(req);
       if (!accessToken) {
         throw new HttpException(
@@ -73,7 +73,7 @@ export class ProjectsController {
           HttpStatus.UNAUTHORIZED,
         );
       }
-      
+
       return await this.projectsService.getProjects(req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
@@ -98,7 +98,7 @@ export class ProjectsController {
           HttpStatus.UNAUTHORIZED,
         );
       }
-      
+
       const accessToken = extractAccessToken(req);
       return await this.projectsService.getVideos(projectId, req.user.userId, accessToken || undefined);
     } catch (error) {
@@ -119,7 +119,7 @@ export class ProjectsController {
     if (url.includes('/videos/completed')) {
       throw new HttpException('Route not found', HttpStatus.NOT_FOUND);
     }
-    
+
     try {
       const accessToken = extractAccessToken(req);
       return await this.projectsService.getProject(projectId, req.user.userId, accessToken || undefined);
@@ -251,13 +251,13 @@ export class ProjectsController {
 
       const accessToken = extractAccessToken(req);
       const result = await this.projectsService.getTeam(projectId, req.user.userId, accessToken || undefined);
-      
+
       return result || { members: [], invitations: [] };
     } catch (error: any) {
       if (error instanceof HttpException) {
         throw error;
       }
-      
+
       return { members: [], invitations: [] };
     }
   }

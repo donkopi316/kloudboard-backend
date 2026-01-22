@@ -24,7 +24,7 @@ interface CreateFolderDto {
 @Controller('api/projects/:projectId/drive/files')
 @UseGuards(SupabaseAuthGuard)
 export class DriveController {
-  constructor(private readonly driveService: DriveService) {}
+  constructor(private readonly driveService: DriveService) { }
 
   @Get()
   async getFiles(
@@ -39,8 +39,8 @@ export class DriveController {
       }
 
       const authHeader = req.headers.authorization;
-      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
-        ? authHeader.slice(7) 
+      const accessToken = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
         : null;
 
       return await this.driveService.getFiles(projectId, req.user.userId, accessToken, parentId, searchQuery);
@@ -63,8 +63,8 @@ export class DriveController {
       }
 
       const authHeader = req.headers.authorization;
-      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
-        ? authHeader.slice(7) 
+      const accessToken = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
         : null;
 
       return await this.driveService.getFile(projectId, fileId, req.user.userId, accessToken);
@@ -149,8 +149,8 @@ export class DriveController {
       }
 
       const authHeader = req.headers.authorization;
-      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
-        ? authHeader.slice(7) 
+      const accessToken = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
         : null;
 
       return await this.driveService.updateFile(projectId, fileId, body, req.user.userId, accessToken);
@@ -173,8 +173,8 @@ export class DriveController {
       }
 
       const authHeader = req.headers.authorization;
-      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
-        ? authHeader.slice(7) 
+      const accessToken = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
         : null;
 
       return await this.driveService.deleteFile(projectId, fileId, req.user.userId, accessToken);

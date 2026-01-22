@@ -8,4 +8,4 @@ import { SupabaseService } from '../supabase/supabase.service';
   providers: [CallBackService, SupabaseService],
   exports: [CallBackService],
 })
-export class CallBackModule {}
+export class CallBackModule { }

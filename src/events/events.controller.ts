@@ -21,7 +21,7 @@ import { extractAccessToken } from '../common/utils/request.util';
 @Controller('api/events')
 @UseGuards(SupabaseAuthGuard)
 export class EventsController {
-  constructor(private eventsService: EventsService) {}
+  constructor(private eventsService: EventsService) { }
 
   @Get()
   async getEvents(@Query('projectId') projectId: string, @Request() req: any) {

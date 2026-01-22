@@ -9,4 +9,4 @@ import { SupabaseModule } from '../supabase/supabase.module';
   providers: [MemoryService],
   exports: [MemoryService],
 })
-export class MemoryModule {}
+export class MemoryModule { }

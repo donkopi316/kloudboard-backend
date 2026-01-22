@@ -17,7 +17,7 @@ import { CreateMeetingDto } from './dto/create-meeting.dto';
 @Controller('api/meetings')
 @UseGuards(SupabaseAuthGuard)
 export class MeetingsController {
-  constructor(private meetingsService: MeetingsService) {}
+  constructor(private meetingsService: MeetingsService) { }
 
   @Get()
   async getMeetings(
@@ -37,8 +37,8 @@ export class MeetingsController {
       }
 
       const authHeader = req.headers.authorization;
-      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
-        ? authHeader.slice(7) 
+      const accessToken = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
         : null;
 
       return await this.meetingsService.getMeetings(projectId, req.user.userId, accessToken);

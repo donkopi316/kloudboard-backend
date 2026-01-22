@@ -18,7 +18,7 @@ import { UpdateNotificationPreferencesDto } from './dto/update-notification-pref
 @Controller('api/notifications')
 @UseGuards(SupabaseAuthGuard)
 export class NotificationsController {
-  constructor(private notificationsService: NotificationsService) {}
+  constructor(private notificationsService: NotificationsService) { }
 
   @Get()
   async getNotifications(
@@ -133,14 +133,14 @@ export class NotificationsController {
           }
         };
       }
-      
+
       const authHeader = req.headers.authorization;
-      const accessToken = authHeader && authHeader.startsWith('Bearer ') 
-        ? authHeader.slice(7) 
+      const accessToken = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
         : null;
-      
+
       const bypass = bypassRLS === 'true';
-      
+
       try {
         return await this.notificationsService.getPreferences(req.user.userId, accessToken, bypass);
       } catch {

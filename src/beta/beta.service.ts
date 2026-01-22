@@ -8,7 +8,7 @@ import { BetaSignupDto } from './dto/beta-signup.dto';
 
 @Injectable()
 export class BetaService {
-  constructor(private supabaseService: SupabaseService) {}
+  constructor(private supabaseService: SupabaseService) { }
 
   async signup(betaSignupDto: BetaSignupDto) {
     try {

@@ -16,7 +16,7 @@ export class DriveService {
   constructor(
     private readonly supabase: SupabaseService,
     private readonly b2: B2Service,
-  ) {}
+  ) { }
 
 
   async getFiles(
@@ -27,7 +27,7 @@ export class DriveService {
     searchQuery?: string,
   ) {
     try {
-      const supabase = accessToken 
+      const supabase = accessToken
         ? await this.supabase.getAuthenticatedClient(accessToken)
         : this.supabase.getClient();
 
@@ -65,7 +65,7 @@ export class DriveService {
     userId: string,
     accessToken?: string,
   ) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabase.getAuthenticatedClient(accessToken)
       : this.supabase.getClient();
 
@@ -98,7 +98,7 @@ export class DriveService {
     }
 
     try {
-      const supabase = accessToken 
+      const supabase = accessToken
         ? await this.supabase.getAuthenticatedClient(accessToken)
         : this.supabase.getClient();
 
@@ -233,7 +233,7 @@ export class DriveService {
       .single();
 
     if (dbError || !driveFile) {
-      await this.b2.deleteFile(B2_BUCKETS.DRIVE_FILES, storagePath).catch(() => {});
+      await this.b2.deleteFile(B2_BUCKETS.DRIVE_FILES, storagePath).catch(() => { });
       throw new Error(dbError?.message || 'Failed to create file record');
     }
 
@@ -254,7 +254,7 @@ export class DriveService {
     userId: string,
     accessToken?: string,
   ) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabase.getAuthenticatedClient(accessToken)
       : this.supabase.getClient();
 
@@ -286,7 +286,7 @@ export class DriveService {
     userId: string,
     accessToken?: string,
   ) {
-    const supabase = accessToken 
+    const supabase = accessToken
       ? await this.supabase.getAuthenticatedClient(accessToken)
       : this.supabase.getClient();
 

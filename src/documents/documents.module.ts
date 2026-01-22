@@ -10,4 +10,4 @@ import { StorageModule } from '../storage/storage.module';
   providers: [DocumentsService],
   exports: [DocumentsService],
 })
-export class DocumentsModule {}
+export class DocumentsModule { }

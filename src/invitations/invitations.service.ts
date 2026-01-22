@@ -7,7 +7,7 @@ import { SupabaseService } from '../supabase/supabase.service';
 
 @Injectable()
 export class InvitationsService {
-  constructor(private supabaseService: SupabaseService) {}
+  constructor(private supabaseService: SupabaseService) { }
 
 
   async getPendingInvitations(userId: string) {

@@ -8,12 +8,12 @@ import { CreateMeetingDto } from './dto/create-meeting.dto';
 
 @Injectable()
 export class MeetingsService {
-  constructor(private supabaseService: SupabaseService) {}
+  constructor(private supabaseService: SupabaseService) { }
 
 
   async getMeetings(projectId: string, userId: string, accessToken?: string) {
     try {
-      const supabase = accessToken 
+      const supabase = accessToken
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 

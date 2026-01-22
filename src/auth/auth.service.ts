@@ -16,7 +16,7 @@ export class AuthService {
   constructor(
     private supabaseService: SupabaseService,
     private jwtService: JwtService,
-  ) {}
+  ) { }
 
   async signUp(signUpDto: SignUpDto): Promise<AuthResponseDto> {
     try {
@@ -48,7 +48,7 @@ export class AuthService {
         },
       };
     } catch (error: any) {
-      const isNetworkError = 
+      const isNetworkError =
         error?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
         error?.code === 'TIMEOUT' ||
         error?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
@@ -58,7 +58,7 @@ export class AuthService {
         error?.message?.includes('fetch failed') ||
         error?.message?.includes('getaddrinfo') ||
         error?.cause?.syscall === 'getaddrinfo';
-      
+
       if (isNetworkError) {
         throw new HttpException(
           {
@@ -69,7 +69,7 @@ export class AuthService {
           HttpStatus.SERVICE_UNAVAILABLE,
         );
       }
-      
+
       if (!(error instanceof BadRequestException)) {
         console.error('[AUTH SERVICE] Signup failed:', error);
       }
@@ -120,7 +120,7 @@ export class AuthService {
         },
       };
     } catch (error: any) {
-      const isNetworkError = 
+      const isNetworkError =
         error?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
         error?.code === 'TIMEOUT' ||
         error?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
@@ -131,7 +131,7 @@ export class AuthService {
         error?.message?.includes('getaddrinfo') ||
         error?.name === 'AbortError' ||
         error?.cause?.syscall === 'getaddrinfo';
-      
+
       if (isNetworkError) {
         throw new HttpException(
           {
@@ -142,7 +142,7 @@ export class AuthService {
           HttpStatus.SERVICE_UNAVAILABLE,
         );
       }
-      
+
       if (error instanceof UnauthorizedException) {
         throw error;
       }
@@ -157,7 +157,7 @@ export class AuthService {
     try {
       const userId = data.user?.userId || data.user?.id;
       const userEmail = data.user?.email;
-      
+
       if (!userId || !userEmail) {
         throw new UnauthorizedException('User not authenticated');
       }

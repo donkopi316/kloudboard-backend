@@ -13,7 +13,7 @@ import { FeedbackService } from './feedback.service';
 
 @Controller('api/feedback')
 export class FeedbackController {
-  constructor(private readonly feedbackService: FeedbackService) {}
+  constructor(private readonly feedbackService: FeedbackService) { }
 
   @Post()
   @UseGuards(SupabaseAuthGuard)

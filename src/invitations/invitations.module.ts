@@ -9,4 +9,4 @@ import { SupabaseModule } from '../supabase/supabase.module';
   providers: [InvitationsService],
   exports: [InvitationsService],
 })
-export class InvitationsModule {}
+export class InvitationsModule { }

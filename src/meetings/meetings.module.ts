@@ -10,4 +10,4 @@ import { AuthModule } from '../auth/auth.module';
   providers: [MeetingsService],
   exports: [MeetingsService],
 })
-export class MeetingsModule {}
+export class MeetingsModule { }

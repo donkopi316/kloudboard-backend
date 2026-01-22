@@ -10,4 +10,4 @@ import { AuthModule } from '../auth/auth.module';
   providers: [EventsService],
   exports: [EventsService],
 })
-export class EventsModule {}
+export class EventsModule { }

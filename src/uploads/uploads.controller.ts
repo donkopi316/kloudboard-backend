@@ -16,7 +16,7 @@ import { UploadsService } from './uploads.service';
 @Controller('api/uploads')
 @UseGuards(AuthGuard('jwt'))
 export class UploadsController {
-  constructor(private uploadsService: UploadsService) {}
+  constructor(private uploadsService: UploadsService) { }
 
   @Post('avatar')
   @UseInterceptors(FileInterceptor('file'))

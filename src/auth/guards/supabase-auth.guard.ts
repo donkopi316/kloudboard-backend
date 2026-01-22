@@ -8,7 +8,7 @@ import { SupabaseService } from '../../supabase/supabase.service';
 
 @Injectable()
 export class SupabaseAuthGuard implements CanActivate {
-  constructor(private supabaseService: SupabaseService) {}
+  constructor(private supabaseService: SupabaseService) { }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
@@ -29,7 +29,7 @@ export class SupabaseAuthGuard implements CanActivate {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
         const supabase = await this.supabaseService.getAuthenticatedClient(token);
-        
+
         const getUserPromise = supabase.auth.getUser(token);
         const timeoutPromise = new Promise<never>((_, reject) => {
           setTimeout(() => reject(new Error('Authentication timeout')), 45000);
@@ -57,8 +57,8 @@ export class SupabaseAuthGuard implements CanActivate {
         if (error instanceof UnauthorizedException) {
           throw error;
         }
-        
-        const isNetworkError = 
+
+        const isNetworkError =
           error?.message?.includes('timeout') ||
           error?.message?.includes('fetch failed') ||
           error?.message?.includes('Authentication timeout') ||

@@ -22,7 +22,7 @@ import { CreateCommentReplyDto } from './dto/create-comment-reply.dto';
 @Controller('api/documents')
 @UseGuards(AuthGuard('jwt'))
 export class DocumentsController {
-  constructor(private documentsService: DocumentsService) {}
+  constructor(private documentsService: DocumentsService) { }
 
   @Get(':documentId/comments')
   async getComments(
