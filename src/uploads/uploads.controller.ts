@@ -10,11 +10,11 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { AuthGuard } from '@nestjs/passport';
+import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { UploadsService } from './uploads.service';
 
 @Controller('api/uploads')
-@UseGuards(AuthGuard('jwt'))
+@UseGuards(SupabaseAuthGuard)
 export class UploadsController {
   constructor(private uploadsService: UploadsService) { }
 
