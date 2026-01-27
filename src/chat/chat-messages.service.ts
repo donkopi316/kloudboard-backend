@@ -373,6 +373,34 @@ export class ChatMessagesService {
       throw new Error(`Failed to update message: ${error.message}`);
     }
 
+    const channelId = (message as { channel_id: string }).channel_id;
+    Promise.resolve().then(async () => {
+      try {
+        const broadcastChannel = supabase.channel(`channel:${channelId}`, {
+          config: { broadcast: { self: true } },
+        });
+        broadcastChannel.subscribe();
+        broadcastChannel
+          .send({
+            type: 'broadcast',
+            event: 'message_updated',
+            payload: {
+              message_id: messageId,
+              channel_id: channelId,
+              content: updateMessageDto.content,
+              is_edited: true,
+              updated_at: data?.[0]?.updated_at ?? new Date().toISOString(),
+            },
+          })
+          .catch(() => { });
+        setTimeout(() => {
+          supabase.removeChannel(broadcastChannel).catch(() => { });
+        }, 100);
+      } catch {
+        // Silently handle - message was already updated
+      }
+    });
+
     return { success: true, data: data?.[0] };
   }
 
@@ -424,6 +452,31 @@ export class ChatMessagesService {
     if (error) {
       throw new Error(`Failed to delete message: ${error.message}`);
     }
+
+    const channelId = (message as { channel_id: string }).channel_id;
+    Promise.resolve().then(async () => {
+      try {
+        const broadcastChannel = supabase.channel(`channel:${channelId}`, {
+          config: { broadcast: { self: true } },
+        });
+        broadcastChannel.subscribe();
+        broadcastChannel
+          .send({
+            type: 'broadcast',
+            event: 'message_deleted',
+            payload: {
+              message_id: messageId,
+              channel_id: channelId,
+            },
+          })
+          .catch(() => { });
+        setTimeout(() => {
+          supabase.removeChannel(broadcastChannel).catch(() => { });
+        }, 100);
+      } catch {
+        // Silently handle - message was already deleted
+      }
+    });
 
     return { success: true, data: data?.[0] };
   }
