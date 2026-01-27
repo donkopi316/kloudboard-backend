@@ -4,16 +4,23 @@ import {
   ForbiddenException,
   BadRequestException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { SupabaseService } from '../supabase/supabase.service';
+import { EmailService } from '../email/email.service';
 import { UpdateProjectDto } from './dto/update-project.dto';
 import { AddTeamMemberDto } from './dto/add-team-member.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
 import { InviteTeamMemberDto } from './dto/invite-team-member.dto';
 import { randomUUID } from 'crypto';
+import { response } from 'express';
 
 @Injectable()
 export class ProjectsService {
-  constructor(private supabaseService: SupabaseService) { }
+  constructor(
+    private supabaseService: SupabaseService,
+    private emailService: EmailService,
+    private config: ConfigService,
+  ) { }
 
 
   async getProjects(userId: string, accessToken?: string) {
@@ -170,6 +177,7 @@ export class ProjectsService {
     userId: string,
     inviteTeamMemberDto: InviteTeamMemberDto,
     accessToken?: string,
+    inviterEmail?: string,
   ) {
     const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
@@ -177,7 +185,7 @@ export class ProjectsService {
 
     const { data: project, error: projectError } = await supabase
       .from('projects')
-      .select('user_id')
+      .select('user_id, name')
       .eq('id', projectId)
       .single();
 
@@ -208,14 +216,14 @@ export class ProjectsService {
 
     const { data: existingInvite } = await supabase
       .from('project_invitations')
-      .select('id')
+      .select('id, token')
       .eq('project_id', projectId)
       .eq('email', inviteTeamMemberDto.email)
       .eq('status', 'pending')
       .maybeSingle();
 
     if (existingInvite?.id) {
-      return { success: true, invitation: { token: existingInvite.id } };
+      return { success: true, invitation: { token: existingInvite.token } };
     }
 
     const expiresAt = new Date();
@@ -254,6 +262,27 @@ export class ProjectsService {
 
     if (error) {
       throw new Error(`Failed to create invitation: ${error.message}`);
+    }
+
+    const appUrl =
+      this.config.get<string>('APP_URL') ??
+      this.config.get<string>('FRONTEND_URL') ??
+      'http://localhost:3000';
+    const inviteLink = `${appUrl.replace(/\/$/, '')}/invite/${token}`;
+
+    const emailResult = await this.emailService.sendInvitationEmail({
+      to: inviteTeamMemberDto.email,
+      projectName: (project as { name?: string }).name ?? 'Project',
+      inviterEmail: inviterEmail ?? 'A team member',
+      role: roleInfo.role,
+      inviteLink,
+    });
+
+    if (!emailResult.success) {
+      console.error(
+        '[ProjectsService] Failed to send invitation email:',
+        emailResult.error,
+      );
     }
 
     return {
@@ -453,28 +482,7 @@ export class ProjectsService {
 
   async getTeam(projectId: string, userId: string, accessToken?: string) {
     try {
-      let supabase;
-      try {
-        supabase = accessToken
-          ? await this.supabaseService.getAuthenticatedClient(accessToken)
-          : this.supabaseService.getClient();
-      } catch (networkError: any) {
-        const isNetworkError =
-          networkError?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
-          networkError?.code === 'TIMEOUT' ||
-          networkError?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
-          networkError?.cause?.code === 'EAI_AGAIN' ||
-          networkError?.cause?.code === 'ENOTFOUND' ||
-          networkError?.message?.includes('timeout') ||
-          networkError?.message?.includes('fetch failed') ||
-          networkError?.message?.includes('getaddrinfo') ||
-          networkError?.cause?.syscall === 'getaddrinfo';
-
-        if (isNetworkError) {
-          return { members: [], invitations: [] };
-        }
-        throw networkError;
-      }
+      const supabase = this.supabaseService.getServiceClient();
 
       let project;
       try {
@@ -521,7 +529,6 @@ export class ProjectsService {
             .eq('project_id', projectId)
             .eq('user_id', userId)
             .single();
-
           if (memberError) {
             const isNetworkError =
               memberError.message?.includes('timeout') ||
@@ -558,7 +565,6 @@ export class ProjectsService {
           .select('*')
           .eq('project_id', projectId)
           .order('created_at', { ascending: true });
-
         if (membersError) {
           const isNetworkError =
             membersError.message?.includes('timeout') ||
@@ -570,7 +576,27 @@ export class ProjectsService {
           return { members: [], invitations: [] };
         }
 
-        members = membersData || [];
+        const userIds = (membersData || []).map((m: any) => m.user_id).filter(Boolean);
+        let userMap = new Map();
+
+        if (userIds.length > 0) {
+          const { data: users } = await supabase
+            .from('users')
+            .select('id, email, full_name, avatar_url')
+            .in('id', userIds);
+
+          userMap = new Map((users || []).map((u: any) => [u.id, u]));
+        }
+
+        members = (membersData || []).map((member: any) => {
+          const user = userMap.get(member.user_id);
+          return {
+            ...member,
+            email: user?.email || null,
+            full_name: user?.full_name || null,
+            avatar_url: user?.avatar_url || null,
+          };
+        });
       } catch (membersError: any) {
         const isNetworkError =
           membersError?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
@@ -609,30 +635,28 @@ export class ProjectsService {
 
   async getTeamWithNames(projectId: string, userId: string, accessToken?: string) {
     try {
-      const supabase = accessToken
-        ? await this.supabaseService.getAuthenticatedClient(accessToken)
-        : this.supabaseService.getClient();
+      const supabase = this.supabaseService.getServiceClient();
 
-      const { data: project } = await supabase
+      const { data: project, error: projectError } = await supabase
         .from('projects')
         .select('user_id')
         .eq('id', projectId)
-        .single();
+        .maybeSingle();
 
-      if (!project) {
+      if (projectError || !project) {
         throw new NotFoundException('Project not found');
       }
 
       const isOwner = project.user_id === userId;
       if (!isOwner) {
-        const { data: member } = await supabase
+        const { data: member, error: memberError } = await supabase
           .from('project_members')
           .select('id')
           .eq('project_id', projectId)
           .eq('user_id', userId)
-          .single();
+          .maybeSingle();
 
-        if (!member) {
+        if (memberError || !member) {
           throw new ForbiddenException('You do not have access to this project');
         }
       }

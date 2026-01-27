@@ -2,18 +2,17 @@ import {
   Controller,
   Get,
   Post,
-  Body,
   UseGuards,
   Request,
   Param,
   HttpException,
   HttpStatus,
 } from '@nestjs/common';
-import { AuthGuard } from '@nestjs/passport';
+import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { InvitationsService } from './invitations.service';
 
 @Controller('api/invitations')
-@UseGuards(AuthGuard('jwt'))
+@UseGuards(SupabaseAuthGuard)
 export class InvitationsController {
   constructor(private invitationsService: InvitationsService) { }
 
@@ -32,18 +31,19 @@ export class InvitationsController {
     }
   }
 
-  @Post(':invitationId/accept')
+  @Post(':invitationToken/accept')
   async acceptInvitation(
-    @Param('invitationId') invitationId: string,
+    @Param('invitationToken') invitationToken: string,
     @Request() req: any,
   ) {
     try {
       return await this.invitationsService.acceptInvitation(
-        invitationId,
+        invitationToken,
         req.user.userId,
       );
     } catch (error) {
-      const message = error instanceof Error ? error.message : '';
+      console.error('[InvitationsController] Error accepting invitation:', error);
+      const message = error instanceof Error ? error.message : String(error);
       if (message.includes('not found')) {
         throw new HttpException(message, HttpStatus.NOT_FOUND);
       }
@@ -57,14 +57,14 @@ export class InvitationsController {
     }
   }
 
-  @Post(':invitationId/decline')
+  @Post(':invitationToken/decline')
   async declineInvitation(
-    @Param('invitationId') invitationId: string,
+    @Param('invitationToken') invitationToken: string,
     @Request() req: any,
   ) {
     try {
       return await this.invitationsService.declineInvitation(
-        invitationId,
+        invitationToken,
         req.user.userId,
       );
     } catch (error) {

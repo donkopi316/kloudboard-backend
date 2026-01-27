@@ -1,0 +1,261 @@
+import {
+  Injectable,
+  NotFoundException,
+  ForbiddenException,
+} from '@nestjs/common';
+import { SupabaseService } from '../supabase/supabase.service';
+import { ChatAccessService } from './chat-access.service';
+import { CreateDmDto } from './dto/create-dm.dto';
+import { CreateChannelDto } from './dto/create-channel.dto';
+
+@Injectable()
+export class ChatChannelsService {
+  constructor(
+    private supabaseService: SupabaseService,
+    private chatAccessService: ChatAccessService,
+  ) {}
+
+  async createOrGetDm(
+    projectId: string,
+    userId: string,
+    createDmDto: CreateDmDto,
+    _accessToken?: string,
+  ) {
+    const supabase = this.supabaseService.getServiceClient();
+
+    await this.chatAccessService.verifyProjectAccess(projectId, userId);
+
+    const otherUserId = createDmDto.user_id;
+
+    if (otherUserId === userId) {
+      throw new ForbiddenException('Cannot create DM with yourself');
+    }
+
+    const { data: project } = await supabase
+      .from('projects')
+      .select('user_id')
+      .eq('id', projectId)
+      .maybeSingle();
+
+    if (!project) {
+      throw new NotFoundException('Project not found');
+    }
+
+    const isOtherUserOwner = project.user_id === otherUserId;
+    if (!isOtherUserOwner) {
+      const { data: otherMember } = await supabase
+        .from('project_members')
+        .select('id')
+        .eq('project_id', projectId)
+        .eq('user_id', otherUserId)
+        .maybeSingle();
+
+      if (!otherMember) {
+        throw new ForbiddenException(
+          'The other user is not a member of this project',
+        );
+      }
+    }
+
+    const { data: existingChannels } = await supabase
+      .from('chat_channels')
+      .select(
+        `
+        *,
+        channel_members!inner(user_id)
+      `,
+      )
+      .eq('project_id', projectId)
+      .eq('type', 'dm');
+
+    if (existingChannels) {
+      for (const channel of existingChannels) {
+        const memberUserIds = (channel.channel_members || []).map(
+          (m: any) => m.user_id,
+        );
+        if (
+          memberUserIds.length === 2 &&
+          memberUserIds.includes(userId) &&
+          memberUserIds.includes(otherUserId)
+        ) {
+          return { channel };
+        }
+      }
+    }
+
+    const { data: newChannel, error: channelError } = await supabase
+      .from('chat_channels')
+      .insert({
+        project_id: projectId,
+        type: 'dm',
+        name: null,
+        description: null,
+        created_by: userId,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .select()
+      .single();
+
+    if (channelError || !newChannel) {
+      throw new Error(
+        `Failed to create DM channel: ${channelError?.message || 'Unknown error'}`,
+      );
+    }
+
+    const { error: membersError } = await supabase
+      .from('channel_members')
+      .insert([
+        {
+          channel_id: newChannel.id,
+          user_id: userId,
+          joined_at: new Date().toISOString(),
+        },
+        {
+          channel_id: newChannel.id,
+          user_id: otherUserId,
+          joined_at: new Date().toISOString(),
+        },
+      ]);
+
+    if (membersError) {
+      throw new Error(
+        `Failed to add members to DM channel: ${membersError.message}`,
+      );
+    }
+
+    return { channel: newChannel };
+  }
+
+  async createChannel(
+    projectId: string,
+    userId: string,
+    createChannelDto: CreateChannelDto,
+    _accessToken?: string,
+  ) {
+    const supabase = this.supabaseService.getServiceClient();
+
+    const { isOwner } =
+      await this.chatAccessService.verifyProjectAccess(projectId, userId);
+
+    if (!isOwner) {
+      throw new ForbiddenException('Only project owners can create channels');
+    }
+
+    const { data: channel, error: channelError } = await supabase
+      .from('chat_channels')
+      .insert({
+        project_id: projectId,
+        type: 'channel',
+        name: createChannelDto.name,
+        description: createChannelDto.description || null,
+        created_by: userId,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .select()
+      .single();
+
+    if (channelError || !channel) {
+      throw new Error(
+        `Failed to create channel: ${channelError?.message || 'Unknown error'}`,
+      );
+    }
+
+    const uniqueMemberIds = [
+      ...new Set([userId, ...createChannelDto.member_ids]),
+    ];
+
+    const membersToAdd = uniqueMemberIds.map((memberId) => ({
+      channel_id: channel.id,
+      user_id: memberId,
+      joined_at: new Date().toISOString(),
+    }));
+
+    const { data: insertedMembers, error: membersError } = await supabase
+      .from('channel_members')
+      .insert(membersToAdd)
+      .select();
+
+    if (membersError) {
+      await supabase.from('chat_channels').delete().eq('id', channel.id);
+      throw new Error(
+        `Failed to add members to channel: ${membersError.message}`,
+      );
+    }
+
+    if (!insertedMembers || insertedMembers.length === 0) {
+      await supabase.from('chat_channels').delete().eq('id', channel.id);
+      throw new Error(
+        'Failed to add members to channel: No members were inserted',
+      );
+    }
+
+    const creatorIsMember = insertedMembers.some((m) => m.user_id === userId);
+    if (!creatorIsMember) {
+      await supabase.from('chat_channels').delete().eq('id', channel.id);
+      throw new Error('Channel creator must be a member');
+    }
+
+    return { channel };
+  }
+
+  async getChannels(
+    projectId: string,
+    userId: string,
+    _accessToken?: string,
+  ) {
+    const supabase = this.supabaseService.getServiceClient();
+
+    await this.chatAccessService.verifyProjectAccess(projectId, userId);
+
+    const { data: allChannels, error: channelsError } = await supabase
+      .from('chat_channels')
+      .select('*')
+      .eq('project_id', projectId)
+      .order('created_at', { ascending: true });
+
+    if (channelsError) {
+      throw new Error(`Failed to fetch channels: ${channelsError.message}`);
+    }
+
+    if (!allChannels || allChannels.length === 0) {
+      return { channels: [] };
+    }
+
+    const channelIds = allChannels.map((c) => c.id);
+    const { data: allMembers, error: membersError } = await supabase
+      .from('channel_members')
+      .select('id, channel_id, user_id, last_read_at, joined_at')
+      .in('channel_id', channelIds);
+
+    if (membersError) {
+      throw new Error(
+        `Failed to fetch channel members: ${membersError.message}`,
+      );
+    }
+
+    const userMemberChannelIds = new Set(
+      (allMembers || [])
+        .filter((m) => m.user_id === userId)
+        .map((m) => m.channel_id),
+    );
+
+    const membersByChannel = new Map<string, typeof allMembers>();
+    (allMembers || []).forEach((member) => {
+      if (!membersByChannel.has(member.channel_id)) {
+        membersByChannel.set(member.channel_id, []);
+      }
+      membersByChannel.get(member.channel_id)!.push(member);
+    });
+
+    const channels = allChannels
+      .filter((channel) => userMemberChannelIds.has(channel.id))
+      .map((channel) => ({
+        ...channel,
+        members: membersByChannel.get(channel.id) || [],
+      }));
+
+    return { channels };
+  }
+}

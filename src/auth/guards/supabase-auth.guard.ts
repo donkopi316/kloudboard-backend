@@ -6,9 +6,35 @@ import {
 } from '@nestjs/common';
 import { SupabaseService } from '../../supabase/supabase.service';
 
+interface CachedUser {
+  user: any;
+  expiresAt: number;
+}
+
 @Injectable()
 export class SupabaseAuthGuard implements CanActivate {
+  private userCache = new Map<string, CachedUser>();
+  private readonly CACHE_TTL = 30000; // 30 seconds
+
   constructor(private supabaseService: SupabaseService) { }
+
+  private getCachedUser(token: string): any | null {
+    const cached = this.userCache.get(token);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.user;
+    }
+    if (cached) {
+      this.userCache.delete(token);
+    }
+    return null;
+  }
+
+  private setCachedUser(token: string, user: any): void {
+    this.userCache.set(token, {
+      user,
+      expiresAt: Date.now() + this.CACHE_TTL,
+    });
+  }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
@@ -22,6 +48,17 @@ export class SupabaseAuthGuard implements CanActivate {
 
     if (!token) {
       throw new UnauthorizedException('Invalid authorization token');
+    }
+
+    // Check cache first
+    const cachedUser = this.getCachedUser(token);
+    if (cachedUser) {
+      request.user = {
+        ...cachedUser,
+        userId: cachedUser.id,
+        email: cachedUser.email,
+      };
+      return true;
     }
 
     const maxRetries = 2;
@@ -45,6 +82,9 @@ export class SupabaseAuthGuard implements CanActivate {
         if (error || !user) {
           throw new UnauthorizedException('Invalid or expired token');
         }
+
+        // Cache the user
+        this.setCachedUser(token, user);
 
         request.user = {
           ...user,

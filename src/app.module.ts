@@ -15,6 +15,7 @@ import { StorageModule } from "./storage/storage.module";
 import { CallBackModule } from "./callback/callback.module";
 import { DriveModule } from "./drive/drive.module";
 import { BetaModule } from "./beta/beta.module";
+import { EmailModule } from "./email/email.module";
 import { MemoryModule } from "./memory/memory.module";
 import { EconomyModule } from "./economy/economy.module";
 import { FeedbackModule } from "./feedback/feedback.module";
@@ -39,6 +40,7 @@ import { FeedbackModule } from "./feedback/feedback.module";
     CallBackModule,
     DriveModule,
     BetaModule,
+    EmailModule,
     MemoryModule,
     EconomyModule,
     FeedbackModule,

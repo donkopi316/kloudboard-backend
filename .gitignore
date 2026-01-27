@@ -5,4 +5,5 @@ dist
 .env
 .DS_Store
 .next
+.env.sample
 coverage

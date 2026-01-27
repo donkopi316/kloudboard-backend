@@ -93,7 +93,11 @@ async function bootstrap() {
                 error?.code === "UND_ERR_CONNECT_TIMEOUT" ||
                 error?.message?.includes("timeout") ||
                 error?.message?.includes("fetch failed");
-              if (!isNetworkError) {
+              const isExpiredToken =
+                error?.message?.includes("token is expired") ||
+                error?.message?.includes("invalid claims") ||
+                error?.message?.includes("invalid JWT");
+              if (!isNetworkError && !isExpiredToken) {
                 console.error(
                   "[Auth Middleware] getUser error:",
                   error.message,
@@ -111,15 +115,20 @@ async function bootstrap() {
               getUserError?.message?.includes("getaddrinfo") ||
               getUserError?.name === "AbortError" ||
               getUserError?.cause?.syscall === "getaddrinfo";
+            const isExpiredToken =
+              getUserError?.message?.includes("token is expired") ||
+              getUserError?.message?.includes("invalid claims") ||
+              getUserError?.message?.includes("invalid JWT");
 
             if (isNetworkError) {
               return;
             }
-
-            console.error(
-              "[Auth Middleware] Non-network error:",
-              getUserError?.message,
-            );
+            if (!isExpiredToken) {
+              console.error(
+                "[Auth Middleware] Non-network error:",
+                getUserError?.message,
+              );
+            }
           }
         } catch (authError: any) {
           const isNetworkError =
@@ -131,8 +140,12 @@ async function bootstrap() {
             authError?.message?.includes("fetch failed") ||
             authError?.message?.includes("getaddrinfo") ||
             authError?.cause?.syscall === "getaddrinfo";
+          const isExpiredToken =
+            authError?.message?.includes("token is expired") ||
+            authError?.message?.includes("invalid claims") ||
+            authError?.message?.includes("invalid JWT");
 
-          if (!isNetworkError) {
+          if (!isNetworkError && !isExpiredToken) {
             console.error("[Auth Middleware] Auth error:", authError?.message);
           }
         }

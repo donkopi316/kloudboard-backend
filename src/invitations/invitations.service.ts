@@ -33,14 +33,15 @@ export class InvitationsService {
   }
 
 
-  async acceptInvitation(invitationId: string, userId: string) {
-    const supabase = this.supabaseService.getClient();
+  async acceptInvitation(invitationToken: string, userId: string) {
+    const supabase = this.supabaseService.getServiceClient();
 
     const { data: invitation, error: invError } = await supabase
       .from('project_invitations')
       .select('*')
-      .eq('id', invitationId)
-      .single();
+      .eq('token', invitationToken)
+      .eq('status', 'pending')
+      .maybeSingle();
 
     if (invError || !invitation) {
       throw new NotFoundException('Invitation not found');
@@ -53,64 +54,83 @@ export class InvitationsService {
       throw new BadRequestException('Invitation has expired');
     }
 
-    if (invitation.status !== 'pending') {
-      throw new BadRequestException('Invitation has already been processed');
+    const { data: existingMember, error: existingMemberError } = await supabase
+      .from('project_members')
+      .select('id')
+      .eq('project_id', invitation.project_id)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (existingMemberError) {
+      console.error('Error checking existing member:', existingMemberError);
     }
 
     const { data, error } = await supabase
       .from('project_invitations')
       .update({
         status: 'accepted',
-        responded_at: new Date().toISOString(),
+        accepted_at: new Date().toISOString(),
       })
-      .eq('id', invitationId)
+      .eq('id', invitation.id)
       .select();
 
     if (error) {
       throw new Error(`Failed to accept invitation: ${error.message}`);
     }
 
-    const { error: teamError } = await supabase
-      .from('project_team_members')
-      .insert({
-        project_id: invitation.project_id,
-        user_id: userId,
-        role: invitation.role || 'member',
-        created_at: new Date().toISOString(),
-      });
+    if (!existingMember) {
+      const { error: teamError } = await supabase
+        .from('project_members')
+        .insert({
+          project_id: invitation.project_id,
+          user_id: userId,
+          role: invitation.role || 'member',
+          created_at: new Date().toISOString(),
+        });
 
-    if (teamError) {
-      throw new Error(`Failed to add team member: ${teamError.message}`);
+      if (teamError) {
+        throw new Error(`Failed to add team member: ${teamError.message}`);
+      }
     }
 
-    return { success: true, data: data?.[0] };
+    const { data: project, error: projectError } = await supabase
+      .from('projects')
+      .select('id, name')
+      .eq('id', invitation.project_id)
+      .maybeSingle();
+
+    if (projectError) {
+      console.error('Error fetching project:', projectError);
+    }
+
+    return {
+      success: true,
+      data: data?.[0],
+      project: project ? { id: project.id, name: project.name } : undefined,
+    };
   }
 
 
-  async declineInvitation(invitationId: string, userId: string) {
-    const supabase = this.supabaseService.getClient();
+  async declineInvitation(invitationToken: string, userId: string) {
+    const supabase = this.supabaseService.getServiceClient();
 
     const { data: invitation, error: invError } = await supabase
       .from('project_invitations')
       .select('*')
-      .eq('id', invitationId)
-      .single();
+      .eq('token', invitationToken)
+      .eq('status', 'pending')
+      .maybeSingle();
 
     if (invError || !invitation) {
       throw new NotFoundException('Invitation not found');
-    }
-
-    if (invitation.status !== 'pending') {
-      throw new BadRequestException('Invitation has already been processed');
     }
 
     const { data, error } = await supabase
       .from('project_invitations')
       .update({
         status: 'declined',
-        responded_at: new Date().toISOString(),
       })
-      .eq('id', invitationId)
+      .eq('id', invitation.id)
       .select();
 
     if (error) {

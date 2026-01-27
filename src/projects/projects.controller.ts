@@ -309,6 +309,7 @@ export class ProjectsController {
         req.user.userId,
         inviteTeamMemberDto,
         accessToken || undefined,
+        req.user?.email,
       );
     } catch (error) {
       console.error('[ProjectsController] inviteTeamMember failed:', error);

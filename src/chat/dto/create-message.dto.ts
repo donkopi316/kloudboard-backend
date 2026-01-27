@@ -10,4 +10,8 @@ export class CreateMessageDto {
   @IsOptional()
   @IsArray()
   attachments?: string[];
+
+  @IsOptional()
+  @IsString()
+  parent_id?: string;
 }

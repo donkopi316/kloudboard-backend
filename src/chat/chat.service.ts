@@ -1,102 +1,276 @@
-import {
-  Injectable,
-  NotFoundException,
-  ForbiddenException,
-} from '@nestjs/common';
-import { SupabaseService } from '../supabase/supabase.service';
+import { Injectable } from '@nestjs/common';
+import { ChatInboxService } from './chat-inbox.service';
+import { ChatChannelsService } from './chat-channels.service';
+import { ChatMessagesService } from './chat-messages.service';
+import { ChatPinsService } from './chat-pins.service';
+import { ChatReactionsService } from './chat-reactions.service';
+import { ChatMetadataService } from './chat-metadata.service';
 import { CreateMessageDto } from './dto/create-message.dto';
 import { MarkInboxReadDto } from './dto/mark-inbox-read.dto';
+import { CreateDmDto } from './dto/create-dm.dto';
+import { CreateChannelDto } from './dto/create-channel.dto';
+import { UpdateMessageDto } from './dto/update-message.dto';
+import { MarkInboxReadBulkDto } from './dto/mark-inbox-read-bulk.dto';
+import { AddReactionDto } from './dto/add-reaction.dto';
 
+/**
+ * Facade over chat sub-services. Keeps the same public API as before
+ * so controllers remain unchanged. Implementation is split into:
+ * - ChatAccessService: project access verification
+ * - ChatInboxService: inbox, mark-read, bulk
+ * - ChatChannelsService: DMs, channels, getChannels
+ * - ChatMessagesService: message CRUD, createMessage
+ * - ChatPinsService: pinned messages
+ * - ChatReactionsService: reactions
+ * - ChatMetadataService: bulk metadata (threads + reactions)
+ */
 @Injectable()
 export class ChatService {
-  constructor(private supabaseService: SupabaseService) { }
-
+  constructor(
+    private readonly chatInboxService: ChatInboxService,
+    private readonly chatChannelsService: ChatChannelsService,
+    private readonly chatMessagesService: ChatMessagesService,
+    private readonly chatPinsService: ChatPinsService,
+    private readonly chatReactionsService: ChatReactionsService,
+    private readonly chatMetadataService: ChatMetadataService,
+  ) { }
 
   async getInbox(userId: string) {
-    const supabase = this.supabaseService.getClient();
-
-    const { data: inboxItems, error } = await supabase
-      .from('chat_inbox')
-      .select(
-        `
-        *,
-        message:chat_messages(*),
-        channel:chat_channels(id, name),
-        project:projects(id, name)
-      `,
-      )
-      .eq('user_id', userId)
-      .order('created_at', { ascending: false });
-
-    if (error) {
-      throw new Error(`Failed to fetch chat inbox: ${error.message}`);
-    }
-
-    return { items: inboxItems || [] };
+    return this.chatInboxService.getInbox(userId);
   }
-
 
   async markAsRead(userId: string, markAsReadDto: MarkInboxReadDto) {
-    const supabase = this.supabaseService.getClient();
-
-    const { data: inboxItem, error: fetchError } = await supabase
-      .from('chat_inbox')
-      .select('user_id')
-      .eq('id', markAsReadDto.inboxId)
-      .single();
-
-    if (fetchError || !inboxItem) {
-      throw new NotFoundException('Inbox item not found');
-    }
-
-    if (inboxItem.user_id !== userId) {
-      throw new ForbiddenException(
-        'You do not have access to this inbox item',
-      );
-    }
-
-    const { data, error } = await supabase
-      .from('chat_inbox')
-      .update({ read: true, updated_at: new Date().toISOString() })
-      .eq('id', markAsReadDto.inboxId)
-      .select();
-
-    if (error) {
-      throw new Error(`Failed to update inbox: ${error.message}`);
-    }
-
-    return { success: true, data: data?.[0] };
+    return this.chatInboxService.markAsRead(userId, markAsReadDto);
   }
 
-
   async createMessage(userId: string, createMessageDto: CreateMessageDto) {
-    const supabase = this.supabaseService.getClient();
+    return this.chatMessagesService.createMessage(
+      userId,
+      createMessageDto,
+    );
+  }
 
-    const { data: channel, error: channelError } = await supabase
-      .from('chat_channels')
-      .select('id, project_id')
-      .eq('id', createMessageDto.channelId)
-      .single();
+  async createOrGetDm(
+    projectId: string,
+    userId: string,
+    createDmDto: CreateDmDto,
+    accessToken?: string,
+  ) {
+    return this.chatChannelsService.createOrGetDm(
+      projectId,
+      userId,
+      createDmDto,
+      accessToken,
+    );
+  }
 
-    if (channelError || !channel) {
-      throw new NotFoundException('Channel not found');
-    }
+  async createChannel(
+    projectId: string,
+    userId: string,
+    createChannelDto: CreateChannelDto,
+    accessToken?: string,
+  ) {
+    return this.chatChannelsService.createChannel(
+      projectId,
+      userId,
+      createChannelDto,
+      accessToken,
+    );
+  }
 
-    const { data, error } = await supabase
-      .from('chat_messages')
-      .insert({
-        channel_id: createMessageDto.channelId,
-        user_id: userId,
-        content: createMessageDto.content,
-        attachments: createMessageDto.attachments,
-        created_at: new Date().toISOString(),
-      })
-      .select();
+  async getChannels(
+    projectId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    return this.chatChannelsService.getChannels(
+      projectId,
+      userId,
+      accessToken,
+    );
+  }
 
-    if (error) {
-      throw new Error(`Failed to create message: ${error.message}`);
-    }
+  async getInboxForProject(
+    projectId: string,
+    userId: string,
+    status?: 'read' | 'unread',
+    accessToken?: string,
+  ) {
+    return this.chatInboxService.getInboxForProject(
+      projectId,
+      userId,
+      status,
+      accessToken,
+    );
+  }
 
-    return { success: true, data: data?.[0] };
+  async markInboxReadBulk(
+    projectId: string,
+    userId: string,
+    markInboxReadBulkDto: MarkInboxReadBulkDto,
+    accessToken?: string,
+  ) {
+    return this.chatInboxService.markInboxReadBulk(
+      projectId,
+      userId,
+      markInboxReadBulkDto,
+      accessToken,
+    );
+  }
+
+  async createMessageForProject(
+    projectId: string,
+    userId: string,
+    createMessageDto: CreateMessageDto,
+    accessToken?: string,
+  ) {
+    return this.chatMessagesService.createMessageForProject(
+      projectId,
+      userId,
+      createMessageDto,
+      accessToken,
+    );
+  }
+
+  async getMessagesForChannel(
+    projectId: string,
+    channelId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    return this.chatMessagesService.getMessagesForChannel(
+      projectId,
+      channelId,
+      userId,
+      accessToken,
+    );
+  }
+
+  async getRepliesForMessage(
+    projectId: string,
+    channelId: string,
+    messageId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    return this.chatMessagesService.getRepliesForMessage(
+      projectId,
+      channelId,
+      messageId,
+      userId,
+      accessToken,
+    );
+  }
+
+  async updateMessage(
+    projectId: string,
+    messageId: string,
+    userId: string,
+    updateMessageDto: UpdateMessageDto,
+    accessToken?: string,
+  ) {
+    return this.chatMessagesService.updateMessage(
+      projectId,
+      messageId,
+      userId,
+      updateMessageDto,
+      accessToken,
+    );
+  }
+
+  async deleteMessage(
+    projectId: string,
+    messageId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    return this.chatMessagesService.deleteMessage(
+      projectId,
+      messageId,
+      userId,
+      accessToken,
+    );
+  }
+
+  async getPinnedMessages(
+    projectId: string,
+    channelId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    return this.chatPinsService.getPinnedMessages(
+      projectId,
+      channelId,
+      userId,
+      accessToken,
+    );
+  }
+
+  async getBulkMetadata(
+    projectId: string,
+    channelId: string,
+    messageIds: string[],
+    userId: string,
+    accessToken?: string,
+  ) {
+    return this.chatMetadataService.getBulkMetadata(
+      projectId,
+      channelId,
+      messageIds,
+      userId,
+      accessToken,
+    );
+  }
+
+  async getReactionsForMessage(
+    projectId: string,
+    channelId: string,
+    messageId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    return this.chatReactionsService.getReactionsForMessage(
+      projectId,
+      channelId,
+      messageId,
+      userId,
+      accessToken,
+    );
+  }
+
+  async addReaction(
+    projectId: string,
+    channelId: string,
+    messageId: string,
+    userId: string,
+    addReactionDto: AddReactionDto,
+    accessToken?: string,
+  ) {
+    return this.chatReactionsService.addReaction(
+      projectId,
+      channelId,
+      messageId,
+      userId,
+      addReactionDto,
+      accessToken,
+    );
+  }
+
+  async removeReaction(
+    projectId: string,
+    channelId: string,
+    messageId: string,
+    userId: string,
+    emoji: string,
+    accessToken?: string,
+  ) {
+    return this.chatReactionsService.removeReaction(
+      projectId,
+      channelId,
+      messageId,
+      userId,
+      emoji,
+      accessToken,
+    );
   }
 }
