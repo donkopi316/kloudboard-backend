@@ -19,24 +19,38 @@ async function bootstrap() {
     .flatMap((value) =>
       String(value)
         .split(",")
-        .map((origin) => origin.trim())
+        .map((origin) => origin.trim().replace(/\/$/, ""))
         .filter(Boolean),
     );
-  const allowedOrigins = [...new Set([...defaultOrigins, ...envOrigins])];
+  const allowedOriginsSet = new Set([
+    ...defaultOrigins.map((o) => o.replace(/\/$/, "")),
+    ...envOrigins,
+  ]);
 
   app.enableCors({
     origin: (origin, callback) => {
       if (!origin) {
         return callback(null, true);
       }
-      if (allowedOrigins.includes(origin)) {
+      const normalized = origin.trim().replace(/\/$/, "");
+      if (allowedOriginsSet.has(normalized)) {
         return callback(null, true);
       }
-      return callback(new Error("Not allowed by CORS"));
+      return callback(null, false);
     },
     credentials: true,
-    allowedHeaders: ["Content-Type", "Authorization"],
+    methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE", "OPTIONS"],
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "Accept",
+      "Accept-Language",
+      "Origin",
+      "X-Requested-With",
+    ],
     exposedHeaders: ["Authorization"],
+    optionsSuccessStatus: 204,
+    preflightContinue: false,
   });
 
   app.use(morgan("dev"));
