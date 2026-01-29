@@ -160,6 +160,11 @@ export class NotificationsService {
         .maybeSingle();
 
       if (error && error.code !== 'PGRST116') {
+        if (error.message?.includes('schema cache') || error.message?.includes('relation')) {
+          console.warn(
+            '[Notifications] notification_preferences table missing. Run migration: supabase/migrations/create_notification_preferences.sql',
+          );
+        }
         return { preferences: getDefaultPreferences() };
       }
 
@@ -182,6 +187,22 @@ export class NotificationsService {
         }
       }
 
+      // Ensure audio_volume is always returned as a number (including 0); Supabase may return numeric as string
+      if (preferences) {
+        const raw = preferences.audio_volume;
+        if (raw !== undefined && raw !== null) {
+          const num = typeof raw === 'number' ? raw : parseFloat(String(raw));
+          if (Number.isFinite(num) && !isNaN(num)) {
+            preferences.audio_volume = Math.min(1, Math.max(0, num));
+          }
+        }
+      }
+
+      // Log for debugging - ensure we're returning the actual saved value
+      if (preferences && preferences.audio_volume !== undefined) {
+        console.log('[Notifications] Returning audio_volume:', preferences.audio_volume, 'type:', typeof preferences.audio_volume);
+      }
+
       return { preferences: preferences || getDefaultPreferences() };
     } catch {
       return { preferences: getDefaultPreferences() };
@@ -189,29 +210,72 @@ export class NotificationsService {
   }
 
 
+  /** True when the error indicates the notification_preferences table does not exist yet. */
+  private isTableMissingError(error: unknown): boolean {
+    const msg = error instanceof Error ? error.message : String(error);
+    return (
+      msg.includes('schema cache') ||
+      msg.includes('notification_preferences') && (msg.includes('relation') || msg.includes('not find'))
+    );
+  }
+
   async updatePreferences(
     userId: string,
     updatePreferencesDto: UpdateNotificationPreferencesDto,
     bypassRLS: boolean = false,
+    accessToken?: string | null,
   ) {
     try {
-      const supabase = this.supabaseService.getClientWithRLS(bypassRLS);
+      // Prefer service role so the update runs regardless of RLS; fall back to user token if no service key.
+      let supabase: Awaited<ReturnType<SupabaseService['getAuthenticatedClient']>> | ReturnType<SupabaseService['getClientWithRLS']>;
+      try {
+        supabase = this.supabaseService.getClientWithRLS(true);
+      } catch {
+        supabase = accessToken
+          ? await this.supabaseService.getAuthenticatedClient(accessToken)
+          : this.supabaseService.getClientWithRLS(bypassRLS);
+      }
+
+      // Build update payload; ensure audio_volume is a number (0–1) so Postgres numeric column accepts it
+      const updateData: Record<string, unknown> = {
+        ...updatePreferencesDto,
+        updated_at: new Date().toISOString(),
+      };
+      if (updatePreferencesDto.audio_volume !== undefined) {
+        const v = Number(updatePreferencesDto.audio_volume);
+        updateData.audio_volume = Number.isFinite(v) && !isNaN(v)
+          ? Math.min(1, Math.max(0, v))
+          : updatePreferencesDto.audio_volume;
+      }
+
+      console.log('updateData :>> ', updateData);
 
       const { data, error } = await supabase
         .from('notification_preferences')
-        .update({
-          ...updatePreferencesDto,
-          updated_at: new Date().toISOString(),
-        })
+        .update(updateData)
         .eq('user_id', userId)
         .select();
 
+      console.log('error :>> ', error);
+
       if (error) {
+        if (this.isTableMissingError(error)) {
+          console.warn(
+            '[Notifications] notification_preferences table missing. Run migration: supabase/migrations/create_notification_preferences.sql',
+          );
+          return { success: true, data: { user_id: userId, ...updatePreferencesDto } };
+        }
         throw new Error(`Failed to update preferences: ${error.message}`);
       }
 
       return { success: true, data: data?.[0] };
     } catch (error) {
+      if (this.isTableMissingError(error)) {
+        console.warn(
+          '[Notifications] notification_preferences table missing. Run migration: supabase/migrations/create_notification_preferences.sql',
+        );
+        return { success: true, data: { user_id: userId, ...updatePreferencesDto } };
+      }
       throw error;
     }
   }

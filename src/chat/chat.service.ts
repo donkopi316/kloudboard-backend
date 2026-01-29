@@ -9,8 +9,10 @@ import { CreateMessageDto } from './dto/create-message.dto';
 import { MarkInboxReadDto } from './dto/mark-inbox-read.dto';
 import { CreateDmDto } from './dto/create-dm.dto';
 import { CreateChannelDto } from './dto/create-channel.dto';
+import { UpdateChannelDto } from './dto/update-channel.dto';
 import { UpdateMessageDto } from './dto/update-message.dto';
 import { MarkInboxReadBulkDto } from './dto/mark-inbox-read-bulk.dto';
+import { MarkInboxChannelReadDto } from './dto/mark-inbox-channel-read.dto';
 import { AddReactionDto } from './dto/add-reaction.dto';
 
 /**
@@ -90,17 +92,35 @@ export class ChatService {
     );
   }
 
+  async updateChannel(
+    projectId: string,
+    channelId: string,
+    userId: string,
+    updateChannelDto: UpdateChannelDto,
+    accessToken?: string,
+  ) {
+    return this.chatChannelsService.updateChannel(
+      projectId,
+      channelId,
+      userId,
+      updateChannelDto,
+      accessToken,
+    );
+  }
+
   async getInboxForProject(
     projectId: string,
     userId: string,
     status?: 'read' | 'unread',
     accessToken?: string,
+    minimal = false,
   ) {
     return this.chatInboxService.getInboxForProject(
       projectId,
       userId,
       status,
       accessToken,
+      minimal,
     );
   }
 
@@ -114,6 +134,20 @@ export class ChatService {
       projectId,
       userId,
       markInboxReadBulkDto,
+      accessToken,
+    );
+  }
+
+  async markInboxChannelRead(
+    projectId: string,
+    userId: string,
+    dto: MarkInboxChannelReadDto,
+    accessToken?: string,
+  ) {
+    return this.chatInboxService.markChannelAsRead(
+      projectId,
+      userId,
+      dto,
       accessToken,
     );
   }
@@ -137,8 +171,24 @@ export class ChatService {
     channelId: string,
     userId: string,
     accessToken?: string,
+    options?: { limit?: number; before_id?: string },
   ) {
     return this.chatMessagesService.getMessagesForChannel(
+      projectId,
+      channelId,
+      userId,
+      accessToken,
+      options,
+    );
+  }
+
+  async getAttachmentsForChannel(
+    projectId: string,
+    channelId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    return this.chatMessagesService.getAttachmentsForChannel(
       projectId,
       channelId,
       userId,
@@ -201,6 +251,38 @@ export class ChatService {
     return this.chatPinsService.getPinnedMessages(
       projectId,
       channelId,
+      userId,
+      accessToken,
+    );
+  }
+
+  async pinMessage(
+    projectId: string,
+    channelId: string,
+    messageId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    return this.chatPinsService.pinMessage(
+      projectId,
+      channelId,
+      messageId,
+      userId,
+      accessToken,
+    );
+  }
+
+  async unpinMessage(
+    projectId: string,
+    channelId: string,
+    messageId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    return this.chatPinsService.unpinMessage(
+      projectId,
+      channelId,
+      messageId,
       userId,
       accessToken,
     );

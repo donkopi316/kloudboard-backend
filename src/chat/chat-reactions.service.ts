@@ -6,6 +6,10 @@ import {
 import { SupabaseService } from '../supabase/supabase.service';
 import { ChatAccessService } from './chat-access.service';
 import { AddReactionDto } from './dto/add-reaction.dto';
+import {
+  getOrCreateBroadcastChannel,
+  removeBroadcastChannelFromCache,
+} from './chat-broadcast.helper';
 
 @Injectable()
 export class ChatReactionsService {
@@ -180,6 +184,26 @@ export class ChatReactionsService {
       throw new Error(`Failed to add reaction: ${error.message}`);
     }
 
+    // Broadcast immediately so receivers see the reaction without delay
+    try {
+      const broadcastChannel = await getOrCreateBroadcastChannel(
+        supabase,
+        channelId,
+      );
+      await broadcastChannel.send({
+        type: 'broadcast',
+        event: 'reaction_added',
+        payload: {
+          message_id: messageId,
+          channel_id: channelId,
+          user_id: userId,
+          emoji,
+        },
+      });
+    } catch {
+      removeBroadcastChannelFromCache(channelId);
+    }
+
     return { success: true };
   }
 
@@ -243,6 +267,26 @@ export class ChatReactionsService {
 
     if (error) {
       throw new Error(`Failed to remove reaction: ${error.message}`);
+    }
+
+    // Broadcast immediately so receivers see the removal without delay
+    try {
+      const broadcastChannel = await getOrCreateBroadcastChannel(
+        supabase,
+        channelId,
+      );
+      await broadcastChannel.send({
+        type: 'broadcast',
+        event: 'reaction_removed',
+        payload: {
+          message_id: messageId,
+          channel_id: channelId,
+          user_id: userId,
+          emoji,
+        },
+      });
+    } catch {
+      removeBroadcastChannelFromCache(channelId);
     }
 
     return { success: true };

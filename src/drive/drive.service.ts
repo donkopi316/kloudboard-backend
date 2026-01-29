@@ -59,6 +59,193 @@ export class DriveService {
   }
 
 
+  /** List non-trashed folders for the project (id, name, parent_id). */
+  async getFolders(
+    projectId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    const authClient = accessToken
+      ? await this.supabase.getAuthenticatedClient(accessToken)
+      : this.supabase.getClient();
+
+    const [{ data: membership }, { data: project, error: projectError }] =
+      await Promise.all([
+        authClient
+          .from('project_members')
+          .select('id')
+          .eq('project_id', projectId)
+          .eq('user_id', userId)
+          .maybeSingle(),
+        authClient.from('projects').select('user_id').eq('id', projectId).single(),
+      ]);
+
+    if (projectError || !project) {
+      throw new NotFoundException('Project not found');
+    }
+
+    const isOwner = project.user_id === userId;
+    const isMember = !!membership;
+    if (!isOwner && !isMember) {
+      throw new BadRequestException('Not a project member');
+    }
+
+    const serviceClient = this.supabase.getServiceClient();
+    const { data: folders, error } = await serviceClient
+      .from('drive_files')
+      .select('id, name, parent_id')
+      .eq('project_id', projectId)
+      .eq('type', 'folder')
+      .eq('trashed', false)
+      .order('name', { ascending: true });
+
+    if (error) {
+      return { folders: [] };
+    }
+    return { folders: folders ?? [] };
+  }
+
+  /** Copy a file from a chat-attachment URL into drive. */
+  async copyFromUrl(
+    projectId: string,
+    userId: string,
+    accessToken: string | undefined,
+    body: {
+      sourceUrl: string;
+      fileName: string;
+      parentId?: string | null;
+      mimeType?: string | null;
+      prefix?: string | null;
+    },
+  ) {
+    const { sourceUrl, fileName } = body;
+    if (!sourceUrl || typeof sourceUrl !== 'string' || !fileName || typeof fileName !== 'string') {
+      throw new BadRequestException('sourceUrl and fileName are required');
+    }
+
+    const parentId =
+      body.parentId != null && String(body.parentId).trim()
+        ? String(body.parentId).trim()
+        : null;
+    const finalFileName =
+      body.prefix && typeof body.prefix === 'string' && body.prefix.trim()
+        ? `${body.prefix.trim()}${fileName}`
+        : fileName;
+
+    let parsed: URL;
+    try {
+      parsed = new URL(sourceUrl.trim());
+    } catch {
+      throw new BadRequestException('Invalid sourceUrl');
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new BadRequestException('Invalid protocol');
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!host.includes('backblazeb2.com')) {
+      throw new BadRequestException('Origin not allowed');
+    }
+    const pathParts = parsed.pathname.split('/').filter(Boolean);
+    if (pathParts.length < 2 || pathParts[0] !== B2_BUCKETS.CHAT_ATTACHMENTS) {
+      throw new BadRequestException('Invalid attachment path');
+    }
+    const key = pathParts.slice(1).join('/');
+
+    const authClient = accessToken
+      ? await this.supabase.getAuthenticatedClient(accessToken)
+      : this.supabase.getClient();
+
+    const [{ data: membership }, { data: project, error: projectError }] =
+      await Promise.all([
+        authClient
+          .from('project_members')
+          .select('id')
+          .eq('project_id', projectId)
+          .eq('user_id', userId)
+          .maybeSingle(),
+        authClient.from('projects').select('user_id').eq('id', projectId).single(),
+      ]);
+
+    if (projectError || !project) {
+      throw new NotFoundException('Project not found');
+    }
+
+    const isOwner = project.user_id === userId;
+    const isMember = !!membership;
+    if (!isOwner && !isMember) {
+      throw new BadRequestException('Not a project member');
+    }
+
+    const { buffer, contentType: fetchedContentType } = await this.b2.getObjectBuffer(
+      B2_BUCKETS.CHAT_ATTACHMENTS,
+      key,
+    );
+
+    const contentType =
+      (fetchedContentType?.split(';')[0]?.trim()) ||
+      (body.mimeType && typeof body.mimeType === 'string' ? body.mimeType : null) ||
+      'application/octet-stream';
+
+    const serviceClient = this.supabase.getServiceClient();
+    const { data: storageData } = await serviceClient
+      .from('drive_files')
+      .select('size')
+      .eq('project_id', projectId)
+      .eq('trashed', false);
+
+    const usedBytes = (storageData || []).reduce(
+      (sum: number, f: any) => sum + (f?.size || 0),
+      0,
+    );
+    const DEFAULT_LIMIT = 10 * 1024 * 1024 * 1024;
+    if (usedBytes + buffer.length > DEFAULT_LIMIT) {
+      throw new BadRequestException(
+        "You're out of storage. Free up space or add more storage.",
+      );
+    }
+
+    const timestamp = Date.now();
+    const sanitizedName = finalFileName.replace(/[^a-zA-Z0-9.-]/g, '_');
+    const storagePath = `${projectId}/${timestamp}_${sanitizedName}`;
+
+    await this.b2.uploadFile(
+      B2_BUCKETS.DRIVE_FILES,
+      storagePath,
+      buffer,
+      contentType,
+      { skipTypeValidation: true },
+    );
+
+    const { data: driveFile, error: dbError } = await serviceClient
+      .from('drive_files')
+      .insert({
+        project_id: projectId,
+        parent_id: parentId,
+        name: finalFileName,
+        type: 'file',
+        mime_type: contentType,
+        size: buffer.length,
+        storage_path: storagePath,
+        uploaded_by: userId,
+        trashed: false,
+      })
+      .select()
+      .single();
+
+    if (dbError || !driveFile) {
+      await this.b2.deleteFile(B2_BUCKETS.DRIVE_FILES, storagePath).catch(() => {});
+      throw new Error(dbError?.message || 'Failed to create file record');
+    }
+
+    const url = await this.b2.getSignedDownloadUrl(
+      B2_BUCKETS.DRIVE_FILES,
+      storagePath,
+      3600,
+    );
+
+    return { file: { ...driveFile, url } };
+  }
+
   async getFile(
     projectId: string,
     fileId: string,

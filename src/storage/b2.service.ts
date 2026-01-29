@@ -242,4 +242,28 @@ export class B2Service {
     const baseUrl = endpoint ? endpoint.replace(/\/$/, '') : '';
     return `${baseUrl}/${bucket}/${key}`;
   }
+
+  /** Get an object from B2 as a buffer (for proxy/attachment serving). */
+  async getObjectBuffer(
+    bucket: B2Bucket,
+    key: string,
+  ): Promise<{ buffer: Buffer; contentType?: string }> {
+    if (key.includes('..') || key.startsWith('/')) {
+      throw new BadRequestException('Invalid key');
+    }
+    const command = new GetObjectCommand({ Bucket: bucket, Key: key });
+    const result = await this.s3Client.send(command);
+    if (!result.Body) {
+      throw new BadRequestException('Empty object');
+    }
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of result.Body as AsyncIterable<Uint8Array>) {
+      chunks.push(chunk);
+    }
+    const buffer = Buffer.concat(chunks);
+    return {
+      buffer,
+      contentType: result.ContentType ?? undefined,
+    };
+  }
 }

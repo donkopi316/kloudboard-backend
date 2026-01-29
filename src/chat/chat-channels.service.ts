@@ -7,6 +7,7 @@ import { SupabaseService } from '../supabase/supabase.service';
 import { ChatAccessService } from './chat-access.service';
 import { CreateDmDto } from './dto/create-dm.dto';
 import { CreateChannelDto } from './dto/create-channel.dto';
+import { UpdateChannelDto } from './dto/update-channel.dto';
 
 @Injectable()
 export class ChatChannelsService {
@@ -226,7 +227,7 @@ export class ChatChannelsService {
     const channelIds = allChannels.map((c) => c.id);
     const { data: allMembers, error: membersError } = await supabase
       .from('channel_members')
-      .select('id, channel_id, user_id, last_read_at, joined_at')
+      .select('id, channel_id, user_id, last_read_at, joined_at, is_starred')
       .in('channel_id', channelIds);
 
     if (membersError) {
@@ -257,5 +258,66 @@ export class ChatChannelsService {
       }));
 
     return { channels };
+  }
+
+  async updateChannel(
+    projectId: string,
+    channelId: string,
+    userId: string,
+    updateChannelDto: UpdateChannelDto,
+    _accessToken?: string,
+  ) {
+    const supabase = this.supabaseService.getServiceClient();
+
+    const { isOwner } =
+      await this.chatAccessService.verifyProjectAccess(projectId, userId);
+
+    const { data: channel, error: fetchError } = await supabase
+      .from('chat_channels')
+      .select('id, project_id, type, created_by')
+      .eq('id', channelId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+
+    if (fetchError || !channel) {
+      throw new Error('Channel not found');
+    }
+
+    if (channel.type === 'dm') {
+      throw new ForbiddenException('DM channels cannot be updated');
+    }
+
+    const isCreator = channel.created_by === userId;
+    if (!isOwner && !isCreator) {
+      throw new ForbiddenException(
+        'Only the project owner or channel creator can update this channel',
+      );
+    }
+
+    const payload: Record<string, unknown> = {
+      updated_at: new Date().toISOString(),
+    };
+    if (updateChannelDto.name !== undefined) {
+      payload.name = updateChannelDto.name.trim() || null;
+    }
+    if (updateChannelDto.description !== undefined) {
+      payload.description =
+        updateChannelDto.description === ''
+          ? null
+          : (updateChannelDto.description?.trim() ?? null);
+    }
+
+    const { data: updated, error: updateError } = await supabase
+      .from('chat_channels')
+      .update(payload)
+      .eq('id', channelId)
+      .select()
+      .single();
+
+    if (updateError) {
+      throw new Error(`Failed to update channel: ${updateError.message}`);
+    }
+
+    return { channel: updated };
   }
 }

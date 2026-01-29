@@ -11,17 +11,26 @@ import {
   Request,
   HttpException,
   HttpStatus,
+  UseInterceptors,
+  BadRequestException,
+  UploadedFile,
+  StreamableFile,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { ChatService } from './chat.service';
+import { ChatAccessService } from './chat-access.service';
 import { CreateDmDto } from './dto/create-dm.dto';
 import { CreateChannelDto } from './dto/create-channel.dto';
+import { UpdateChannelDto } from './dto/update-channel.dto';
 import { CreateMessageDto } from './dto/create-message.dto';
 import { UpdateMessageDto } from './dto/update-message.dto';
 import { MarkInboxReadBulkDto } from './dto/mark-inbox-read-bulk.dto';
+import { MarkInboxChannelReadDto } from './dto/mark-inbox-channel-read.dto';
 import { AddReactionDto } from './dto/add-reaction.dto';
 import { extractAccessToken } from '../common/utils/request.util';
 import { SupabaseService } from '../supabase/supabase.service';
+import { B2Service, B2_BUCKETS } from '../storage/b2.service';
 
 @Controller('api/projects/:projectId/chat')
 @UseGuards(SupabaseAuthGuard)
@@ -29,6 +38,8 @@ export class ProjectsChatController {
   constructor(
     private chatService: ChatService,
     private supabaseService: SupabaseService,
+    private b2Service: B2Service,
+    private chatAccessService: ChatAccessService,
   ) { }
 
   @Post('dms')
@@ -116,19 +127,57 @@ export class ProjectsChatController {
     }
   }
 
+  @Patch('channels/:channelId')
+  async updateChannel(
+    @Param('projectId') projectId: string,
+    @Param('channelId') channelId: string,
+    @Request() req: any,
+    @Body() updateChannelDto: UpdateChannelDto,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.chatService.updateChannel(
+        projectId,
+        channelId,
+        req.user.userId,
+        updateChannelDto,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      if (
+        message.includes('not have access') ||
+        message.includes('Only project owner') ||
+        message.includes('cannot be updated')
+      ) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to update channel',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
   @Get('inbox')
   async getInbox(
     @Param('projectId') projectId: string,
     @Request() req: any,
     @Query('status') status?: 'read' | 'unread',
+    @Query('minimal') minimal?: string,
   ) {
     try {
       const accessToken = extractAccessToken(req);
+      const minimalFlag = minimal === '1' || minimal === 'true';
       return await this.chatService.getInboxForProject(
         projectId,
         req.user.userId,
         status,
         accessToken || undefined,
+        minimalFlag,
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
@@ -174,15 +223,82 @@ export class ProjectsChatController {
     }
   }
 
+  @Post('inbox/mark-channel-read')
+  async markInboxChannelRead(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() dto: MarkInboxChannelReadDto,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.chatService.markInboxChannelRead(
+        projectId,
+        req.user.userId,
+        dto,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      if (message.includes('not have access')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to mark channel as read',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
   @Get('channels/:channelId/messages')
   async getMessages(
+    @Param('projectId') projectId: string,
+    @Param('channelId') channelId: string,
+    @Request() req: any,
+    @Query('limit') limit?: string,
+    @Query('before_id') beforeId?: string,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      const options: { limit?: number; before_id?: string } = {};
+      if (limit != null && limit !== '') {
+        const n = parseInt(limit, 10);
+        if (!Number.isNaN(n)) options.limit = n;
+      }
+      if (beforeId != null && beforeId !== '') options.before_id = beforeId;
+      return await this.chatService.getMessagesForChannel(
+        projectId,
+        channelId,
+        req.user.userId,
+        accessToken || undefined,
+        Object.keys(options).length > 0 ? options : undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      if (message.includes('not have access') || message.includes('not a member')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to fetch messages',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Get('channels/:channelId/attachments')
+  async getAttachments(
     @Param('projectId') projectId: string,
     @Param('channelId') channelId: string,
     @Request() req: any,
   ) {
     try {
       const accessToken = extractAccessToken(req);
-      return await this.chatService.getMessagesForChannel(
+      return await this.chatService.getAttachmentsForChannel(
         projectId,
         channelId,
         req.user.userId,
@@ -197,7 +313,113 @@ export class ProjectsChatController {
         throw new HttpException(message, HttpStatus.FORBIDDEN);
       }
       throw new HttpException(
-        message || 'Failed to fetch messages',
+        message || 'Failed to fetch attachments',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Get('attachments/proxy')
+  async proxyAttachmentImage(
+    @Param('projectId') projectId: string,
+    @Query('url') urlParam: string,
+    @Request() req: any,
+  ) {
+    try {
+      if (!urlParam || typeof urlParam !== 'string') {
+        throw new BadRequestException('Missing url');
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(urlParam.trim());
+      } catch {
+        throw new BadRequestException('Invalid url');
+      }
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new BadRequestException('Invalid protocol');
+      }
+      const host = parsed.hostname.toLowerCase();
+      if (!host.includes('backblazeb2.com')) {
+        throw new BadRequestException('Origin not allowed');
+      }
+      const pathParts = parsed.pathname.split('/').filter(Boolean);
+      if (pathParts.length < 2 || pathParts[0] !== B2_BUCKETS.CHAT_ATTACHMENTS) {
+        throw new BadRequestException('Invalid attachment path');
+      }
+      const bucket = B2_BUCKETS.CHAT_ATTACHMENTS;
+      const key = pathParts.slice(1).join('/');
+
+      await this.chatAccessService.verifyProjectAccess(projectId, req.user.userId);
+
+      const { buffer, contentType } = await this.b2Service.getObjectBuffer(bucket, key);
+      return new StreamableFile(buffer, {
+        type: contentType || 'image/jpeg',
+        disposition: 'inline',
+      });
+    } catch (error) {
+      if (error instanceof BadRequestException || (error as any).status === 400) {
+        throw error;
+      }
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found') || (error as any).status === 404) {
+        throw new HttpException(message || 'Not found', HttpStatus.NOT_FOUND);
+      }
+      if (message.includes('not have access') || message.includes('not a member')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to proxy attachment',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Post('channels/:channelId/attachments')
+  @UseInterceptors(FileInterceptor('file'))
+  async uploadAttachment(
+    @Param('projectId') projectId: string,
+    @Param('channelId') channelId: string,
+    @Request() req: any,
+    @UploadedFile() file: Express.Multer.File,
+  ) {
+    if (!file) {
+      throw new BadRequestException('No file provided');
+    }
+    try {
+      const accessToken = extractAccessToken(req);
+      const userId = req.user.userId;
+      const key = `${projectId}/${channelId}/${userId}/${Date.now()}-${(file.originalname || 'file').replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+      const result = await this.b2Service.uploadFile(
+        B2_BUCKETS.CHAT_ATTACHMENTS,
+        key,
+        file.buffer,
+        file.mimetype || 'application/octet-stream',
+        { skipTypeValidation: false },
+      );
+      const createMessageDto: CreateMessageDto = {
+        channelId,
+        content: '',
+        attachments: [result.url],
+      };
+      return await this.chatService.createMessageForProject(
+        projectId,
+        userId,
+        createMessageDto,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (error instanceof BadRequestException) {
+        throw error;
+      }
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      if (message.includes('not have access') || message.includes('not a member')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to upload attachment',
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
@@ -508,6 +730,68 @@ export class ProjectsChatController {
       }
       throw new HttpException(
         message || 'Failed to fetch pinned messages',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Post('channels/:channelId/messages/:messageId/pin')
+  async pinMessage(
+    @Param('projectId') projectId: string,
+    @Param('channelId') channelId: string,
+    @Param('messageId') messageId: string,
+    @Request() req: any,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.chatService.pinMessage(
+        projectId,
+        channelId,
+        messageId,
+        req.user.userId,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      if (message.includes('not have access') || message.includes('not a member')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to pin message',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Delete('channels/:channelId/messages/:messageId/pin')
+  async unpinMessage(
+    @Param('projectId') projectId: string,
+    @Param('channelId') channelId: string,
+    @Param('messageId') messageId: string,
+    @Request() req: any,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.chatService.unpinMessage(
+        projectId,
+        channelId,
+        messageId,
+        req.user.userId,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      if (message.includes('not have access') || message.includes('not a member')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to unpin message',
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }

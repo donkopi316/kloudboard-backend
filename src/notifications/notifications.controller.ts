@@ -209,10 +209,16 @@ export class NotificationsController {
   ) {
     try {
       const bypass = bypassRLS === 'true';
+      const authHeader = req.headers?.authorization;
+      const accessToken =
+        authHeader && authHeader.startsWith('Bearer ')
+          ? authHeader.slice(7)
+          : null;
       return await this.notificationsService.updatePreferences(
         req.user.userId,
         updatePreferencesDto,
         bypass,
+        accessToken,
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : '';

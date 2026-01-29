@@ -10,9 +10,10 @@ import { ChatPinsService } from './chat-pins.service';
 import { ChatReactionsService } from './chat-reactions.service';
 import { ChatMetadataService } from './chat-metadata.service';
 import { SupabaseModule } from '../supabase/supabase.module';
+import { StorageModule } from '../storage/storage.module';
 
 @Module({
-  imports: [SupabaseModule],
+  imports: [SupabaseModule, StorageModule],
   controllers: [ChatController, ProjectsChatController],
   providers: [
     ChatAccessService,

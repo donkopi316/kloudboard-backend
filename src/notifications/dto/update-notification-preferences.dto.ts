@@ -1,4 +1,5 @@
-import { IsOptional, IsBoolean, IsNumber, IsString, IsEnum, Min, Max } from 'class-validator';
+import { IsOptional, IsBoolean, IsNumber, IsString, IsIn, Min, Max } from 'class-validator';
+import { Type } from 'class-transformer';
 
 export class UpdateNotificationPreferencesDto {
   @IsOptional()
@@ -86,7 +87,7 @@ export class UpdateNotificationPreferencesDto {
   email_low_priority?: boolean;
 
   @IsOptional()
-  @IsEnum(['immediate', 'daily', 'weekly', 'never'])
+  @IsIn(['immediate', 'daily', 'weekly', 'never'])
   email_digest_frequency?: 'immediate' | 'daily' | 'weekly' | 'never';
 
   @IsOptional()
@@ -114,6 +115,7 @@ export class UpdateNotificationPreferencesDto {
   audio_enabled?: boolean;
 
   @IsOptional()
+  @Type(() => Number)
   @IsNumber()
   @Min(0)
   @Max(1)

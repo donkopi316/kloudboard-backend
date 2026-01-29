@@ -5,6 +5,10 @@ import {
 } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
 import { ChatAccessService } from './chat-access.service';
+import {
+  getOrCreateBroadcastChannel,
+  removeBroadcastChannelFromCache,
+} from './chat-broadcast.helper';
 import { CreateMessageDto } from './dto/create-message.dto';
 import { UpdateMessageDto } from './dto/update-message.dto';
 
@@ -55,10 +59,10 @@ export class ChatMessagesService {
   ) {
     const supabase = this.supabaseService.getServiceClient();
 
-    const [channelResult, , memberResult] = await Promise.all([
+    const [channelResult, , memberResult, recipientsResult] = await Promise.all([
       supabase
         .from('chat_channels')
-        .select('id, project_id')
+        .select('id, project_id, type')
         .eq('id', createMessageDto.channelId)
         .eq('project_id', projectId)
         .maybeSingle(),
@@ -69,6 +73,11 @@ export class ChatMessagesService {
         .eq('channel_id', createMessageDto.channelId)
         .eq('user_id', userId)
         .maybeSingle(),
+      supabase
+        .from('channel_members')
+        .select('user_id')
+        .eq('channel_id', createMessageDto.channelId)
+        .neq('user_id', userId),
     ]);
 
     const { data: channel, error: channelError } = channelResult;
@@ -98,52 +107,103 @@ export class ChatMessagesService {
     }
 
     const messageData = data[0];
+    const channelId = createMessageDto.channelId;
 
-    Promise.resolve().then(async () => {
+    // Broadcast message immediately so receivers see it without delay
+    try {
+      const broadcastChannel = await getOrCreateBroadcastChannel(
+        supabase,
+        channelId,
+      );
+      await broadcastChannel.send({
+        type: 'broadcast',
+        event: 'message',
+        payload: {
+          message_id: messageData.id,
+          channel_id: channelId,
+          user_id: userId,
+          content: messageData.content,
+          created_at: messageData.created_at,
+          parent_id: messageData.parent_id,
+          is_deleted: messageData.is_deleted,
+          is_edited: messageData.is_edited,
+          attachments: Array.isArray(messageData.attachments)
+            ? messageData.attachments
+            : undefined,
+        },
+      });
+    } catch {
+      removeBroadcastChannelFromCache(channelId);
+    }
+
+    // If this is a thread reply, broadcast thread update immediately (receiver resolves replier name from teamMembers)
+    if (messageData.parent_id) {
       try {
-        const broadcastChannel = supabase.channel(
-          `channel:${createMessageDto.channelId}`,
-          {
-            config: {
-              broadcast: { self: true },
-            },
-          },
+        const broadcastChannel = await getOrCreateBroadcastChannel(
+          supabase,
+          channelId,
         );
-
-        broadcastChannel.subscribe();
-        broadcastChannel
-          .send({
-            type: 'broadcast',
-            event: 'message',
-            payload: {
-              message_id: messageData.id,
-              channel_id: createMessageDto.channelId,
-              user_id: userId,
-              content: messageData.content,
-              created_at: messageData.created_at,
-              parent_id: messageData.parent_id,
-              is_deleted: messageData.is_deleted,
-              is_edited: messageData.is_edited,
-            },
-          })
-          .catch(() => { });
-
-        setTimeout(() => {
-          supabase.removeChannel(broadcastChannel).catch(() => { });
-        }, 100);
+        await broadcastChannel.send({
+          type: 'broadcast',
+          event: 'thread_reply_added',
+          payload: {
+            parent_message_id: messageData.parent_id,
+            channel_id: channelId,
+            reply_id: messageData.id,
+            user_id: userId,
+            created_at: messageData.created_at,
+          },
+        });
       } catch {
-        // Silently handle - message was already created
+        removeBroadcastChannelFromCache(channelId);
       }
-    });
+    }
+
+    // Insert chat_inbox rows for recipients so unread counts and badges work when they're on another channel
+    const recipients = (recipientsResult?.data ?? []) as { user_id: string }[];
+    if (recipients.length > 0) {
+      const channelType = (channel as { type?: string }).type;
+      const inboxType =
+        channelType === 'dm'
+          ? 'dm'
+          : messageData.parent_id
+            ? 'thread_reply'
+            : 'message';
+      const now = new Date().toISOString();
+      const rows = recipients.map((r) => ({
+        user_id: r.user_id,
+        channel_id: channelId,
+        message_id: messageData.id,
+        project_id: projectId,
+        type: inboxType,
+        read: false,
+        created_at: now,
+        updated_at: now,
+      }));
+      try {
+        const { error: inboxErr } = await supabase.from('chat_inbox').insert(rows);
+        if (inboxErr) {
+          console.error('[Chat] chat_inbox insert failed:', inboxErr);
+        } else {
+          console.log('[Chat] chat_inbox: inserted', rows.length, 'unread row(s) for message', messageData.id);
+        }
+      } catch (e) {
+        console.error('[Chat] chat_inbox insert error:', e);
+      }
+    }
 
     return { success: true, data: messageData };
   }
+
+  private static readonly DEFAULT_MESSAGE_LIMIT = 50;
+  private static readonly MAX_MESSAGE_LIMIT = 100;
 
   async getMessagesForChannel(
     projectId: string,
     channelId: string,
     userId: string,
     _accessToken?: string,
+    options?: { limit?: number; before_id?: string },
   ) {
     const supabase = this.supabaseService.getServiceClient();
 
@@ -201,17 +261,43 @@ export class ChatMessagesService {
       }
     }
 
-    const { data: messages, error } = await supabase
+    const limit = Math.min(
+      Math.max(1, options?.limit ?? ChatMessagesService.DEFAULT_MESSAGE_LIMIT),
+      ChatMessagesService.MAX_MESSAGE_LIMIT,
+    );
+    const fetchLimit = limit + 1;
+
+    let query = supabase
       .from('channel_messages')
       .select('*')
       .eq('channel_id', channelId)
       .eq('is_deleted', false)
       .is('parent_id', null)
-      .order('created_at', { ascending: true });
+      .order('created_at', { ascending: false })
+      .limit(fetchLimit);
+
+    if (options?.before_id) {
+      const { data: cursorMsg, error: cursorError } = await supabase
+        .from('channel_messages')
+        .select('created_at')
+        .eq('id', options.before_id)
+        .eq('channel_id', channelId)
+        .maybeSingle();
+
+      if (cursorError || !cursorMsg) {
+        return { messages: [], hasMore: false };
+      }
+      query = query.lt('created_at', cursorMsg.created_at);
+    }
+
+    const { data: rawMessages, error } = await query;
 
     if (error) {
       throw new Error(`Failed to fetch messages: ${error.message}`);
     }
+
+    const hasMore = (rawMessages?.length ?? 0) > limit;
+    const messages = (rawMessages ?? []).slice(0, limit).reverse();
 
     await supabase
       .from('channel_members')
@@ -226,7 +312,62 @@ export class ChatMessagesService {
       .eq('user_id', userId)
       .eq('read', false);
 
-    return { messages: messages || [] };
+    return { messages, hasMore };
+  }
+
+  async getAttachmentsForChannel(
+    projectId: string,
+    channelId: string,
+    userId: string,
+    _accessToken?: string,
+  ): Promise<{ attachments: Array<{ message_id: string; url: string }> }> {
+    const supabase = this.supabaseService.getServiceClient();
+
+    const { data: channel, error: channelError } = await supabase
+      .from('chat_channels')
+      .select('id, project_id')
+      .eq('id', channelId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+
+    if (channelError || !channel) {
+      throw new NotFoundException('Channel not found in this project');
+    }
+
+    await this.chatAccessService.verifyProjectAccess(projectId, userId);
+
+    const { data: member, error: memberCheckError } = await supabase
+      .from('channel_members')
+      .select('id')
+      .eq('channel_id', channelId)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (memberCheckError || !member) {
+      throw new ForbiddenException('You are not a member of this channel');
+    }
+
+    const { data: messages, error } = await supabase
+      .from('channel_messages')
+      .select('id, attachments')
+      .eq('channel_id', channelId)
+      .eq('is_deleted', false)
+      .not('attachments', 'is', null);
+
+    if (error) {
+      throw new Error(`Failed to fetch attachments: ${error.message}`);
+    }
+
+    const attachments: Array<{ message_id: string; url: string }> = [];
+    for (const m of messages || []) {
+      const urls = Array.isArray(m.attachments) ? m.attachments : [];
+      for (const url of urls) {
+        if (typeof url === 'string' && url) {
+          attachments.push({ message_id: m.id, url });
+        }
+      }
+    }
+    return { attachments };
   }
 
   async getRepliesForMessage(
@@ -276,13 +417,15 @@ export class ChatMessagesService {
       throw new NotFoundException('Parent message not found');
     }
 
-    // Fetch all replies for this message
+    // Fetch replies with a limit for fast initial load (most recent first in sort; we take first N)
+    const REPLIES_PAGE_SIZE = 150;
     const { data: replies, error: repliesError } = await supabase
       .from('channel_messages')
       .select('*')
       .eq('parent_id', messageId)
       .eq('is_deleted', false)
-      .order('created_at', { ascending: true });
+      .order('created_at', { ascending: true })
+      .limit(REPLIES_PAGE_SIZE);
 
     if (repliesError) {
       throw new Error(`Failed to fetch replies: ${repliesError.message}`);
@@ -374,32 +517,25 @@ export class ChatMessagesService {
     }
 
     const channelId = (message as { channel_id: string }).channel_id;
-    Promise.resolve().then(async () => {
-      try {
-        const broadcastChannel = supabase.channel(`channel:${channelId}`, {
-          config: { broadcast: { self: true } },
-        });
-        broadcastChannel.subscribe();
-        broadcastChannel
-          .send({
-            type: 'broadcast',
-            event: 'message_updated',
-            payload: {
-              message_id: messageId,
-              channel_id: channelId,
-              content: updateMessageDto.content,
-              is_edited: true,
-              updated_at: data?.[0]?.updated_at ?? new Date().toISOString(),
-            },
-          })
-          .catch(() => { });
-        setTimeout(() => {
-          supabase.removeChannel(broadcastChannel).catch(() => { });
-        }, 100);
-      } catch {
-        // Silently handle - message was already updated
-      }
-    });
+    try {
+      const broadcastChannel = await getOrCreateBroadcastChannel(
+        supabase,
+        channelId,
+      );
+      await broadcastChannel.send({
+        type: 'broadcast',
+        event: 'message_updated',
+        payload: {
+          message_id: messageId,
+          channel_id: channelId,
+          content: updateMessageDto.content,
+          is_edited: true,
+          updated_at: data?.[0]?.updated_at ?? new Date().toISOString(),
+        },
+      });
+    } catch {
+      removeBroadcastChannelFromCache(channelId);
+    }
 
     return { success: true, data: data?.[0] };
   }
@@ -454,29 +590,22 @@ export class ChatMessagesService {
     }
 
     const channelId = (message as { channel_id: string }).channel_id;
-    Promise.resolve().then(async () => {
-      try {
-        const broadcastChannel = supabase.channel(`channel:${channelId}`, {
-          config: { broadcast: { self: true } },
-        });
-        broadcastChannel.subscribe();
-        broadcastChannel
-          .send({
-            type: 'broadcast',
-            event: 'message_deleted',
-            payload: {
-              message_id: messageId,
-              channel_id: channelId,
-            },
-          })
-          .catch(() => { });
-        setTimeout(() => {
-          supabase.removeChannel(broadcastChannel).catch(() => { });
-        }, 100);
-      } catch {
-        // Silently handle - message was already deleted
-      }
-    });
+    try {
+      const broadcastChannel = await getOrCreateBroadcastChannel(
+        supabase,
+        channelId,
+      );
+      await broadcastChannel.send({
+        type: 'broadcast',
+        event: 'message_deleted',
+        payload: {
+          message_id: messageId,
+          channel_id: channelId,
+        },
+      });
+    } catch {
+      removeBroadcastChannelFromCache(channelId);
+    }
 
     return { success: true, data: data?.[0] };
   }
