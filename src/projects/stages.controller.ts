@@ -15,6 +15,7 @@ import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { StagesService } from './stages.service';
 import { CreateStageDto } from './dto/create-stage.dto';
 import { UpdateStageDto } from './dto/update-stage.dto';
+import { extractAccessToken } from '../common/utils/request.util';
 
 @Controller('api/projects/:projectId/stages')
 @UseGuards(SupabaseAuthGuard)
@@ -28,7 +29,8 @@ export class StagesController {
         throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
       }
 
-      return await this.stagesService.getStages(projectId, req.user.userId);
+      const accessToken = extractAccessToken(req);
+      return await this.stagesService.getStages(projectId, req.user.userId, accessToken);
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
       if (message.includes('not found')) {

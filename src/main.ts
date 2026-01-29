@@ -47,6 +47,7 @@ async function bootstrap() {
       "Accept-Language",
       "Origin",
       "X-Requested-With",
+      "Content-Length",
     ],
     exposedHeaders: ["Authorization"],
     optionsSuccessStatus: 204,

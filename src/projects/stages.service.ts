@@ -13,10 +13,20 @@ export class StagesService {
   constructor(private supabaseService: SupabaseService) { }
 
 
-  private async verifyProjectAccess(projectId: string, userId: string) {
-    const supabase = this.supabaseService.getServiceClient();
+  private async verifyProjectAccess(projectId: string, userId: string, supabase?: Awaited<ReturnType<SupabaseService['getAuthenticatedClient']>>) {
+    const client = supabase ?? this.supabaseService.getServiceClient();
 
-    const { data: member, error } = await supabase
+    const { data: project } = await client
+      .from('projects')
+      .select('user_id')
+      .eq('id', projectId)
+      .single();
+
+    if (project?.user_id === userId) {
+      return { role: 'owner' };
+    }
+
+    const { data: member, error } = await client
       .from('project_members')
       .select('*')
       .eq('project_id', projectId)
@@ -31,10 +41,16 @@ export class StagesService {
   }
 
 
-  async getStages(projectId: string, userId: string) {
-    await this.verifyProjectAccess(projectId, userId);
+  async getStages(projectId: string, userId: string, accessToken?: string) {
+    let supabase;
 
-    const supabase = this.supabaseService.getClient();
+    if (accessToken) {
+      supabase = await this.supabaseService.getAuthenticatedClient(accessToken);
+      await this.verifyProjectAccess(projectId, userId, supabase);
+    } else {
+      await this.verifyProjectAccess(projectId, userId);
+      supabase = this.supabaseService.getClient();
+    }
 
     const { data: stages, error } = await supabase
       .from('kanban_stages')
