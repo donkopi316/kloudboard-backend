@@ -12,6 +12,10 @@ export class CreateMeetingDto {
   scheduledFor!: string;
 
   @IsOptional()
+  @IsDateString()
+  endTime?: string;
+
+  @IsOptional()
   @IsString()
   googleMeetUrl?: string;
 }

@@ -68,6 +68,9 @@ export class MeetingsController {
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
+      if (message.toLowerCase().includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
       if (message.includes('not have access')) {
         throw new HttpException(message, HttpStatus.FORBIDDEN);
       }

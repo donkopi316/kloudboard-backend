@@ -48,34 +48,63 @@ export class MeetingsService {
     userId: string,
     createMeetingDto: CreateMeetingDto,
   ) {
-    const supabase = this.supabaseService.getClient();
+    const supabase = this.supabaseService.getServiceClient();
 
-    const { data: member, error: memberError } = await supabase
-      .from('project_members')
-      .select('role')
-      .eq('project_id', projectId)
-      .eq('user_id', userId)
-      .single();
+    const { data: project } = await supabase
+      .from('projects')
+      .select('user_id')
+      .eq('id', projectId)
+      .maybeSingle();
 
-    if (memberError || !member) {
-      throw new ForbiddenException('You do not have access to this project');
+    if (!project) {
+      throw new NotFoundException('Project not found');
+    }
+
+    const isOwner = project.user_id === userId;
+    if (!isOwner) {
+      const { data: member, error: memberError } = await supabase
+        .from('project_members')
+        .select('role')
+        .eq('project_id', projectId)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (memberError || !member) {
+        throw new ForbiddenException('You do not have access to this project');
+      }
+    }
+
+    const startIso = createMeetingDto.scheduledFor;
+    const endIso =
+      createMeetingDto.endTime ||
+      new Date(new Date(startIso).getTime() + 60 * 60 * 1000).toISOString();
+
+    const insertRow: Record<string, unknown> = {
+      project_id: projectId,
+      organizer_id: userId,
+      created_by: userId,
+      title: createMeetingDto.title?.trim() ?? '',
+      scheduled_for: startIso,
+      start_time: startIso,
+      end_time: endIso,
+      created_at: new Date().toISOString(),
+    };
+    if (createMeetingDto.description != null && createMeetingDto.description !== '') {
+      insertRow.description = createMeetingDto.description.trim();
+    }
+    const meetLink = createMeetingDto.googleMeetUrl?.trim() ?? '';
+    insertRow.meet_link = meetLink;
+    if (meetLink !== '') {
+      insertRow.google_meet_url = meetLink;
     }
 
     const { data, error } = await supabase
       .from('meetings')
-      .insert({
-        project_id: projectId,
-        organizer_id: userId,
-        title: createMeetingDto.title,
-        description: createMeetingDto.description,
-        scheduled_for: createMeetingDto.scheduledFor,
-        google_meet_url: createMeetingDto.googleMeetUrl,
-        created_at: new Date().toISOString(),
-      })
+      .insert(insertRow)
       .select();
 
     if (error) {
-      throw new Error(`Failed to create meeting: ${error.message}`);
+      throw new Error(`Failed to create meeting: ${error.message}${error.details ? ` (${JSON.stringify(error.details)})` : ''}`);
     }
 
     return { success: true, data: data?.[0] };
