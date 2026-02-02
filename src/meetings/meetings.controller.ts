@@ -1,8 +1,11 @@
 import {
   Controller,
   Get,
+  Logger,
   Post,
   Body,
+  Patch,
+  Delete,
   UseGuards,
   Request,
   Param,
@@ -13,10 +16,13 @@ import {
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { MeetingsService } from './meetings.service';
 import { CreateMeetingDto } from './dto/create-meeting.dto';
+import { UpdateMeetingDto } from './dto/update-meeting.dto';
 
 @Controller('api/meetings')
 @UseGuards(SupabaseAuthGuard)
 export class MeetingsController {
+  private readonly logger = new Logger(MeetingsController.name);
+
   constructor(private meetingsService: MeetingsService) { }
 
   @Get()
@@ -33,6 +39,7 @@ export class MeetingsController {
 
     try {
       if (!req.user || !req.user.userId) {
+        this.logger.warn('[getMeetings] no req.user or userId');
         return { meetings: [] };
       }
 
@@ -42,7 +49,8 @@ export class MeetingsController {
         : null;
 
       return await this.meetingsService.getMeetings(projectId, req.user.userId, accessToken);
-    } catch {
+    } catch (err) {
+      this.logger.error(`[getMeetings] controller catch: ${err instanceof Error ? err.message : String(err)}`);
       return { meetings: [] };
     }
   }
@@ -92,6 +100,61 @@ export class MeetingsController {
       }
       throw new HttpException(
         message || 'Failed to fetch meeting',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Patch(':meetingId')
+  async updateMeeting(
+    @Param('meetingId') meetingId: string,
+    @Request() req: any,
+    @Body() updateMeetingDto: UpdateMeetingDto,
+  ) {
+    if (!req.user?.userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+    try {
+      return await this.meetingsService.updateMeeting(
+        meetingId,
+        req.user.userId,
+        updateMeetingDto,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      if (message.includes('not have access')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to update meeting',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Delete(':meetingId')
+  async deleteMeeting(
+    @Param('meetingId') meetingId: string,
+    @Request() req: any,
+  ) {
+    if (!req.user?.userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+    try {
+      return await this.meetingsService.deleteMeeting(meetingId, req.user.userId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      if (message.includes('not have access')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to delete meeting',
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }

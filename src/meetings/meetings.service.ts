@@ -1,43 +1,84 @@
 import {
   Injectable,
+  Logger,
   NotFoundException,
   ForbiddenException,
 } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
 import { CreateMeetingDto } from './dto/create-meeting.dto';
+import { UpdateMeetingDto } from './dto/update-meeting.dto';
 
 @Injectable()
 export class MeetingsService {
+  private readonly logger = new Logger(MeetingsService.name);
+
   constructor(private supabaseService: SupabaseService) { }
 
 
   async getMeetings(projectId: string, userId: string, accessToken?: string) {
     try {
-      const supabase = accessToken
-        ? await this.supabaseService.getAuthenticatedClient(accessToken)
-        : this.supabaseService.getClient();
+      let supabase: Awaited<ReturnType<SupabaseService['getServiceClient']>> | Awaited<ReturnType<SupabaseService['getAuthenticatedClient']>> | ReturnType<SupabaseService['getClient']>;
+      try {
+        supabase = this.supabaseService.getServiceClient();
+      } catch {
+        if (accessToken) {
+          supabase = await this.supabaseService.getAuthenticatedClient(accessToken);
+        } else {
+          supabase = this.supabaseService.getClient();
+        }
+        this.logger.debug('[getMeetings] using authenticated/anon client (service role not configured)');
+      }
+
+      const { data: project, error: projectError } = await supabase
+        .from('projects')
+        .select('user_id')
+        .eq('id', projectId)
+        .maybeSingle();
+
+      if (projectError) {
+        this.logger.warn(`[getMeetings] project lookup error: ${projectError.message} (projectId=${projectId})`);
+        return { meetings: [] };
+      }
+      if (!project) {
+        this.logger.debug(`[getMeetings] project not found: ${projectId}`);
+        return { meetings: [] };
+      }
+
+      const isOwner = project.user_id === userId;
+      if (!isOwner) {
+        const { data: member, error: memberError } = await supabase
+          .from('project_members')
+          .select('role')
+          .eq('project_id', projectId)
+          .eq('user_id', userId)
+          .maybeSingle();
+
+        if (memberError) {
+          this.logger.warn(`[getMeetings] project_members lookup error: ${memberError.message}`);
+          return { meetings: [] };
+        }
+        if (!member) {
+          this.logger.debug(`[getMeetings] user ${userId} is not owner or member of project ${projectId}`);
+          return { meetings: [] };
+        }
+      }
 
       const { data: meetings, error } = await supabase
         .from('meetings')
-        .select(
-          `
-          *,
-          attendees:meeting_attendees(
-            id,
-            user_id,
-            status
-          )
-        `,
-        )
+        .select('*')
         .eq('project_id', projectId)
         .order('scheduled_for', { ascending: true });
 
       if (error) {
+        this.logger.warn(`[getMeetings] meetings query error: ${error.message} (code=${error.code}, details=${JSON.stringify(error.details)})`);
         return { meetings: [] };
       }
 
-      return { meetings: meetings || [] };
-    } catch {
+      const list = meetings ?? [];
+      this.logger.log(`[getMeetings] projectId=${projectId} returning ${list.length} meeting(s)`);
+      return { meetings: list };
+    } catch (err) {
+      this.logger.error(`[getMeetings] exception: ${err instanceof Error ? err.message : String(err)}`, err instanceof Error ? err.stack : undefined);
       return { meetings: [] };
     }
   }
@@ -112,7 +153,7 @@ export class MeetingsService {
 
 
   async getMeeting(meetingId: string) {
-    const supabase = this.supabaseService.getClient();
+    const supabase = this.supabaseService.getServiceClient();
 
     const { data: meeting, error } = await supabase
       .from('meetings')
@@ -134,5 +175,137 @@ export class MeetingsService {
     }
 
     return { meeting };
+  }
+
+  async updateMeeting(
+    meetingId: string,
+    userId: string,
+    updateMeetingDto: UpdateMeetingDto,
+  ) {
+    const supabase = this.supabaseService.getServiceClient();
+
+    const { data: meeting, error: fetchError } = await supabase
+      .from('meetings')
+      .select('id, project_id')
+      .eq('id', meetingId)
+      .single();
+
+    if (fetchError || !meeting) {
+      throw new NotFoundException('Meeting not found');
+    }
+
+    const { data: project } = await supabase
+      .from('projects')
+      .select('user_id')
+      .eq('id', meeting.project_id)
+      .maybeSingle();
+
+    if (!project) {
+      throw new NotFoundException('Project not found');
+    }
+
+    const isOwner = project.user_id === userId;
+    if (!isOwner) {
+      const { data: member, error: memberError } = await supabase
+        .from('project_members')
+        .select('role')
+        .eq('project_id', meeting.project_id)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (memberError || !member) {
+        throw new ForbiddenException('You do not have access to this project');
+      }
+    }
+
+    const updateRow: Record<string, unknown> = {};
+    if (updateMeetingDto.title !== undefined) {
+      updateRow.title = updateMeetingDto.title.trim();
+    }
+    if (updateMeetingDto.description !== undefined) {
+      updateRow.description = updateMeetingDto.description?.trim() ?? null;
+    }
+    if (updateMeetingDto.scheduledFor !== undefined) {
+      updateRow.scheduled_for = updateMeetingDto.scheduledFor;
+      updateRow.start_time = updateMeetingDto.scheduledFor;
+    }
+    if (updateMeetingDto.endTime !== undefined) {
+      updateRow.end_time = updateMeetingDto.endTime;
+    }
+    if (updateMeetingDto.googleMeetUrl !== undefined) {
+      const meetLink = updateMeetingDto.googleMeetUrl?.trim() ?? '';
+      updateRow.meet_link = meetLink;
+      updateRow.google_meet_url = meetLink || null;
+    }
+
+    if (Object.keys(updateRow).length === 0) {
+      const { data: existing } = await supabase
+        .from('meetings')
+        .select()
+        .eq('id', meetingId)
+        .single();
+      return { success: true, data: existing };
+    }
+
+    const { data, error } = await supabase
+      .from('meetings')
+      .update(updateRow)
+      .eq('id', meetingId)
+      .select();
+
+    if (error) {
+      throw new Error(`Failed to update meeting: ${error.message}`);
+    }
+
+    return { success: true, data: data?.[0] };
+  }
+
+  async deleteMeeting(meetingId: string, userId: string) {
+    const supabase = this.supabaseService.getServiceClient();
+
+    const { data: meeting, error: fetchError } = await supabase
+      .from('meetings')
+      .select('id, project_id')
+      .eq('id', meetingId)
+      .single();
+
+    if (fetchError || !meeting) {
+      throw new NotFoundException('Meeting not found');
+    }
+
+    const { data: project } = await supabase
+      .from('projects')
+      .select('user_id')
+      .eq('id', meeting.project_id)
+      .maybeSingle();
+
+    if (!project) {
+      throw new NotFoundException('Project not found');
+    }
+
+    const isOwner = project.user_id === userId;
+    if (!isOwner) {
+      const { data: member, error: memberError } = await supabase
+        .from('project_members')
+        .select('role')
+        .eq('project_id', meeting.project_id)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (memberError || !member) {
+        throw new ForbiddenException('You do not have access to this project');
+      }
+    }
+
+    const { error } = await supabase
+      .from('meetings')
+      .delete()
+      .eq('id', meetingId);
+
+    if (error) {
+      throw new Error(`Failed to delete meeting: ${error.message}`);
+    }
+
+    return { success: true };
   }
 }

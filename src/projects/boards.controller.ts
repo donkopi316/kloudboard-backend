@@ -13,12 +13,20 @@ import {
 } from '@nestjs/common';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SupabaseService } from '../supabase/supabase.service';
+import { StagesService } from './stages.service';
+import { ProjectsService } from './projects.service';
+import { CreateStageDto } from './dto/create-stage.dto';
+import { UpdateStageDto } from './dto/update-stage.dto';
 import { extractAccessToken } from '../common/utils/request.util';
 
 @Controller('api/projects/:projectId/boards')
 @UseGuards(SupabaseAuthGuard)
 export class BoardsController {
-  constructor(private readonly supabaseService: SupabaseService) {}
+  constructor(
+    private readonly supabaseService: SupabaseService,
+    private readonly stagesService: StagesService,
+    private readonly projectsService: ProjectsService,
+  ) {}
 
   private async ensureProjectAccess(projectId: string, userId: string, accessToken?: string) {
     const supabase = accessToken
@@ -80,6 +88,115 @@ export class BoardsController {
       .single();
     if (error) throw new HttpException(error.message || 'Failed to create board', HttpStatus.INTERNAL_SERVER_ERROR);
     return { board };
+  }
+
+  @Get(':boardId/stages')
+  async getBoardStages(
+    @Param('projectId') projectId: string,
+    @Param('boardId') boardId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: board, error: boardError } = await service
+      .from('boards')
+      .select('id')
+      .eq('id', boardId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+    if (boardError || !board) {
+      throw new HttpException('Board not found', HttpStatus.NOT_FOUND);
+    }
+    return this.stagesService.getStages(projectId, req.user.userId, accessToken);
+  }
+
+  @Post(':boardId/stages')
+  async createBoardStage(
+    @Param('projectId') projectId: string,
+    @Param('boardId') boardId: string,
+    @Request() req: any,
+    @Body() createStageDto: CreateStageDto,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: board, error: boardError } = await service
+      .from('boards')
+      .select('id')
+      .eq('id', boardId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+    if (boardError || !board) {
+      throw new HttpException('Board not found', HttpStatus.NOT_FOUND);
+    }
+    return this.stagesService.createStage(projectId, req.user.userId, createStageDto);
+  }
+
+  @Patch(':boardId/stages/:stageId')
+  async updateBoardStage(
+    @Param('projectId') projectId: string,
+    @Param('boardId') boardId: string,
+    @Param('stageId') stageId: string,
+    @Request() req: any,
+    @Body() updateStageDto: UpdateStageDto,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: board, error: boardError } = await service
+      .from('boards')
+      .select('id')
+      .eq('id', boardId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+    if (boardError || !board) {
+      throw new HttpException('Board not found', HttpStatus.NOT_FOUND);
+    }
+    return this.stagesService.updateStage(projectId, stageId, req.user.userId, updateStageDto);
+  }
+
+  @Delete(':boardId/stages/:stageId')
+  async deleteBoardStage(
+    @Param('projectId') projectId: string,
+    @Param('boardId') boardId: string,
+    @Param('stageId') stageId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: board, error: boardError } = await service
+      .from('boards')
+      .select('id')
+      .eq('id', boardId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+    if (boardError || !board) {
+      throw new HttpException('Board not found', HttpStatus.NOT_FOUND);
+    }
+    return this.stagesService.deleteStage(projectId, stageId, req.user.userId);
+  }
+
+  @Get(':boardId/videos')
+  async getBoardVideos(
+    @Param('projectId') projectId: string,
+    @Param('boardId') boardId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: board, error: boardError } = await service
+      .from('boards')
+      .select('id')
+      .eq('id', boardId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+    if (boardError || !board) {
+      throw new HttpException('Board not found', HttpStatus.NOT_FOUND);
+    }
+    return this.projectsService.getVideos(projectId, req.user.userId, accessToken);
   }
 
   @Patch(':boardId')

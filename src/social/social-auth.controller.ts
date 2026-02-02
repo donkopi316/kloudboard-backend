@@ -39,8 +39,17 @@ export class SocialAuthController {
     if (!VALID_PLATFORMS.includes(p)) throw new HttpException('Invalid platform', HttpStatus.BAD_REQUEST);
     const config = OAUTH_CONFIGS[p];
     const clientId = this.config.get<string>(config.clientIdEnv);
-    const frontendUrl = this.config.get<string>('FRONTEND_URL') || this.config.get<string>('NEXT_PUBLIC_BASE_URL') || 'http://localhost:3000';
-    const redirectUri = `${frontendUrl.replace(/\/api\/?$/, '')}/api/social/${p}/callback`;
+    // Use BACKEND URL for redirect_uri so it's one fixed URI to add in Google Console (fixes redirect_uri_mismatch).
+    const explicitGoogleRedirect = this.config.get<string>('GOOGLE_REDIRECT_URI');
+    const backendUrl = (
+      this.config.get<string>('BACKEND_URL') ||
+      this.config.get<string>('NEXT_PUBLIC_BACKEND_URL') ||
+      'http://localhost:5000'
+    ).replace(/\/$/, '').replace(/\/api\/?$/, '');
+    const redirectUri =
+      (p === 'google' || p === 'youtube') && explicitGoogleRedirect
+        ? explicitGoogleRedirect
+        : `${backendUrl}/api/social/${p}/callback`;
     if (!clientId) {
       throw new HttpException(
         { error: 'not_configured', message: `${p} OAuth is not configured. Add ${config.clientIdEnv} to environment.` },
@@ -48,9 +57,14 @@ export class SocialAuthController {
       );
     }
     const pkce = p === 'twitter' || p === 'tiktok' ? generatePKCE() : null;
-    const state = Buffer.from(
-      JSON.stringify({ userId: req.user.userId, platform: p, timestamp: Date.now(), codeVerifier: pkce?.verifier }),
-    ).toString('base64url');
+    const statePayload = {
+      userId: req.user.userId,
+      platform: p,
+      timestamp: Date.now(),
+      codeVerifier: pkce?.verifier,
+      ...((p === 'google' || p === 'youtube') && { redirectUri }),
+    };
+    const state = Buffer.from(JSON.stringify(statePayload)).toString('base64url');
     const authUrl = new URL(config.authUrl);
     authUrl.searchParams.set('client_id', clientId);
     authUrl.searchParams.set('redirect_uri', redirectUri);
@@ -64,7 +78,7 @@ export class SocialAuthController {
       authUrl.searchParams.set('code_challenge', pkce.challenge);
       authUrl.searchParams.set('code_challenge_method', 'S256');
     }
-    return { authUrl: authUrl.toString() };
+    return { authUrl: authUrl.toString(), redirectUri };
   }
 
   @Post(':platform/disconnect')
