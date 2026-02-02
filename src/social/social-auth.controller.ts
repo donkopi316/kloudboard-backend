@@ -1,0 +1,78 @@
+import { Controller, Get, Post, Param, UseGuards, Request, HttpException, HttpStatus } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
+import * as crypto from 'crypto';
+
+const VALID_PLATFORMS = ['youtube', 'instagram', 'tiktok', 'facebook', 'twitter', 'google'];
+
+const OAUTH_CONFIGS: Record<string, { authUrl: string; scopes: string[]; clientIdEnv: string }> = {
+  youtube: {
+    authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+    scopes: ['https://www.googleapis.com/auth/youtube.upload', 'https://www.googleapis.com/auth/youtube.readonly', 'https://www.googleapis.com/auth/youtube'],
+    clientIdEnv: 'GOOGLE_CLIENT_ID',
+  },
+  google: {
+    authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+    scopes: ['https://www.googleapis.com/auth/calendar', 'https://www.googleapis.com/auth/calendar.events'],
+    clientIdEnv: 'GOOGLE_CLIENT_ID',
+  },
+  instagram: { authUrl: 'https://api.instagram.com/oauth/authorize', scopes: ['user_profile', 'user_media'], clientIdEnv: 'INSTAGRAM_CLIENT_ID' },
+  tiktok: { authUrl: 'https://www.tiktok.com/auth/authorize/', scopes: ['user.info.basic', 'video.list'], clientIdEnv: 'NEXT_PUBLIC_TIKTOK_CLIENT_ID' },
+  facebook: { authUrl: 'https://www.facebook.com/v17.0/dialog/oauth', scopes: ['pages_show_list', 'pages_read_engagement', 'read_insights'], clientIdEnv: 'FACEBOOK_CLIENT_ID' },
+  twitter: { authUrl: 'https://twitter.com/i/oauth2/authorize', scopes: ['tweet.read', 'users.read', 'offline.access'], clientIdEnv: 'NEXT_PUBLIC_TWITTER_CLIENT_ID' },
+};
+
+function generatePKCE() {
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  return { verifier, challenge };
+}
+
+@Controller('api/social')
+@UseGuards(SupabaseAuthGuard)
+export class SocialAuthController {
+  constructor(private readonly config: ConfigService) {}
+
+  @Get(':platform/auth')
+  async getAuthUrl(@Param('platform') platform: string, @Request() req: any) {
+    const p = platform.toLowerCase();
+    if (!VALID_PLATFORMS.includes(p)) throw new HttpException('Invalid platform', HttpStatus.BAD_REQUEST);
+    const config = OAUTH_CONFIGS[p];
+    const clientId = this.config.get<string>(config.clientIdEnv);
+    const frontendUrl = this.config.get<string>('FRONTEND_URL') || this.config.get<string>('NEXT_PUBLIC_BASE_URL') || 'http://localhost:3000';
+    const redirectUri = `${frontendUrl.replace(/\/api\/?$/, '')}/api/social/${p}/callback`;
+    if (!clientId) {
+      throw new HttpException(
+        { error: 'not_configured', message: `${p} OAuth is not configured. Add ${config.clientIdEnv} to environment.` },
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+    const pkce = p === 'twitter' || p === 'tiktok' ? generatePKCE() : null;
+    const state = Buffer.from(
+      JSON.stringify({ userId: req.user.userId, platform: p, timestamp: Date.now(), codeVerifier: pkce?.verifier }),
+    ).toString('base64url');
+    const authUrl = new URL(config.authUrl);
+    authUrl.searchParams.set('client_id', clientId);
+    authUrl.searchParams.set('redirect_uri', redirectUri);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('scope', config.scopes.join(' '));
+    authUrl.searchParams.set('state', state);
+    if (p === 'youtube' || p === 'google') {
+      authUrl.searchParams.set('access_type', 'offline');
+      authUrl.searchParams.set('prompt', 'consent');
+    } else if ((p === 'twitter' || p === 'tiktok') && pkce) {
+      authUrl.searchParams.set('code_challenge', pkce.challenge);
+      authUrl.searchParams.set('code_challenge_method', 'S256');
+    }
+    return { authUrl: authUrl.toString() };
+  }
+
+  @Post(':platform/disconnect')
+  async disconnect(@Param('platform') platform: string, @Request() req: any) {
+    const p = platform.toLowerCase();
+    if (!VALID_PLATFORMS.includes(p)) throw new HttpException('Invalid platform', HttpStatus.BAD_REQUEST);
+    // Disconnect: clear any stored OAuth tokens for this user+platform (if you have a table for it).
+    // For now we acknowledge success so the frontend can update UI.
+    return { ok: true };
+  }
+}

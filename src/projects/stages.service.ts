@@ -73,7 +73,9 @@ export class StagesService {
   ) {
     const member = await this.verifyProjectAccess(projectId, userId);
 
-    if (member.role !== 'admin') {
+    // Project owners and admin members can create stages
+    const canCreate = member.role === 'owner' || member.role === 'admin';
+    if (!canCreate) {
       throw new ForbiddenException('Only admins can create stages');
     }
 
@@ -119,7 +121,8 @@ export class StagesService {
   ) {
     const member = await this.verifyProjectAccess(projectId, userId);
 
-    if (member.role !== 'admin') {
+    const canUpdate = member.role === 'owner' || member.role === 'admin';
+    if (!canUpdate) {
       throw new ForbiddenException('Only admins can update stages');
     }
 
@@ -148,7 +151,8 @@ export class StagesService {
   async deleteStage(projectId: string, stageId: string, userId: string) {
     const member = await this.verifyProjectAccess(projectId, userId);
 
-    if (member.role !== 'admin') {
+    const canDelete = member.role === 'owner' || member.role === 'admin';
+    if (!canDelete) {
       throw new ForbiddenException('Only admins can delete stages');
     }
 

@@ -1,0 +1,712 @@
+import {
+  Controller,
+  Get,
+  Post,
+  Put,
+  Patch,
+  Delete,
+  Body,
+  Param,
+  Query,
+  UseGuards,
+  Request,
+  HttpException,
+  HttpStatus,
+  UseInterceptors,
+  BadRequestException,
+  UploadedFile,
+  StreamableFile,
+  Header,
+} from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import * as multer from 'multer';
+import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
+import { SupabaseService } from '../supabase/supabase.service';
+import { B2Service, B2_BUCKETS } from '../storage/b2.service';
+import { extractAccessToken } from '../common/utils/request.util';
+
+const ATTACHMENT_IMAGE_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const ATTACHMENT_IMAGE_CACHE_MAX = 30;
+
+@Controller('api/projects/:projectId/videos/:videoId')
+@UseGuards(SupabaseAuthGuard)
+export class VideosController {
+  private static attachmentImageCache = new Map<
+    string,
+    { buffer: Buffer; contentType: string; ts: number }
+  >();
+  private static attachmentImageCacheKeys: string[] = [];
+
+  constructor(
+    private readonly supabaseService: SupabaseService,
+    private readonly b2Service: B2Service,
+  ) {}
+
+  private async ensureVideoAccess(projectId: string, videoId: string, userId: string, accessToken?: string) {
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+    const { data: project } = await supabase.from('projects').select('user_id').eq('id', projectId).single();
+    if (!project) throw new HttpException('Project not found', HttpStatus.NOT_FOUND);
+    const isOwner = project.user_id === userId;
+    const { data: membership } = await supabase
+      .from('project_members')
+      .select('id')
+      .eq('project_id', projectId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (!isOwner && !membership) throw new HttpException('Not a project member', HttpStatus.FORBIDDEN);
+    const service = this.supabaseService.getServiceClient();
+    const { data: video, error } = await service.from('videos').select('*').eq('id', videoId).eq('project_id', projectId).single();
+    if (error || !video) throw new HttpException('Video not found', HttpStatus.NOT_FOUND);
+    return { service, video };
+  }
+
+  @Get()
+  async getVideo(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    const { service, video } = await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const { data: checklistItems } = await service
+      .from('video_checklist_items')
+      .select('*')
+      .eq('video_id', videoId)
+      .order('order_index');
+    return { video: { ...video, checklist_items: checklistItems || [] } };
+  }
+
+  @Patch()
+  async updateVideo(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @Body() body: Record<string, unknown>,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const allowed = ['title', 'description', 'status', 'due_date', 'template_id', 'updated_at'];
+    const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    for (const key of allowed) {
+      if (body[key] !== undefined) updates[key] = body[key];
+    }
+    const { data: video, error } = await service.from('videos').update(updates).eq('id', videoId).eq('project_id', projectId).select().single();
+    if (error) throw new HttpException(error.message || 'Failed to update video', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { video };
+  }
+
+  @Delete()
+  async deleteVideo(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { error } = await service.from('videos').delete().eq('id', videoId).eq('project_id', projectId);
+    if (error) throw new HttpException(error.message || 'Failed to delete video', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { success: true };
+  }
+
+  @Get('assignees')
+  async getAssignees(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: rows, error } = await service.from('video_assignees').select('*').eq('video_id', videoId);
+    if (error) return { assignees: [] };
+    const userIds = [...new Set((rows || []).map((r: any) => r.user_id))];
+    let users: any[] = [];
+    if (userIds.length > 0) {
+      const { data: u } = await service.from('users').select('id, email, full_name, avatar_url').in('id', userIds);
+      users = u || [];
+    }
+    const userMap = new Map(users.map((u: any) => [u.id, u]));
+    const assignees = (rows || []).map((r: any) => ({ ...r, user: userMap.get(r.user_id) || null }));
+    return { assignees };
+  }
+
+  @Post('assignees')
+  async addAssignee(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @Body() body: { userId: string },
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    if (!body.userId) throw new HttpException('userId is required', HttpStatus.BAD_REQUEST);
+    const service = this.supabaseService.getServiceClient();
+    const { data: row, error } = await service.from('video_assignees').insert({ video_id: videoId, user_id: body.userId }).select().single();
+    if (error) {
+      const code = (error as any).code;
+      const message = (error as any).message || '';
+      if (code === '42P01' || /relation ["']?video_assignees["']? does not exist/i.test(message)) {
+        throw new HttpException(
+          'Assignees feature requires database migration. Run supabase-migrations/apply-assignees.sql in Supabase SQL Editor.',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      if (code === '23505' || /unique constraint|duplicate key/i.test(message)) {
+        throw new HttpException('User is already assigned to this item.', HttpStatus.CONFLICT);
+      }
+      if (code === '23503' || /foreign key|violates foreign key/i.test(message)) {
+        throw new HttpException('User or video not found. Ensure the user is a project member.', HttpStatus.BAD_REQUEST);
+      }
+      throw new HttpException(error.message || 'Failed to add assignee', HttpStatus.INTERNAL_SERVER_ERROR);
+    }
+    return { assignee: row };
+  }
+
+  @Delete('assignees')
+  async removeAssignee(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @Query('userId') userId: string,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    if (!userId) throw new HttpException('userId is required', HttpStatus.BAD_REQUEST);
+    const service = this.supabaseService.getServiceClient();
+    const { error } = await service.from('video_assignees').delete().eq('video_id', videoId).eq('user_id', userId);
+    if (error) throw new HttpException(error.message || 'Failed to remove assignee', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { success: true };
+  }
+
+  @Get('checklist')
+  async getChecklist(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: items, error } = await service.from('video_checklist_items').select('*').eq('video_id', videoId).order('order_index');
+    if (error) return { items: [] };
+    return { items: items || [] };
+  }
+
+  @Post('checklist')
+  async createChecklistItem(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @Body() body: { title?: string; description?: string; order_index?: number; stage_name?: string; is_header?: boolean },
+  ) {
+    const accessToken = extractAccessToken(req);
+    const { service, video } = await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const title = body.title?.trim() || 'Item';
+    const stageName = (body.stage_name?.trim() || video?.status || 'default') as string;
+
+    let orderIndex = body.order_index;
+    if (orderIndex === undefined || orderIndex === null) {
+      const { data: rows } = await service
+        .from('video_checklist_items')
+        .select('order_index')
+        .eq('video_id', videoId)
+        .order('order_index', { ascending: false })
+        .limit(1);
+      const maxOrder = (rows && rows[0] && typeof rows[0].order_index === 'number') ? rows[0].order_index : -1;
+      orderIndex = maxOrder + 1;
+    }
+
+    const fullPayload: Record<string, unknown> = {
+      video_id: videoId,
+      title,
+      order_index: orderIndex,
+      stage_name: stageName,
+      is_header: body.is_header ?? false,
+    };
+    let result = await service.from('video_checklist_items').insert(fullPayload).select().single();
+
+    if (result.error) {
+      const err = result.error as { code?: string; message?: string; details?: string };
+      const code = err.code;
+      const msg = err.message || '';
+      const missingTable = code === '42P01' || /relation ["']?video_checklist_items["']? does not exist/i.test(msg);
+
+      if (missingTable) {
+        throw new HttpException(
+          'Checklist feature requires video_checklist_items table. Run supabase/migrations/create_video_checklist_items.sql in Supabase SQL Editor.',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+
+      if (code === '23505' || /unique constraint|duplicate key/i.test(msg)) {
+        throw new HttpException(
+          'An item at this position already exists. Try again.',
+          HttpStatus.CONFLICT,
+        );
+      }
+
+      console.error('[VideosController] createChecklistItem full insert failed:', code, msg, err.details);
+
+      const minimalPayload = { video_id: videoId, title, order_index: orderIndex };
+      result = await service.from('video_checklist_items').insert(minimalPayload).select().single();
+
+      if (result.error) {
+        const fallbackErr = result.error as { code?: string; message?: string };
+        if (fallbackErr.code === '23505' || /unique constraint|duplicate key/i.test(fallbackErr.message || '')) {
+          throw new HttpException(
+            'An item at this position already exists. Try again.',
+            HttpStatus.CONFLICT,
+          );
+        }
+        console.error('[VideosController] createChecklistItem minimal insert failed:', fallbackErr);
+        throw new HttpException(
+          fallbackErr.message || 'Failed to create checklist item',
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
+    }
+
+    return { item: result.data };
+  }
+
+  @Patch('checklist/:itemId')
+  async updateChecklistItem(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('itemId') itemId: string,
+    @Request() req: any,
+    @Body() body: { title?: string; description?: string; completed?: boolean; is_completed?: boolean; order_index?: number },
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const updates: Record<string, unknown> = {};
+    if (body.title !== undefined) updates.title = body.title;
+    if (body.description !== undefined) updates.description = body.description;
+    const completed = body.is_completed ?? body.completed;
+    if (completed !== undefined) updates.is_completed = completed;
+    if (body.order_index !== undefined) updates.order_index = body.order_index;
+    if (Object.keys(updates).length === 0) throw new HttpException('No valid fields to update', HttpStatus.BAD_REQUEST);
+    const { data: item, error } = await service
+      .from('video_checklist_items')
+      .update(updates)
+      .eq('id', itemId)
+      .eq('video_id', videoId)
+      .select()
+      .single();
+    if (error) throw new HttpException(error.message || 'Failed to update checklist item', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { item };
+  }
+
+  @Delete('checklist/:itemId')
+  async deleteChecklistItem(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('itemId') itemId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { error } = await service.from('video_checklist_items').delete().eq('id', itemId).eq('video_id', videoId);
+    if (error) throw new HttpException(error.message || 'Failed to delete checklist item', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { success: true };
+  }
+
+  @Get('comments')
+  async getComments(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: rows, error } = await service.from('video_comments').select('*').eq('video_id', videoId).order('created_at', { ascending: true });
+    if (error) return { comments: [] };
+    const comments = rows || [];
+    const userIds = [...new Set(comments.map((c: any) => c.user_id).filter(Boolean))];
+    let users: any[] = [];
+    if (userIds.length > 0) {
+      const { data: u } = await service.from('users').select('id, email, full_name, avatar_url').in('id', userIds);
+      users = u || [];
+    }
+    const userMap = new Map(users.map((u: any) => [u.id, u]));
+    const commentsWithUser = comments.map((c: any) => ({ ...c, user: userMap.get(c.user_id) || null }));
+    return { comments: commentsWithUser };
+  }
+
+  @Post('comments')
+  async createComment(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @Body() body: { content?: string },
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const content = body.content?.trim();
+    if (!content) throw new HttpException('content is required', HttpStatus.BAD_REQUEST);
+    const service = this.supabaseService.getServiceClient();
+    const { data: comment, error } = await service
+      .from('video_comments')
+      .insert({ video_id: videoId, user_id: req.user.userId, content })
+      .select()
+      .single();
+    if (error) throw new HttpException(error.message || 'Failed to create comment', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { comment };
+  }
+
+  @Put('comments/:commentId')
+  async updateComment(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('commentId') commentId: string,
+    @Request() req: any,
+    @Body() body: { content?: string },
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const content = body.content?.trim();
+    if (!content) throw new HttpException('content is required', HttpStatus.BAD_REQUEST);
+    const service = this.supabaseService.getServiceClient();
+    const { data: comment, error } = await service
+      .from('video_comments')
+      .update({ content, updated_at: new Date().toISOString() })
+      .eq('id', commentId)
+      .eq('video_id', videoId)
+      .select()
+      .single();
+    if (error) throw new HttpException(error.message || 'Failed to update comment', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { comment };
+  }
+
+  @Delete('comments/:commentId')
+  async deleteComment(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('commentId') commentId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { error } = await service.from('video_comments').delete().eq('id', commentId).eq('video_id', videoId);
+    if (error) throw new HttpException(error.message || 'Failed to delete comment', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { success: true };
+  }
+
+  @Get('activity')
+  async getActivity(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: activity, error } = await service.from('video_activity').select('*').eq('video_id', videoId).order('created_at', { ascending: false }).limit(50);
+    if (error) return { activity: [] };
+    return { activity: activity || [] };
+  }
+
+  @Get('attachments')
+  async getAttachments(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: rows, error } = await service.from('video_attachments').select('*').eq('video_id', videoId).order('created_at', { ascending: false });
+    if (error) return { attachments: [] };
+    const attachments = (rows || []).map((row: any) => ({
+      ...row,
+      file_url: row.storage_bucket && row.storage_key
+        ? this.b2Service.getPublicUrl(row.storage_bucket as any, row.storage_key)
+        : null,
+    }));
+    return { attachments };
+  }
+
+  @Get('attachments/:attachmentId/image')
+  @Header('Cache-Control', 'private, max-age=300')
+  async getAttachmentImage(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('attachmentId') attachmentId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const cacheKey = `${projectId}:${videoId}:${attachmentId}`;
+    const now = Date.now();
+    const cached = VideosController.attachmentImageCache.get(cacheKey);
+    if (cached && now - cached.ts < ATTACHMENT_IMAGE_CACHE_TTL_MS) {
+      return new StreamableFile(cached.buffer, {
+        type: cached.contentType,
+        disposition: 'inline',
+      });
+    }
+    const service = this.supabaseService.getServiceClient();
+    const { data: row, error } = await service
+      .from('video_attachments')
+      .select('storage_bucket, storage_key, file_type')
+      .eq('id', attachmentId)
+      .eq('video_id', videoId)
+      .single();
+    if (error || !row || !row.storage_bucket || !row.storage_key) {
+      throw new HttpException('Attachment not found', HttpStatus.NOT_FOUND);
+    }
+    const { buffer, contentType } = await this.b2Service.getObjectBuffer(
+      row.storage_bucket as any,
+      row.storage_key,
+    );
+    const type = contentType || row.file_type || 'image/png';
+    while (VideosController.attachmentImageCacheKeys.length >= ATTACHMENT_IMAGE_CACHE_MAX) {
+      const evictKey = VideosController.attachmentImageCacheKeys.shift();
+      if (evictKey) VideosController.attachmentImageCache.delete(evictKey);
+    }
+    VideosController.attachmentImageCache.set(cacheKey, { buffer, contentType: type, ts: now });
+    VideosController.attachmentImageCacheKeys.push(cacheKey);
+    return new StreamableFile(buffer, {
+      type,
+      disposition: 'inline',
+    });
+  }
+
+  @Post('attachments')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: multer.memoryStorage(),
+      limits: { fileSize: 50 * 1024 * 1024 }, // 50MB
+    }),
+  )
+  async createAttachment(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @UploadedFile() file: Express.Multer.File,
+  ) {
+    if (!file) {
+      throw new BadRequestException('No file provided');
+    }
+    const buffer = file.buffer;
+    if (!buffer || !Buffer.isBuffer(buffer)) {
+      throw new BadRequestException('File data not received. Try again.');
+    }
+    try {
+      const accessToken = extractAccessToken(req);
+      await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+      const userId = req.user.userId;
+      const name = (file.originalname || 'file').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const key = `video-attachments/${projectId}/${videoId}/${userId}/${Date.now()}-${name}`;
+      const bucket = B2_BUCKETS.DRIVE_FILES;
+      const result = await this.b2Service.uploadFile(
+        bucket,
+        key,
+        buffer,
+        file.mimetype || 'application/octet-stream',
+        { skipTypeValidation: true },
+      );
+      const service = this.supabaseService.getServiceClient();
+      const { data: row, error } = await service
+        .from('video_attachments')
+        .insert({
+          video_id: videoId,
+          uploaded_by: userId,
+          name: file.originalname || name,
+          storage_bucket: bucket,
+          storage_key: result.key,
+          file_url: result.url,
+          file_type: file.mimetype || null,
+          file_size: file.size ?? null,
+          is_cover: false,
+        })
+        .select()
+        .single();
+      if (error) {
+        console.error('[VideosController] createAttachment insert error:', error);
+        throw new HttpException(
+          error.message || 'Failed to save attachment',
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
+      const attachment = { ...row, file_url: result.url };
+      return attachment;
+    } catch (err: any) {
+      if (err instanceof BadRequestException || err instanceof HttpException) {
+        throw err;
+      }
+      const msg = err?.message || String(err);
+      console.error('[VideosController] createAttachment error:', msg, err?.stack);
+      if (msg.includes('Missing B2') || msg.includes('not configured')) {
+        throw new HttpException('Storage not configured', HttpStatus.SERVICE_UNAVAILABLE);
+      }
+      if (msg.includes('File type not allowed') || msg.includes('not allowed')) {
+        throw new BadRequestException(msg);
+      }
+      throw new HttpException(
+        msg || 'Failed to upload attachment',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Delete('attachments/:attachmentId')
+  async deleteAttachment(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('attachmentId') attachmentId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { error } = await service.from('video_attachments').delete().eq('id', attachmentId).eq('video_id', videoId);
+    if (error) throw new HttpException(error.message || 'Failed to delete attachment', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { success: true };
+  }
+
+  @Get('labels')
+  async getLabels(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: videoLabels, error } = await service.from('video_labels').select('*, label:project_labels(*)').eq('video_id', videoId);
+    if (error) return { labels: [] };
+    return { labels: (videoLabels || []).map((vl: any) => vl.label || vl) };
+  }
+
+  @Post('labels')
+  async addLabel(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @Body() body: { labelId: string },
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    if (!body.labelId) throw new HttpException('labelId is required', HttpStatus.BAD_REQUEST);
+    const service = this.supabaseService.getServiceClient();
+    const { data: row, error } = await service.from('video_labels').insert({ video_id: videoId, label_id: body.labelId }).select().single();
+    if (error) throw new HttpException(error.message || 'Failed to add label', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { label: row };
+  }
+
+  @Delete('labels')
+  async removeLabel(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @Query('labelId') labelId: string,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    if (!labelId) throw new HttpException('labelId is required', HttpStatus.BAD_REQUEST);
+    const service = this.supabaseService.getServiceClient();
+    const { error } = await service.from('video_labels').delete().eq('video_id', videoId).eq('label_id', labelId);
+    if (error) throw new HttpException(error.message || 'Failed to remove label', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { success: true };
+  }
+
+  @Post('complete')
+  async completeVideo(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @Body() body: { contributors?: Array<{ user_id: string; amount?: number }> },
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { error } = await service
+      .from('videos')
+      .update({ status: 'Completed', completed_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+      .eq('id', videoId)
+      .eq('project_id', projectId);
+    if (error) throw new HttpException(error.message || 'Failed to complete video', HttpStatus.INTERNAL_SERVER_ERROR);
+    const contributors = body.contributors || [];
+    for (const c of contributors) {
+      if (c.user_id) {
+        await service.from('video_payout_contributors').upsert({
+          video_id: videoId,
+          user_id: c.user_id,
+          amount: c.amount ?? 0,
+        }, { onConflict: 'video_id,user_id' }).select();
+      }
+    }
+    const { data: video } = await service.from('videos').select('*').eq('id', videoId).single();
+    return { video: video || {} };
+  }
+
+  @Get('stage-checklist/:itemId')
+  async getStageChecklistItem(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('itemId') itemId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: item, error } = await service.from('video_stage_checklist').select('*').eq('id', itemId).eq('video_id', videoId).single();
+    if (error || !item) throw new HttpException('Item not found', HttpStatus.NOT_FOUND);
+    return { item };
+  }
+
+  @Post('stage-checklist')
+  async createStageChecklistItem(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @Body() body: Record<string, unknown>,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: item, error } = await service.from('video_stage_checklist').insert({ video_id: videoId, ...body }).select().single();
+    if (error) throw new HttpException(error.message || 'Failed to create item', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { item };
+  }
+
+  @Patch('stage-checklist/:itemId')
+  async updateStageChecklistItem(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('itemId') itemId: string,
+    @Request() req: any,
+    @Body() body: Record<string, unknown>,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: item, error } = await service.from('video_stage_checklist').update(body).eq('id', itemId).eq('video_id', videoId).select().single();
+    if (error) throw new HttpException(error.message || 'Failed to update item', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { item };
+  }
+
+  @Delete('stage-checklist/:itemId')
+  async deleteStageChecklistItem(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('itemId') itemId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { error } = await service.from('video_stage_checklist').delete().eq('id', itemId).eq('video_id', videoId);
+    if (error) throw new HttpException(error.message || 'Failed to delete item', HttpStatus.INTERNAL_SERVER_ERROR);
+    return { success: true };
+  }
+}

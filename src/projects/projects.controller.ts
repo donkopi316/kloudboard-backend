@@ -113,6 +113,36 @@ export class ProjectsController {
     }
   }
 
+  @Post(':projectId/videos')
+  async createVideo(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() body: { title?: string; description?: string; status?: string; template_id?: string; due_date?: string },
+  ) {
+    try {
+      if (!req.user || !req.user.userId) {
+        throw new HttpException('User not authenticated', HttpStatus.UNAUTHORIZED);
+      }
+      const title = body.title?.trim();
+      if (!title) {
+        throw new HttpException('Title is required', HttpStatus.BAD_REQUEST);
+      }
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.createVideo(
+        projectId,
+        req.user.userId,
+        { title, description: body.description, status: body.status, template_id: body.template_id, due_date: body.due_date },
+        accessToken || undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (error instanceof HttpException) throw error;
+      if (message.includes('not found')) throw new HttpException(message, HttpStatus.NOT_FOUND);
+      if (message.includes('Forbidden') || message.includes('Not a project member')) throw new HttpException(message, HttpStatus.FORBIDDEN);
+      throw new HttpException(message || 'Failed to create video', HttpStatus.INTERNAL_SERVER_ERROR);
+    }
+  }
+
   @Get(':projectId')
   async getProject(@Param('projectId') projectId: string, @Request() req: any) {
     const url = req.url || req.path || '';
@@ -293,6 +323,22 @@ export class ProjectsController {
         message || 'Failed to fetch permissions',
         status,
       );
+    }
+  }
+
+  @Post(':projectId/permissions')
+  async createPermission(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() body: { role?: string; role_tier?: string; permissions?: Record<string, unknown> },
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.createPermission(projectId, req.user.userId, body, accessToken || undefined);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message || 'Failed to create permission', status);
     }
   }
 

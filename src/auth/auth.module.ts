@@ -15,6 +15,6 @@ import { SupabaseModule } from '../supabase/supabase.module';
   ],
   controllers: [AuthController],
   providers: [AuthService, JwtStrategy, SupabaseAuthGuard],
-  exports: [AuthService, SupabaseAuthGuard],
+  exports: [AuthService, SupabaseAuthGuard, SupabaseModule],
 })
 export class AuthModule { }

@@ -32,12 +32,12 @@ export class StagesController {
       const accessToken = extractAccessToken(req);
       return await this.stagesService.getStages(projectId, req.user.userId, accessToken);
     } catch (error) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
       const message = error instanceof Error ? error.message : '';
       if (message.includes('not found')) {
         throw new HttpException(message, HttpStatus.NOT_FOUND);
-      }
-      if (error instanceof HttpException) {
-        throw error;
       }
       throw new HttpException(
         message || 'Failed to fetch stages',
@@ -63,6 +63,9 @@ export class StagesController {
         createStageDto,
       );
     } catch (error) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
       const message = error instanceof Error ? error.message : '';
       if (message.includes('not have access')) {
         throw new HttpException(message, HttpStatus.FORBIDDEN);
@@ -95,6 +98,9 @@ export class StagesController {
         updateStageDto,
       );
     } catch (error) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
       const message = error instanceof Error ? error.message : '';
       if (message.includes('not have access')) {
         throw new HttpException(message, HttpStatus.FORBIDDEN);
@@ -125,6 +131,9 @@ export class StagesController {
         req.user.userId,
       );
     } catch (error) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
       const message = error instanceof Error ? error.message : '';
       if (message.includes('not have access')) {
         throw new HttpException(message, HttpStatus.FORBIDDEN);

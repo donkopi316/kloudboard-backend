@@ -19,6 +19,10 @@ import { EmailModule } from "./email/email.module";
 import { MemoryModule } from "./memory/memory.module";
 import { EconomyModule } from "./economy/economy.module";
 import { FeedbackModule } from "./feedback/feedback.module";
+import { WaitlistModule } from "./waitlist/waitlist.module";
+import { OnboardingModule } from "./onboarding/onboarding.module";
+import { SocialModule } from "./social/social.module";
+import { ScriptModule } from "./script/script.module";
 
 @Module({
   imports: [
@@ -44,6 +48,10 @@ import { FeedbackModule } from "./feedback/feedback.module";
     MemoryModule,
     EconomyModule,
     FeedbackModule,
+    WaitlistModule,
+    OnboardingModule,
+    SocialModule,
+    ScriptModule,
   ],
   controllers: [TestController],
 })

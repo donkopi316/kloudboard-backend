@@ -7,6 +7,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { SupabaseService } from '../supabase/supabase.service';
 import { EmailService } from '../email/email.service';
+import { B2Service } from '../storage/b2.service';
 import { UpdateProjectDto } from './dto/update-project.dto';
 import { AddTeamMemberDto } from './dto/add-team-member.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
@@ -20,6 +21,7 @@ export class ProjectsService {
     private supabaseService: SupabaseService,
     private emailService: EmailService,
     private config: ConfigService,
+    private b2Service: B2Service,
   ) { }
 
 
@@ -426,7 +428,112 @@ export class ProjectsService {
       throw new Error(`Failed to fetch videos: ${error.message}`);
     }
 
-    return { videos: videos || [] };
+    const list = videos || [];
+    if (list.length === 0) return { videos: list };
+
+    const videoIds = list.map((v: any) => v.id);
+    const service = this.supabaseService.getServiceClient();
+    const { data: assigneesRows } = await service
+      .from('video_assignees')
+      .select('id, video_id, user_id')
+      .in('video_id', videoIds);
+    const assigneesByVideo = new Map<string, any[]>();
+    const userIds = new Set<string>();
+    for (const row of assigneesRows || []) {
+      if (!assigneesByVideo.has(row.video_id)) assigneesByVideo.set(row.video_id, []);
+      const arr = assigneesByVideo.get(row.video_id)!;
+      arr.push({ id: row.id, user_id: row.user_id });
+      userIds.add(row.user_id);
+    }
+    let userMap = new Map<string, any>();
+    if (userIds.size > 0) {
+      const { data: users } = await service
+        .from('users')
+        .select('id, email, full_name, avatar_url')
+        .in('id', [...userIds]);
+      userMap = new Map((users || []).map((u: any) => [u.id, u]));
+    }
+    const videosWithAssignees = list.map((v: any) => {
+      const assignees = (assigneesByVideo.get(v.id) || []).map((a: any) => ({
+        id: a.id,
+        user_id: a.user_id,
+        user: userMap.get(a.user_id) || null,
+      }));
+      return { ...v, assignees };
+    });
+
+    const { data: attachmentRows } = await service
+      .from('video_attachments')
+      .select('id, video_id, name, storage_bucket, storage_key, file_type, is_cover, created_at')
+      .in('video_id', videoIds)
+      .order('created_at', { ascending: false });
+    const attachmentsByVideo = new Map<string, any[]>();
+    for (const row of attachmentRows || []) {
+      if (!attachmentsByVideo.has(row.video_id)) attachmentsByVideo.set(row.video_id, []);
+      const fileUrl = row.storage_bucket && row.storage_key
+        ? this.b2Service.getPublicUrl(row.storage_bucket as any, row.storage_key)
+        : null;
+      attachmentsByVideo.get(row.video_id)!.push({
+        id: row.id,
+        file_url: fileUrl,
+        file_type: row.file_type,
+        name: row.name,
+        is_cover: row.is_cover ?? false,
+      });
+    }
+    const videosWithAttachments = videosWithAssignees.map((v: any) => ({
+      ...v,
+      attachments: attachmentsByVideo.get(v.id) || [],
+    }));
+
+    return { videos: videosWithAttachments };
+  }
+
+  async createVideo(
+    projectId: string,
+    userId: string,
+    body: { title: string; description?: string; status?: string; template_id?: string; due_date?: string },
+    accessToken?: string,
+  ) {
+    await this.ensureProjectAccess(projectId, userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    let status = body.status?.trim() || null;
+    if (!status) {
+      const { data: stages } = await service
+        .from('kanban_stages')
+        .select('name')
+        .eq('project_id', projectId)
+        .order('order_index', { ascending: true })
+        .limit(1);
+      status = stages?.[0]?.name || 'add';
+    }
+    const insertPayload: Record<string, unknown> = {
+      project_id: projectId,
+      title: body.title?.trim() || 'Untitled',
+      description: body.description?.trim() || null,
+      status: status || 'add',
+    };
+    if (body.template_id) insertPayload.template_id = body.template_id;
+    if (body.due_date) insertPayload.due_date = body.due_date;
+    const { data: video, error } = await service.from('videos').insert(insertPayload).select().single();
+    if (error) throw new Error(`Failed to create video: ${error.message}`);
+    return { video };
+  }
+
+  private async ensureProjectAccess(projectId: string, userId: string, accessToken?: string) {
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+    const { data: project } = await supabase.from('projects').select('user_id').eq('id', projectId).single();
+    if (!project) throw new NotFoundException('Project not found');
+    const isOwner = project.user_id === userId;
+    const { data: membership } = await supabase
+      .from('project_members')
+      .select('id')
+      .eq('project_id', projectId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (!isOwner && !membership) throw new ForbiddenException('Not a project member');
   }
 
 
@@ -795,5 +902,42 @@ export class ProjectsService {
         ]
       };
     }
+  }
+
+  async createPermission(
+    projectId: string,
+    userId: string,
+    body: { role?: string; role_tier?: string; permissions?: Record<string, unknown> },
+    accessToken?: string,
+  ) {
+    await this.ensureProjectAccess(projectId, userId, accessToken);
+    const role = (body.role || '').trim();
+    if (!role) throw new BadRequestException('Role name is required');
+    const reserved = ['owner', 'guest', 'admin', 'freelancer', 'manager'];
+    if (reserved.includes(role.toLowerCase())) {
+      throw new BadRequestException(`Cannot use '${role}' as a role name. Create custom roles instead.`);
+    }
+    const service = this.supabaseService.getServiceClient();
+    const { data: project } = await service.from('projects').select('user_id').eq('id', projectId).single();
+    if (!project || project.user_id !== userId) {
+      throw new ForbiddenException('Only project owners can create roles');
+    }
+    const roleTier = (body.role_tier || 'member').toString().toLowerCase();
+    const finalRoleTier = ['admin', 'member', 'guest', 'freelancer'].includes(roleTier) ? roleTier : 'member';
+    const permissions = body.permissions || {};
+    const { data: newRole, error } = await service
+      .from('project_permissions')
+      .insert({
+        project_id: projectId,
+        role,
+        role_tier: finalRoleTier,
+        is_protected: false,
+        is_template: true,
+        ...permissions,
+      })
+      .select()
+      .single();
+    if (error) throw new Error(`Failed to create role: ${error.message}`);
+    return { success: true, role: newRole };
   }
 }
