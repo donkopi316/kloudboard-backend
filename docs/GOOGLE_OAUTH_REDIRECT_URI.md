@@ -11,11 +11,35 @@ So the fix is always: **add the exact redirect URI your app uses to Google Cloud
 
 ---
 
-## Fix (do this once)
+## A. "Sign in with Google" on the login page (Supabase Auth)
 
-The app uses your **backend** URL for the redirect (not the frontend). So there is one fixed URI to add.
+If the error happens when you click **Sign in with Google** on the app’s login page, the redirect URI is set by **Supabase**, not your app.
 
-1. **Redirect URI the app sends**
+1. **Redirect URI Supabase sends to Google**
+   - Supabase always uses: `https://<YOUR_SUPABASE_PROJECT_REF>.supabase.co/auth/v1/callback`
+   - Get the project ref from your Supabase URL: `NEXT_PUBLIC_SUPABASE_URL` (e.g. `https://abcdefgh.supabase.co` → ref is `abcdefgh`).
+
+2. **Add it in Google Cloud Console**
+   - Open [Google Cloud Console](https://console.cloud.google.com/) → **APIs & Services** → **Credentials**.
+   - Open the **OAuth 2.0 Client ID** that you use for Supabase (the same Client ID you configured in [Supabase Dashboard](https://supabase.com/dashboard) → **Authentication** → **Providers** → **Google**).
+   - Under **Authorized redirect URIs**, click **ADD URI** and add **exactly**:
+     - `https://<YOUR_SUPABASE_PROJECT_REF>.supabase.co/auth/v1/callback`
+   - No trailing slash. Save.
+
+3. **Optional: second OAuth client**
+   - If you use one Google OAuth client for Supabase login and another for “Connect Google Calendar”, add the Supabase redirect URI to the client used by Supabase (see step 2), and keep the backend redirect URI on the client used by the backend (see section B).
+
+After saving, try “Sign in with Google” again.
+
+---
+
+## B. "Connect Google Calendar" / "Connect Now" in the app (Nest backend)
+
+**This is the flow used when you click "Connect Now" in the event form or calendar.** The redirect URI is your **backend** URL, not Supabase. If you only added the Supabase callback (section A), add the backend callback below as well (same OAuth client if you use one client for both).
+
+The backend uses its own URL for the redirect. Add that URI in the **same or different** OAuth 2.0 client (see note in A.3).
+
+1. **Redirect URI the backend sends**
    - If you set `GOOGLE_REDIRECT_URI` in the backend env, that value is used.
    - Otherwise: `{BACKEND_URL}/api/social/google/callback`  
      (e.g. `http://localhost:5000/api/social/google/callback` when the backend runs on port 5000).

@@ -5,6 +5,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
+import { GoogleCalendarService } from './google-calendar.service';
 import { CreateMeetingDto } from './dto/create-meeting.dto';
 import { UpdateMeetingDto } from './dto/update-meeting.dto';
 
@@ -12,7 +13,10 @@ import { UpdateMeetingDto } from './dto/update-meeting.dto';
 export class MeetingsService {
   private readonly logger = new Logger(MeetingsService.name);
 
-  constructor(private supabaseService: SupabaseService) { }
+  constructor(
+    private supabaseService: SupabaseService,
+    private googleCalendarService: GoogleCalendarService,
+  ) {}
 
 
   async getMeetings(projectId: string, userId: string, accessToken?: string) {
@@ -120,6 +124,28 @@ export class MeetingsService {
       createMeetingDto.endTime ||
       new Date(new Date(startIso).getTime() + 60 * 60 * 1000).toISOString();
 
+    let meetLink = createMeetingDto.googleMeetUrl?.trim() ?? '';
+    try {
+      const calendarResult = await this.googleCalendarService.createEvent(userId, {
+        title: createMeetingDto.title?.trim() ?? '',
+        description: createMeetingDto.description?.trim() || undefined,
+        startTime: startIso,
+        endTime: endIso,
+        attendees: createMeetingDto.attendees?.map((a) => ({
+          email: a.email,
+          name: a.name,
+        })),
+      });
+      if (calendarResult?.meetLink) {
+        meetLink = calendarResult.meetLink;
+      }
+    } catch (err) {
+      this.logger.warn(
+        `[createMeeting] Google Calendar sync failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      // Continue to save meeting locally without Meet link
+    }
+
     const insertRow: Record<string, unknown> = {
       project_id: projectId,
       organizer_id: userId,
@@ -133,7 +159,6 @@ export class MeetingsService {
     if (createMeetingDto.description != null && createMeetingDto.description !== '') {
       insertRow.description = createMeetingDto.description.trim();
     }
-    const meetLink = createMeetingDto.googleMeetUrl?.trim() ?? '';
     insertRow.meet_link = meetLink;
     if (meetLink !== '') {
       insertRow.google_meet_url = meetLink;

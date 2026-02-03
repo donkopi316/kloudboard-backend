@@ -1,4 +1,14 @@
-import { IsString, IsDateString, IsOptional } from 'class-validator';
+import { IsString, IsDateString, IsOptional, IsArray, ValidateNested } from 'class-validator';
+import { Type } from 'class-transformer';
+
+export class CreateMeetingAttendeeDto {
+  @IsString()
+  email!: string;
+
+  @IsOptional()
+  @IsString()
+  name?: string;
+}
 
 export class CreateMeetingDto {
   @IsString()
@@ -18,4 +28,10 @@ export class CreateMeetingDto {
   @IsOptional()
   @IsString()
   googleMeetUrl?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => CreateMeetingAttendeeDto)
+  attendees?: CreateMeetingAttendeeDto[];
 }

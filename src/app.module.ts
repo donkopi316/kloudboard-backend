@@ -23,6 +23,7 @@ import { WaitlistModule } from "./waitlist/waitlist.module";
 import { OnboardingModule } from "./onboarding/onboarding.module";
 import { SocialModule } from "./social/social.module";
 import { ScriptModule } from "./script/script.module";
+import { ParseTransactionModule } from "./parse-transaction/parse-transaction.module";
 
 @Module({
   imports: [
@@ -52,6 +53,7 @@ import { ScriptModule } from "./script/script.module";
     OnboardingModule,
     SocialModule,
     ScriptModule,
+    ParseTransactionModule,
   ],
   controllers: [TestController],
 })

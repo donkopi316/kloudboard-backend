@@ -1,13 +1,15 @@
 import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
 import { MeetingsController } from './meetings.controller';
 import { MeetingsService } from './meetings.service';
+import { GoogleCalendarService } from './google-calendar.service';
 import { SupabaseModule } from '../supabase/supabase.module';
 import { AuthModule } from '../auth/auth.module';
 
 @Module({
-  imports: [SupabaseModule, AuthModule],
+  imports: [ConfigModule, SupabaseModule, AuthModule],
   controllers: [MeetingsController],
-  providers: [MeetingsService],
+  providers: [MeetingsService, GoogleCalendarService],
   exports: [MeetingsService],
 })
 export class MeetingsModule { }
