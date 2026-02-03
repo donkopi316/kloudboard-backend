@@ -1,8 +1,8 @@
-import { IsString, IsDateString, IsOptional, IsArray, ValidateNested } from 'class-validator';
+import { IsString, IsEmail, IsDateString, IsOptional, IsArray, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class CreateMeetingAttendeeDto {
-  @IsString()
+  @IsEmail()
   email!: string;
 
   @IsOptional()
