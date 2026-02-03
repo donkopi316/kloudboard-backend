@@ -61,6 +61,7 @@ export class MeetingsController {
     @Request() req: any,
     @Body() createMeetingDto: CreateMeetingDto,
   ) {
+    console.log('projectId :>> ', projectId);
     if (!projectId) {
       throw new HttpException(
         'projectId query parameter is required',
