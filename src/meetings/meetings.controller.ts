@@ -64,7 +64,7 @@ export class MeetingsController {
     console.log('projectId :>> ', projectId);
     if (!projectId) {
       throw new HttpException(
-        'projectId query parameter is required',
+        'projectId query parameter is required.',
         HttpStatus.BAD_REQUEST,
       );
     }
