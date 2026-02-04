@@ -1,9 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { google } from 'googleapis';
 import { SupabaseService } from '../supabase/supabase.service';
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
-const CALENDAR_EVENTS_URL = 'https://www.googleapis.com/calendar/v3/calendars/primary/events';
 
 export interface CreateCalendarEventParams {
   title: string;
@@ -76,6 +76,7 @@ export class GoogleCalendarService {
 
   /**
    * Create a calendar event (and optional Google Meet) in the user's primary Google Calendar.
+   * Uses the official Google API client so sendUpdates is applied and invitations are sent.
    */
   async createEvent(
     userId: string,
@@ -83,34 +84,37 @@ export class GoogleCalendarService {
   ): Promise<CreateCalendarEventResult | null> {
     const accessToken = await this.getAccessTokenForUser(userId);
     if (!accessToken) {
+      this.logger.warn(`[createEvent] No Google access token for user ${userId} – calendar event not created, no invitations sent`);
       return null;
     }
 
-    const attendees = (params.attendees ?? []).map((a) => ({
-      email: a.email,
-      displayName: a.name ?? undefined,
-      responseStatus: 'needsAction' as const,
-    }));
+    // Attendees: minimal shape so Google sends invitation emails
+    const attendees = (params.attendees ?? [])
+      .filter((a) => a.email?.trim())
+      .map((a) => ({
+        email: a.email.trim(),
+        ...(a.name?.trim() ? { displayName: a.name.trim() } : {}),
+      }));
+
+    this.logger.log(
+      `[createEvent] Creating event with sendUpdates=all, attendees (${attendees.length}): ${attendees.length ? attendees.map((a) => a.email).join(', ') : 'none'}`,
+    );
 
     const requestId = `meet-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    const body = {
+    const auth = new google.auth.OAuth2();
+    auth.setCredentials({ access_token: accessToken });
+    const calendar = google.calendar({ version: 'v3', auth });
+
+    const requestBody: Record<string, unknown> = {
       summary: params.title,
       description: params.description ?? undefined,
-      start: {
-        dateTime: params.startTime,
-        timeZone: 'UTC',
-      },
-      end: {
-        dateTime: params.endTime,
-        timeZone: 'UTC',
-      },
-      attendees: attendees.length > 0 ? attendees : undefined,
+      start: { dateTime: params.startTime, timeZone: 'UTC' },
+      end: { dateTime: params.endTime, timeZone: 'UTC' },
+      ...(attendees.length > 0 ? { attendees } : {}),
       conferenceData: {
         createRequest: {
           requestId,
-          conferenceSolutionKey: {
-            type: 'hangoutsMeet',
-          },
+          conferenceSolutionKey: { type: 'hangoutsMeet' },
         },
       },
       reminders: {
@@ -122,31 +126,17 @@ export class GoogleCalendarService {
       },
     };
 
-    const url = `${CALENDAR_EVENTS_URL}?conferenceDataVersion=1&sendUpdates=all`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
+    const res = await calendar.events.insert({
+      calendarId: 'primary',
+      sendUpdates: 'all',
+      conferenceDataVersion: 1,
+      requestBody,
     });
 
-    if (!res.ok) {
-      const errText = await res.text();
-      this.logger.warn(`[createEvent] Calendar API error: ${res.status} ${errText}`);
-      throw new Error(`Google Calendar failed: ${res.status}`);
-    }
-
-    const event = (await res.json()) as {
-      id?: string;
-      hangoutLink?: string;
-      htmlLink?: string;
-    };
-
+    const event = res.data;
     return {
       eventId: event.id ?? '',
-      meetLink: event.hangoutLink ?? null,
+      meetLink: event.hangoutLink ?? event.conferenceData?.entryPoints?.find((e) => e.entryPointType === 'video')?.uri ?? null,
       htmlLink: event.htmlLink ?? null,
     };
   }

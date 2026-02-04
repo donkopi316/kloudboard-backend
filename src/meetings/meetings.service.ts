@@ -119,10 +119,21 @@ export class MeetingsService {
       }
     }
 
+    const rawAttendees = createMeetingDto.attendees ?? [];
+    this.logger.log(`[createMeeting] Request received with ${rawAttendees.length} attendee(s) from client`);
+
     const startIso = createMeetingDto.scheduledFor;
     const endIso =
       createMeetingDto.endTime ||
       new Date(new Date(startIso).getTime() + 60 * 60 * 1000).toISOString();
+
+    // Normalize attendees: valid emails only (Google sends invitations when sendUpdates=all)
+    const attendeeList = rawAttendees
+      .map((a) => ({ email: (a.email ?? '').trim(), name: a.name?.trim() }))
+      .filter((a) => a.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(a.email));
+    if (attendeeList.length > 0) {
+      this.logger.log(`[createMeeting] Passing ${attendeeList.length} attendee(s) to Google Calendar: ${attendeeList.map((a) => a.email).join(', ')}`);
+    }
 
     let meetLink = createMeetingDto.googleMeetUrl?.trim() ?? '';
     try {
@@ -131,13 +142,15 @@ export class MeetingsService {
         description: createMeetingDto.description?.trim() || undefined,
         startTime: startIso,
         endTime: endIso,
-        attendees: createMeetingDto.attendees?.map((a) => ({
-          email: a.email,
-          name: a.name,
-        })),
+        attendees: attendeeList.length > 0 ? attendeeList : undefined,
       });
       if (calendarResult?.meetLink) {
         meetLink = calendarResult.meetLink;
+      }
+      if (attendeeList.length > 0 && !calendarResult) {
+        this.logger.warn(
+          `[createMeeting] Invitations were NOT sent: Google Calendar is not connected for this user. Connect Google in account/settings to send invites.`,
+        );
       }
     } catch (err) {
       this.logger.warn(

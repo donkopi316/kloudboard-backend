@@ -22,7 +22,9 @@ export class ParseTransactionController {
     if (type !== 'income' && type !== 'expense') {
       throw new HttpException('type must be income or expense', HttpStatus.BAD_REQUEST);
     }
-    const data = this.parseTransactionService.parse(message || '', type);
+    // Prefer Meta Llama via Groq when GROQ_API_KEY is set; otherwise use rule-based parser
+    const llmData = await this.parseTransactionService.parseWithLlm(message || '', type);
+    const data = llmData ?? this.parseTransactionService.parse(message || '', type);
     return { data };
   }
 }

@@ -683,7 +683,9 @@ export class ProjectsService {
           return { members: [], invitations: [] };
         }
 
-        const userIds = (membersData || []).map((m: any) => m.user_id).filter(Boolean);
+        // Include project owner so they can be selected as attendee; fetch all needed users (members + owner)
+        const memberUserIds = (membersData || []).map((m: any) => m.user_id).filter(Boolean);
+        const userIds = [...new Set([...memberUserIds, project.user_id])].filter(Boolean);
         let userMap = new Map();
 
         if (userIds.length > 0) {
@@ -699,11 +701,25 @@ export class ProjectsService {
           const user = userMap.get(member.user_id);
           return {
             ...member,
-            email: user?.email || null,
-            full_name: user?.full_name || null,
-            avatar_url: user?.avatar_url || null,
+            email: user?.email ?? null,
+            full_name: user?.full_name ?? null,
+            avatar_url: user?.avatar_url ?? null,
           };
         });
+
+        // Prepend project owner if not already in list so team dropdown always has accurate email/name
+        const ownerInList = members.some((m: any) => m.user_id === project.user_id);
+        if (!ownerInList && project.user_id) {
+          const ownerUser = userMap.get(project.user_id);
+          members.unshift({
+            id: project.user_id,
+            user_id: project.user_id,
+            project_id: projectId,
+            email: ownerUser?.email ?? null,
+            full_name: ownerUser?.full_name ?? null,
+            avatar_url: ownerUser?.avatar_url ?? null,
+          });
+        }
       } catch (membersError: any) {
         const isNetworkError =
           membersError?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
