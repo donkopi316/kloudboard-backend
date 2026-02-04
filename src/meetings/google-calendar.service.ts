@@ -26,7 +26,7 @@ export class GoogleCalendarService {
   constructor(
     private readonly config: ConfigService,
     private readonly supabase: SupabaseService,
-  ) {}
+  ) { }
 
   /**
    * Get a valid Google access token for the user, using their stored refresh token.
@@ -122,7 +122,7 @@ export class GoogleCalendarService {
       },
     };
 
-    const url = `${CALENDAR_EVENTS_URL}?conferenceDataVersion=1`;
+    const url = `${CALENDAR_EVENTS_URL}?conferenceDataVersion=1&sendUpdates=all`;
     const res = await fetch(url, {
       method: 'POST',
       headers: {
