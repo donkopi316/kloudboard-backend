@@ -48,6 +48,7 @@ async function bootstrap() {
       "Origin",
       "X-Requested-With",
       "X-Frontend-Origin",
+      "X-Callback-Base",
       "Content-Length",
     ],
     exposedHeaders: ["Authorization"],

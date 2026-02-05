@@ -28,21 +28,18 @@ export class BoardsController {
     private readonly projectsService: ProjectsService,
   ) {}
 
-  private async ensureProjectAccess(projectId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken
-      ? await this.supabaseService.getAuthenticatedClient(accessToken)
-      : this.supabaseService.getClient();
-    const { data: project } = await supabase.from('projects').select('user_id').eq('id', projectId).single();
+  private async ensureProjectAccess(projectId: string, userId: string, _accessToken?: string) {
+    const service = this.supabaseService.getServiceClient();
+    const { data: project } = await service.from('projects').select('user_id').eq('id', projectId).single();
     if (!project) throw new HttpException('Project not found', HttpStatus.NOT_FOUND);
     const isOwner = project.user_id === userId;
-    const { data: membership } = await supabase
+    const { data: membership } = await service
       .from('project_members')
       .select('id')
       .eq('project_id', projectId)
       .eq('user_id', userId)
       .maybeSingle();
     if (!isOwner && !membership) throw new HttpException('Not a project member', HttpStatus.FORBIDDEN);
-    return supabase;
   }
 
   @Get()

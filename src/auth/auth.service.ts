@@ -5,6 +5,7 @@ import {
   HttpException,
   HttpStatus,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { SupabaseService } from '../supabase/supabase.service';
 import { SignUpDto } from './dto/sign-up.dto';
@@ -14,6 +15,7 @@ import { AuthResponseDto } from './dto/auth-response.dto';
 @Injectable()
 export class AuthService {
   constructor(
+    private config: ConfigService,
     private supabaseService: SupabaseService,
     private jwtService: JwtService,
   ) { }
@@ -22,11 +24,19 @@ export class AuthService {
     try {
       const supabase = this.supabaseService.getClient();
 
+      const frontendBase = (
+        this.config.get<string>('FRONTEND_URL') ||
+        this.config.get<string>('NEXT_PUBLIC_BASE_URL') ||
+        'http://localhost:3000'
+      )
+        .replace(/\/api\/?$/, '')
+        .replace(/\/$/, '');
+
       const { data, error } = await supabase.auth.signUp({
         email: signUpDto.email,
         password: signUpDto.password,
         options: {
-          emailRedirectTo: `http://localhost:3000/auth/callback`,
+          emailRedirectTo: `${frontendBase}/auth/callback`,
         },
       });
 

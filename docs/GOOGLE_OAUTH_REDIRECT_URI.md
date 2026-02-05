@@ -33,31 +33,38 @@ After saving, try “Sign in with Google” again.
 
 ---
 
-## B. "Connect Google Calendar" / "Connect Now" in the app (Nest backend)
+## B. "Connect Google Calendar" / "Connect YouTube" in the app (Nest backend)
 
-**This is the flow used when you click "Connect Now" in the event form or calendar.** The redirect URI is your **backend** URL, not Supabase. If you only added the Supabase callback (section A), add the backend callback below as well (same OAuth client if you use one client for both).
+**This is the flow used when you click "Connect Now" (Calendar) or "Connect" for YouTube.** The redirect URI is your **backend** URL, not Supabase. If you only added the Supabase callback (section A), add the backend callback(s) below as well (same OAuth client if you use one client for both).
 
 The backend uses its own URL for the redirect. Add that URI in the **same or different** OAuth 2.0 client (see note in A.3).
 
 1. **Redirect URI the backend sends**
-   - If you set `GOOGLE_REDIRECT_URI` in the backend env, that value is used.
-   - Otherwise: `{BACKEND_URL}/api/social/google/callback`  
-     (e.g. `http://localhost:5000/api/social/google/callback` when the backend runs on port 5000).
+   - If you set `GOOGLE_REDIRECT_URI` in the backend env, that **single** value is used for both Google Calendar and YouTube (backend distinguishes by `state`).
+   - Otherwise the backend uses:
+     - **Google Calendar:** `{BACKEND_URL}/api/social/google/callback`
+     - **YouTube:** `{BACKEND_URL}/api/social/youtube/callback`  
+     (e.g. `http://localhost:5000/api/social/youtube/callback` when the backend runs on port 5000).
 
-2. **Add it in Google Cloud Console**
+2. **Add them in Google Cloud Console**
    - Open [Google Cloud Console](https://console.cloud.google.com/) → **APIs & Services** → **Credentials**.
    - Open your **OAuth 2.0 Client ID** (Web application).
-   - Under **Authorized redirect URIs**, click **ADD URI** and add **exactly**:
-     - **Local:** `http://localhost:5000/api/social/google/callback`
-     - **Production:** `https://your-backend-domain.com/api/social/google/callback` (your real backend URL, no trailing slash).
+   - Under **Authorized redirect URIs**, click **ADD URI** and add **exactly** (no trailing slash):
+     - **Local:**  
+       - `http://localhost:5000/api/social/google/callback`  
+       - `http://localhost:5000/api/social/youtube/callback`
+     - **Production:**  
+       - `https://your-backend-domain.com/api/social/google/callback`  
+       - `https://your-backend-domain.com/api/social/youtube/callback`
+   - If you set `GOOGLE_REDIRECT_URI` to one shared URL, you only need that one URI in the list.
    - Save.
 
 3. **Optional: set it explicitly**
-   In the backend `.env`:
+   In the backend `.env` (use one URI for both; backend uses `state` to know Calendar vs YouTube):
    ```env
-   GOOGLE_REDIRECT_URI=http://localhost:5000/api/social/google/callback
+   GOOGLE_REDIRECT_URI=http://localhost:5000/api/social/youtube/callback
    ```
-   Use the same value in Google Console.
+   Then add that **exact** URI in Google Console. Use the same value for both flows.
 
 4. **Backend env for Connect Google Calendar**
 

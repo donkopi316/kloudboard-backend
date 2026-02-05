@@ -2,6 +2,8 @@ import { Controller, Delete, Get, Post, Param, UseGuards, Request, HttpException
 import { ConfigService } from '@nestjs/config';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SocialStatsService } from './social-stats.service';
+import { getTwitterRedirectUri } from './twitter-redirect-uri.util';
+import { TwitterOAuthStateService } from './twitter-oauth-state.service';
 import * as crypto from 'crypto';
 
 const VALID_PLATFORMS = ['youtube', 'instagram', 'tiktok', 'facebook', 'twitter', 'google'];
@@ -20,12 +22,15 @@ const OAUTH_CONFIGS: Record<string, { authUrl: string; scopes: string[]; clientI
   instagram: { authUrl: 'https://api.instagram.com/oauth/authorize', scopes: ['user_profile', 'user_media'], clientIdEnv: 'INSTAGRAM_CLIENT_ID' },
   tiktok: { authUrl: 'https://www.tiktok.com/auth/authorize/', scopes: ['user.info.basic', 'video.list'], clientIdEnv: 'NEXT_PUBLIC_TIKTOK_CLIENT_ID' },
   facebook: { authUrl: 'https://www.facebook.com/v17.0/dialog/oauth', scopes: ['pages_show_list', 'pages_read_engagement', 'read_insights'], clientIdEnv: 'FACEBOOK_CLIENT_ID' },
-  twitter: { authUrl: 'https://twitter.com/i/oauth2/authorize', scopes: ['tweet.read', 'users.read', 'offline.access'], clientIdEnv: 'NEXT_PUBLIC_TWITTER_CLIENT_ID' },
+  // X OAuth 2.0: use x.com (avoids "connection refused" in environments where twitter.com is blocked or unreachable).
+  twitter: { authUrl: 'https://x.com/i/oauth2/authorize', scopes: ['users.read'], clientIdEnv: 'TWITTER_CLIENT_ID' },
 };
 
+/** RFC 7636 PKCE: base64url-encoded SHA256 of verifier, no padding (X API rejects padded code_challenge with 400). */
 function generatePKCE() {
-  const verifier = crypto.randomBytes(32).toString('base64url');
-  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  const verifier = crypto.randomBytes(32).toString('base64url').replace(/=+$/, '');
+  const rawChallenge = crypto.createHash('sha256').update(verifier).digest();
+  const challenge = rawChallenge.toString('base64url').replace(/=+$/, '');
   return { verifier, challenge };
 }
 
@@ -35,14 +40,25 @@ export class SocialAuthController {
   constructor(
     private readonly config: ConfigService,
     private readonly statsService: SocialStatsService,
-  ) {}
+    private readonly twitterState: TwitterOAuthStateService,
+  ) { }
+
+  @Get('connections')
+  async getConnections(@Request() req: any) {
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    const connections = await this.statsService.getConnections(userId);
+    return connections;
+  }
 
   @Get(':platform/auth')
   async getAuthUrl(@Param('platform') platform: string, @Request() req: any) {
     const p = platform.toLowerCase();
+    if (p === 'twitter') console.warn('[Twitter OAuth] GET /auth requested – building auth URL');
     if (!VALID_PLATFORMS.includes(p)) throw new HttpException('Invalid platform', HttpStatus.BAD_REQUEST);
     const config = OAUTH_CONFIGS[p];
-    const clientId = this.config.get<string>(config.clientIdEnv);
+    const rawClientId = this.config.get<string>(config.clientIdEnv);
+    const clientId = rawClientId?.trim();
     // Use BACKEND URL for redirect_uri so it's one fixed URI to add in Google Console (fixes redirect_uri_mismatch).
     const explicitGoogleRedirect = this.config.get<string>('GOOGLE_REDIRECT_URI');
     const backendUrl = (
@@ -50,10 +66,22 @@ export class SocialAuthController {
       this.config.get<string>('NEXT_PUBLIC_BACKEND_URL') ||
       'http://localhost:5000'
     ).replace(/\/$/, '').replace(/\/api\/?$/, '');
-    const redirectUri =
-      (p === 'google' || p === 'youtube') && explicitGoogleRedirect
-        ? explicitGoogleRedirect
-        : `${backendUrl}/api/social/${p}/callback`;
+    let redirectUri: string;
+    if (p === 'twitter') {
+      // Build from incoming request so it matches the URL the callback will see when X redirects back.
+      const fromRequest = this.buildTwitterCallbackUrlFromRequest(req);
+      redirectUri =
+        fromRequest ||
+        getTwitterRedirectUri({
+          backendUrl,
+          explicitRedirect: this.config.get<string>('TWITTER_REDIRECT_URI')?.trim(),
+        });
+    } else {
+      redirectUri =
+        (p === 'google' || p === 'youtube') && explicitGoogleRedirect
+          ? explicitGoogleRedirect
+          : `${backendUrl}/api/social/${p}/callback`;
+    }
     if (!clientId) {
       throw new HttpException(
         { error: 'not_configured', message: `${p} OAuth is not configured. Add ${config.clientIdEnv} to environment.` },
@@ -61,42 +89,90 @@ export class SocialAuthController {
       );
     }
     const pkce = p === 'twitter' || p === 'tiktok' ? generatePKCE() : null;
-    const statePayload = {
-      userId: req.user.userId,
-      platform: p,
-      timestamp: Date.now(),
-      codeVerifier: pkce?.verifier,
-      ...((p === 'google' || p === 'youtube') && { redirectUri }),
-    };
-    const state = Buffer.from(JSON.stringify(statePayload)).toString('base64url');
-    const authUrl = new URL(config.authUrl);
-    authUrl.searchParams.set('client_id', clientId);
-    authUrl.searchParams.set('redirect_uri', redirectUri);
-    authUrl.searchParams.set('response_type', 'code');
-    authUrl.searchParams.set('scope', config.scopes.join(' '));
-    authUrl.searchParams.set('state', state);
-    if (p === 'youtube' || p === 'google') {
-      authUrl.searchParams.set('access_type', 'offline');
-      authUrl.searchParams.set('prompt', 'consent');
-    } else if ((p === 'twitter' || p === 'tiktok') && pkce) {
-      authUrl.searchParams.set('code_challenge', pkce.challenge);
-      authUrl.searchParams.set('code_challenge_method', 'S256');
+    let state: string;
+    if (p === 'twitter' && pkce) {
+      // Use short state for Twitter so X's internal API doesn't reject long state (400).
+      state = this.twitterState.set({
+        userId: req.user.userId,
+        platform: p,
+        timestamp: Date.now(),
+        codeVerifier: pkce.verifier,
+        redirectUri,
+      });
+      console.warn('[Twitter OAuth] redirect_uri sent to X (must match X Developer Portal exactly):', redirectUri);
+    } else {
+      const statePayload = {
+        userId: req.user.userId,
+        platform: p,
+        timestamp: Date.now(),
+        codeVerifier: pkce?.verifier,
+        ...((p === 'google' || p === 'youtube') && { redirectUri }),
+      };
+      state = Buffer.from(JSON.stringify(statePayload)).toString('base64url');
     }
-    return { authUrl: authUrl.toString(), redirectUri };
+    let authUrlStr: string;
+    if (p === 'twitter' && pkce) {
+      // Build Twitter URL with fixed param order; some X internal APIs are strict.
+      const twitterScopes = this.config.get<string>('TWITTER_SCOPES')?.trim();
+      const scope = twitterScopes || config.scopes.join(' ');
+      const params = new URLSearchParams([
+        ['client_id', clientId],
+        ['redirect_uri', redirectUri],
+        ['response_type', 'code'],
+        ['scope', scope],
+        ['state', state],
+        ['code_challenge', pkce.challenge],
+        ['code_challenge_method', 'S256'],
+      ]);
+      authUrlStr = `${config.authUrl}?${params.toString()}`;
+    } else {
+      const authUrl = new URL(config.authUrl);
+      authUrl.searchParams.set('client_id', clientId);
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('scope', config.scopes.join(' '));
+      authUrl.searchParams.set('state', state);
+      if (p === 'youtube' || p === 'google') {
+        authUrl.searchParams.set('access_type', 'offline');
+        authUrl.searchParams.set('prompt', 'consent');
+      } else if (p === 'tiktok' && pkce) {
+        authUrl.searchParams.set('code_challenge', pkce.challenge);
+        authUrl.searchParams.set('code_challenge_method', 'S256');
+      }
+      authUrlStr = authUrl.toString();
+    }
+    return { authUrl: authUrlStr, redirectUri };
+  }
+
+  /** Build callback URL from request so auth and callback use the same redirect_uri (X requires exact match). */
+  private buildTwitterCallbackUrlFromRequest(req: any): string | null {
+    try {
+      const proto = (req?.headers?.['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req?.protocol || 'http';
+      const host = (req?.headers?.['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req?.get?.('host') || '';
+      if (!host) return null;
+      const path = '/api/social/twitter/callback';
+      const url = `${proto === 'https' ? 'https' : 'http'}://${host}${path}`;
+      return url.replace(/localhost/g, '127.0.0.1');
+    } catch {
+      return null;
+    }
   }
 
   @Post('stats/:platform')
   async refreshStats(@Param('platform') platform: string, @Request() req: any) {
     const p = platform.toLowerCase();
-    if (p !== 'youtube') {
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    if (p === 'youtube') {
+      await this.statsService.refreshYouTubeStats(userId);
+    } else if (p === 'twitter') {
+      await this.statsService.refreshTwitterStats(userId);
+    } else {
       throw new HttpException(
         { error: 'unsupported', message: `Stats refresh for ${p} is not yet supported` },
         HttpStatus.BAD_REQUEST,
       );
     }
-    const userId = req.user?.userId;
-    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
-    await this.statsService.refreshYouTubeStats(userId);
     return { ok: true };
   }
 

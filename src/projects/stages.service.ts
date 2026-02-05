@@ -13,8 +13,9 @@ export class StagesService {
   constructor(private supabaseService: SupabaseService) { }
 
 
-  private async verifyProjectAccess(projectId: string, userId: string, supabase?: Awaited<ReturnType<SupabaseService['getAuthenticatedClient']>>) {
-    const client = supabase ?? this.supabaseService.getServiceClient();
+  private async verifyProjectAccess(projectId: string, userId: string, _supabase?: Awaited<ReturnType<SupabaseService['getAuthenticatedClient']>>) {
+    // Always use service client for access check so RLS does not block valid members
+    const client = this.supabaseService.getServiceClient();
 
     const { data: project } = await client
       .from('projects')
@@ -22,7 +23,11 @@ export class StagesService {
       .eq('id', projectId)
       .single();
 
-    if (project?.user_id === userId) {
+    if (!project) {
+      throw new ForbiddenException('You do not have access to this project');
+    }
+
+    if (project.user_id === userId) {
       return { role: 'owner' };
     }
 

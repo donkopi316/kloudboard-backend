@@ -4,10 +4,16 @@ import { SupabaseService } from '../supabase/supabase.service';
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const YOUTUBE_CHANNELS_URL = 'https://www.googleapis.com/youtube/v3/channels';
+const TWITTER_USERS_ME_URL = 'https://api.x.com/2/users/me';
+/** When we already know X API returns 403 (e.g. Free tier), skip calling again for this long. */
+const TWITTER_403_BACKOFF_MS = 60 * 60 * 1000; // 1 hour
+const TWITTER_403_ERROR_PREFIX = 'Stats unavailable (X API';
 
 @Injectable()
 export class SocialStatsService {
   private readonly logger = new Logger(SocialStatsService.name);
+  /** Per-user lock so only one Twitter stats refresh runs at a time (avoids duplicate 403s from concurrent requests). */
+  private readonly twitterRefreshLocks = new Map<string, Promise<void>>();
 
   constructor(
     private readonly config: ConfigService,
@@ -90,6 +96,7 @@ export class SocialStatsService {
 
     const channelsData = (await channelsRes.json()) as {
       items?: Array<{
+        id?: string;
         statistics?: { subscriberCount?: string; viewCount?: string; videoCount?: string };
         snippet?: { customUrl?: string; title?: string; thumbnails?: { default?: { url?: string } } };
       }>;
@@ -100,10 +107,12 @@ export class SocialStatsService {
     let subscribersCount = 0;
     let totalViews = 0;
     let totalVideos = 0;
+    let channelId: string | undefined;
     let snippet: { customUrl?: string; title?: string; thumbnails?: { default?: { url?: string } } } | undefined;
 
     if (items && items.length > 0) {
       const channel = items[0];
+      channelId = channel.id;
       const stats = channel.statistics;
       snippet = channel.snippet;
       subscribersCount = parseInt(stats?.subscriberCount ?? '0', 10) || 0;
@@ -141,19 +150,203 @@ export class SocialStatsService {
       );
     }
 
+    const channelUrl = snippet?.customUrl
+      ? `https://youtube.com/${snippet.customUrl}`
+      : channelId
+        ? `https://youtube.com/channel/${channelId}`
+        : null;
+    const platformUsername = snippet?.customUrl
+      ? snippet.customUrl.startsWith('@') ? snippet.customUrl.slice(1) : snippet.customUrl
+      : channelId ?? null;
+
     await supabase
       .from('social_connections')
       .update({
         last_sync_at: now,
         connection_error: null,
         updated_at: now,
-        ...(snippet?.customUrl && { channel_url: `https://youtube.com/${snippet.customUrl}` }),
+        ...(channelUrl && { channel_url: channelUrl }),
         ...(snippet?.title && { platform_display_name: snippet.title }),
         ...(snippet?.thumbnails?.default?.url && { platform_avatar_url: snippet.thumbnails.default.url }),
+        ...(channelId && { platform_user_id: channelId }),
+        ...(platformUsername && { platform_username: platformUsername }),
       })
       .eq('id', connection.id);
 
     this.logger.log(`[refreshYouTubeStats] Refreshed stats for connection ${connection.id}`);
+  }
+
+  async refreshTwitterStats(userId: string): Promise<void> {
+    while (true) {
+      const existing = this.twitterRefreshLocks.get(userId);
+      if (!existing) break;
+      await existing;
+    }
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => { resolve = r; });
+    this.twitterRefreshLocks.set(userId, promise);
+    try {
+      return await this.doRefreshTwitterStats(userId);
+    } finally {
+      this.twitterRefreshLocks.delete(userId);
+      resolve();
+    }
+  }
+
+  private async doRefreshTwitterStats(userId: string): Promise<void> {
+    const supabase = this.supabase.getServiceClient();
+    const { data: connection, error: connError } = await supabase
+      .from('social_connections')
+      .select('id, access_token, connection_error, last_sync_at')
+      .eq('user_id', userId)
+      .eq('platform', 'twitter')
+      .maybeSingle();
+
+    if (connError || !connection?.access_token) {
+      this.logger.warn(`[refreshTwitterStats] No X (Twitter) connection for user ${userId}`);
+      throw new HttpException(
+        { error: 'no_connection', message: 'X (Twitter) is not connected' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const already403 =
+      typeof connection.connection_error === 'string' &&
+      connection.connection_error.startsWith(TWITTER_403_ERROR_PREFIX);
+    const lastSync = connection.last_sync_at
+      ? new Date(connection.last_sync_at).getTime()
+      : 0;
+    if (already403 && Date.now() - lastSync < TWITTER_403_BACKOFF_MS) {
+      return;
+    }
+
+    const meUrl = `${TWITTER_USERS_ME_URL}?user.fields=public_metrics,profile_image_url,username,name`;
+    const meRes = await fetch(meUrl, {
+      headers: { Authorization: `Bearer ${connection.access_token}` },
+    });
+
+    if (!meRes.ok) {
+      const errText = await meRes.text();
+      if (meRes.status === 401) {
+        this.logger.warn(`[refreshTwitterStats] Twitter API error: ${meRes.status} ${errText}`);
+        throw new HttpException(
+          { error: 'token_expired', message: 'X (Twitter) token expired. Please reconnect your account.' },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+      if (meRes.status === 403) {
+        this.logger.log('[refreshTwitterStats] X API 403 – stats not available for this app (e.g. Free tier). Saving zero stats; will skip API calls for 1h.');
+        const now = new Date().toISOString();
+        const zeroRow = {
+          connection_id: connection.id,
+          subscribers_count: 0,
+          total_views: 0,
+          total_watch_hours: 0,
+          total_videos: 0,
+          estimated_revenue: 0,
+          ad_revenue: 0,
+          likes_count: 0,
+          comments_count: 0,
+          shares_count: 0,
+          period_start: null,
+          period_end: null,
+          fetched_at: now,
+        };
+        await supabase.from('social_channel_stats').insert(zeroRow).then(() => ({}), () => ({}));
+        await supabase
+          .from('social_connections')
+          .update({
+            last_sync_at: now,
+            connection_error: 'Stats unavailable (X API access level). Upgrade app in X Developer Portal if needed.',
+            updated_at: now,
+          })
+          .eq('id', connection.id);
+        return;
+      }
+      this.logger.warn(`[refreshTwitterStats] Twitter API error: ${meRes.status} ${errText}`);
+      throw new HttpException(
+        { error: 'twitter_api_error', message: 'Failed to fetch X (Twitter) profile data' },
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+
+    const meData = (await meRes.json()) as {
+      data?: {
+        id?: string;
+        name?: string;
+        username?: string;
+        profile_image_url?: string;
+        public_metrics?: { followers_count?: number; following_count?: number; tweet_count?: number; listed_count?: number };
+      };
+    };
+    const user = meData.data;
+    const metrics = user?.public_metrics ?? {};
+    const followersCount = metrics.followers_count ?? 0;
+    const tweetCount = metrics.tweet_count ?? 0;
+
+    const now = new Date().toISOString();
+    const row = {
+      connection_id: connection.id,
+      subscribers_count: followersCount,
+      total_views: 0,
+      total_watch_hours: 0,
+      total_videos: tweetCount,
+      estimated_revenue: 0,
+      ad_revenue: 0,
+      likes_count: 0,
+      comments_count: 0,
+      shares_count: 0,
+      period_start: null,
+      period_end: null,
+      fetched_at: now,
+    };
+
+    const { error: insertError } = await supabase
+      .from('social_channel_stats')
+      .insert(row);
+
+    if (insertError) {
+      this.logger.warn('[refreshTwitterStats] Insert error:', insertError.message);
+      throw new HttpException(
+        { error: 'save_failed', message: insertError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await supabase
+      .from('social_connections')
+      .update({
+        last_sync_at: now,
+        connection_error: null,
+        updated_at: now,
+        ...(user?.username && { platform_username: user.username }),
+        ...(user?.name && { platform_display_name: user.name }),
+        ...(user?.profile_image_url && { platform_avatar_url: user.profile_image_url }),
+        ...(user?.username && { channel_url: `https://x.com/${user.username}` }),
+      })
+      .eq('id', connection.id);
+
+    this.logger.log(`[refreshTwitterStats] Refreshed stats for connection ${connection.id}`);
+  }
+
+  /** Get all social connections for a user (bypasses RLS for reliable data). */
+  async getConnections(userId: string) {
+    const supabase = this.supabase.getServiceClient();
+    const { data, error } = await supabase
+      .from('social_connections')
+      .select('*')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: true });
+    if (error) {
+      this.logger.warn('[getConnections] Error:', error.message);
+      return [];
+    }
+    // Normalize platform to lowercase for consistent matching (e.g. "Twitter" -> "twitter")
+    return (data ?? []).map((row: any) => ({
+      ...row,
+      platform: typeof row?.platform === 'string' ? row.platform.toLowerCase() : row?.platform,
+      is_connected: row?.is_connected === true || !!row?.access_token,
+    }));
   }
 
   /**
