@@ -29,7 +29,8 @@ export class SocialCallbackController {
     @Res({ passthrough: false }) res: Response,
   ) {
     const p = platform?.toLowerCase();
-    if (p !== 'google') {
+    // Both Google Calendar and YouTube use Google OAuth; they may share the same redirect URI.
+    if (p !== 'google' && p !== 'youtube') {
       return this.redirectWithError(res, 'unsupported_platform');
     }
     if (error) {
@@ -51,6 +52,9 @@ export class SocialCallbackController {
     if (!userId) {
       return this.redirectWithError(res, 'invalid_state');
     }
+    // Use platform from state (authoritative). When both YouTube and Google share the same
+    // redirect URI, the URL path is always .../google/callback, so we rely on state.platform.
+    const statePlatform = (payload.platform || p) as string;
 
     const clientId = this.config.get<string>('GOOGLE_CLIENT_ID');
     const clientSecret = this.config.get<string>('GOOGLE_CLIENT_SECRET');
@@ -63,7 +67,7 @@ export class SocialCallbackController {
     const redirectUri =
       (typeof payload.redirectUri === 'string' && payload.redirectUri.trim()) ||
       this.config.get<string>('GOOGLE_REDIRECT_URI') ||
-      `${backendUrl}/api/social/google/callback`;
+      `${backendUrl}/api/social/${statePlatform === 'youtube' ? 'youtube' : 'google'}/callback`;
 
     if (!clientId || !clientSecret) {
       return this.redirectWithError(res, 'not_configured');
@@ -92,42 +96,87 @@ export class SocialCallbackController {
     const tokens = (await tokenRes.json()) as {
       refresh_token?: string;
       access_token?: string;
+      expires_in?: number;
     };
     const refreshToken = tokens?.refresh_token;
     if (!refreshToken) {
       return this.redirectWithError(res, 'no_refresh_token');
     }
 
-    try {
-      const service = this.supabase.getServiceClient();
-      const { error: updateError } = await service
-        .from('users')
-        .update({ google_refresh_token: refreshToken })
-        .eq('id', userId);
-
-      if (updateError) {
-        console.warn('[SocialCallback] Supabase update error:', updateError.message);
-        return this.redirectWithError(res, 'save_failed');
-      }
-    } catch (e: any) {
-      console.warn('[SocialCallback] Error saving token:', e?.message);
-      return this.redirectWithError(res, 'save_failed');
-    }
-
     const frontendBase =
       (this.config.get<string>('FRONTEND_URL') || this.config.get<string>('NEXT_PUBLIC_BASE_URL') || 'http://localhost:3000')
         .replace(/\/api\/?$/, '').replace(/\/$/, '');
-    const redirectTo = `${frontendBase}/dashboard/calendar?google_connected=true`;
-    res.redirect(302, redirectTo);
+
+    try {
+      const service = this.supabase.getServiceClient();
+
+      if (statePlatform === 'youtube') {
+        // Save YouTube OAuth to social_connections; redirect to dashboard (channels view).
+        // Omit access_token, token_expires_at - table may lack these columns (PGRST204).
+        const row = {
+          user_id: userId,
+          platform: 'youtube',
+          refresh_token: refreshToken,
+          is_connected: true,
+          updated_at: new Date().toISOString(),
+        };
+
+        const { error: upsertError } = await service
+          .from('social_connections')
+          .upsert(row, { onConflict: 'user_id,platform' });
+
+        if (upsertError) {
+          const msg = upsertError.message || '';
+          console.warn('[SocialCallback] social_connections upsert error:', msg, upsertError);
+          if (msg.includes('does not exist') || msg.includes('relation')) {
+            return this.redirectWithError(res, 'migration_required', '/dashboard');
+          }
+          // Fallback: try update if row exists, else insert
+          const { data: existing } = await service
+            .from('social_connections')
+            .select('id')
+            .eq('user_id', userId)
+            .eq('platform', 'youtube')
+            .single();
+          const { error: fallbackError } = existing
+            ? await service.from('social_connections').update(row).eq('user_id', userId).eq('platform', 'youtube')
+            : await service.from('social_connections').insert(row);
+          if (fallbackError) {
+            console.warn('[SocialCallback] fallback save error:', fallbackError.message);
+            return this.redirectWithError(res, 'save_failed', '/dashboard');
+          }
+        }
+        const redirectTo = `${frontendBase}/dashboard?youtube_connected=true`;
+        res.redirect(302, redirectTo);
+      } else {
+        // Google Calendar: save to users.google_refresh_token; redirect to calendar.
+        const { error: updateError } = await service
+          .from('users')
+          .update({ google_refresh_token: refreshToken })
+          .eq('id', userId);
+
+        if (updateError) {
+          console.warn('[SocialCallback] Supabase update error:', updateError.message);
+          return this.redirectWithError(res, 'save_failed', '/dashboard/calendar');
+        }
+        const redirectTo = `${frontendBase}/dashboard/calendar?google_connected=true`;
+        res.redirect(302, redirectTo);
+      }
+    } catch (e: any) {
+      console.warn('[SocialCallback] Error saving token:', e?.message);
+      const redirectPath = statePlatform === 'youtube' ? '/dashboard' : '/dashboard/calendar';
+      return this.redirectWithError(res, 'save_failed', redirectPath);
+    }
   }
 
-  private redirectWithError(res: Response, error: string): void {
+  private redirectWithError(res: Response, error: string, defaultPath = '/dashboard/calendar'): void {
     const frontendUrl =
       this.config.get<string>('FRONTEND_URL') ||
       this.config.get<string>('NEXT_PUBLIC_BASE_URL') ||
       'http://localhost:3000';
     const baseUrl = frontendUrl.replace(/\/api\/?$/, '').replace(/\/$/, '');
-    const redirectTo = `${baseUrl}/dashboard/calendar?google_connected=false&error=${encodeURIComponent(error)}`;
+    const param = defaultPath.includes('calendar') ? 'google_connected' : 'youtube_connected';
+    const redirectTo = `${baseUrl}${defaultPath}?${param}=false&error=${encodeURIComponent(error)}`;
     res.redirect(302, redirectTo);
   }
 }

@@ -1,6 +1,7 @@
-import { Controller, Get, Post, Param, UseGuards, Request, HttpException, HttpStatus } from '@nestjs/common';
+import { Controller, Delete, Get, Post, Param, UseGuards, Request, HttpException, HttpStatus } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
+import { SocialStatsService } from './social-stats.service';
 import * as crypto from 'crypto';
 
 const VALID_PLATFORMS = ['youtube', 'instagram', 'tiktok', 'facebook', 'twitter', 'google'];
@@ -31,7 +32,10 @@ function generatePKCE() {
 @Controller('api/social')
 @UseGuards(SupabaseAuthGuard)
 export class SocialAuthController {
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly statsService: SocialStatsService,
+  ) {}
 
   @Get(':platform/auth')
   async getAuthUrl(@Param('platform') platform: string, @Request() req: any) {
@@ -81,12 +85,43 @@ export class SocialAuthController {
     return { authUrl: authUrl.toString(), redirectUri };
   }
 
+  @Post('stats/:platform')
+  async refreshStats(@Param('platform') platform: string, @Request() req: any) {
+    const p = platform.toLowerCase();
+    if (p !== 'youtube') {
+      throw new HttpException(
+        { error: 'unsupported', message: `Stats refresh for ${p} is not yet supported` },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    await this.statsService.refreshYouTubeStats(userId);
+    return { ok: true };
+  }
+
   @Post(':platform/disconnect')
-  async disconnect(@Param('platform') platform: string, @Request() req: any) {
+  async disconnectPost(@Param('platform') platform: string, @Request() req: any) {
+    return this.disconnect(platform, req);
+  }
+
+  @Delete(':platform/disconnect')
+  async disconnectDelete(@Param('platform') platform: string, @Request() req: any) {
+    return this.disconnect(platform, req);
+  }
+
+  private async disconnect(platform: string, req: any) {
     const p = platform.toLowerCase();
     if (!VALID_PLATFORMS.includes(p)) throw new HttpException('Invalid platform', HttpStatus.BAD_REQUEST);
-    // Disconnect: clear any stored OAuth tokens for this user+platform (if you have a table for it).
-    // For now we acknowledge success so the frontend can update UI.
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    const { deleted } = await this.statsService.disconnect(userId, p);
+    if (!deleted) {
+      throw new HttpException(
+        { error: 'no_connection', message: `No ${p} account connected to disconnect` },
+        HttpStatus.NOT_FOUND,
+      );
+    }
     return { ok: true };
   }
 }
