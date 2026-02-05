@@ -150,8 +150,13 @@ export class SocialAuthController {
       const proto = (req?.headers?.['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req?.protocol || 'http';
       const host = (req?.headers?.['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req?.get?.('host') || '';
       if (!host) return null;
+      const hostLower = host.split(':')[0].toLowerCase();
+      // X requires https for production; use https for any non-localhost host
+      const scheme = hostLower === 'localhost' || hostLower === '127.0.0.1'
+        ? (proto === 'https' ? 'https' : 'http')
+        : 'https';
       const path = '/api/social/twitter/callback';
-      const url = `${proto === 'https' ? 'https' : 'http'}://${host}${path}`;
+      const url = `${scheme}://${host}${path}`;
       return url.replace(/localhost/g, '127.0.0.1');
     } catch {
       return null;

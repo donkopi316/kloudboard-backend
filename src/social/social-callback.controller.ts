@@ -238,7 +238,12 @@ export class SocialCallbackController {
       const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || '';
       const path = (req.originalUrl || req.url || '').split('?')[0] || '/api/social/twitter/callback';
       if (!host) return null;
-      const url = `${proto === 'https' ? 'https' : 'http'}://${host}${path.startsWith('/') ? path : `/${path}`}`;
+      const hostLower = host.split(':')[0].toLowerCase();
+      // X requires https for production; use https for any non-localhost host
+      const scheme = hostLower === 'localhost' || hostLower === '127.0.0.1'
+        ? (proto === 'https' ? 'https' : 'http')
+        : 'https';
+      const url = `${scheme}://${host}${path.startsWith('/') ? path : `/${path}`}`;
       return url.replace(/localhost/g, '127.0.0.1');
     } catch {
       return null;

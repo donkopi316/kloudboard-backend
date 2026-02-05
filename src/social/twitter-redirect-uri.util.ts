@@ -1,9 +1,24 @@
 /**
  * Shared logic for building the Twitter OAuth redirect_uri so the authorize request
  * and the token exchange always use the same value (required by X's API).
+ * X requires https for production callback URLs.
  */
 
 const TWITTER_CALLBACK_PATH = '/api/social/twitter/callback';
+
+/** Force https for production hosts (X rejects http callback URLs for non-localhost). */
+function ensureHttpsForProduction(url: string): string {
+  try {
+    const parsed = new URL(url.startsWith('http') ? url : `https://${url}`);
+    const host = parsed.hostname?.toLowerCase() || '';
+    if (host === 'localhost' || host === '127.0.0.1') return url;
+    if (parsed.protocol === 'https:') return url;
+    parsed.protocol = 'https:';
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
 
 export interface TwitterRedirectUriOptions {
   backendUrl: string;
@@ -27,11 +42,12 @@ export function getTwitterRedirectUri(options: TwitterRedirectUriOptions): strin
     if (!uri.endsWith(TWITTER_CALLBACK_PATH)) {
       uri = `${uri.replace(/\/api\/social\/twitter\/callback\/?$/, '')}${TWITTER_CALLBACK_PATH}`;
     }
-    return uri;
+    return ensureHttpsForProduction(uri);
   }
 
   const baseForTwitter = normalizeTwitterCallbackBase(base, callbackBase);
-  return `${baseForTwitter.replace(/\/$/, '')}${TWITTER_CALLBACK_PATH}`;
+  const uri = `${baseForTwitter.replace(/\/$/, '')}${TWITTER_CALLBACK_PATH}`;
+  return ensureHttpsForProduction(uri);
 }
 
 /**
