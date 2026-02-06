@@ -431,6 +431,128 @@ export class VideosController {
     return { attachments };
   }
 
+  @Post('attachments/from-url')
+  async createAttachmentFromUrl(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @Body() body: { file_url: string; name: string; file_type?: string },
+  ) {
+    let fileUrl = body?.file_url;
+    const name = body?.name?.trim() || 'file';
+    const fileType = body?.file_type || 'application/octet-stream';
+    if (!fileUrl || typeof fileUrl !== 'string') {
+      throw new BadRequestException('file_url is required');
+    }
+    fileUrl = fileUrl.trim();
+    // Node fetch requires an absolute URL; resolve relative URLs against the request origin.
+    if (fileUrl.startsWith('/')) {
+      const host = req.headers?.host || 'localhost:5000';
+      const proto = req.headers?.['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+      fileUrl = `${proto}://${host}${fileUrl}`;
+    }
+    try {
+      const accessToken = extractAccessToken(req);
+      await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+      const userId = req.user.userId;
+
+      let buffer: Buffer;
+      let rawContentType: string | null = null;
+
+      // If URL is our B2 chat-attachments bucket, use getObjectBuffer (avoids 401/CORS from direct fetch).
+      try {
+        const parsed = new URL(fileUrl);
+        const pathParts = parsed.pathname.replace(/^\//, '').split('/').filter(Boolean);
+        const isOurB2Chat =
+          (parsed.hostname.includes('backblazeb2.com') || parsed.hostname.includes('amazonaws.com')) &&
+          (pathParts[0] === B2_BUCKETS.CHAT_ATTACHMENTS || (pathParts[0] === 'file' && pathParts[1] === B2_BUCKETS.CHAT_ATTACHMENTS));
+        if (isOurB2Chat) {
+          const bucket = B2_BUCKETS.CHAT_ATTACHMENTS;
+          const key = pathParts[0] === 'file' ? pathParts.slice(2).join('/') : pathParts.slice(1).join('/');
+          const obj = await this.b2Service.getObjectBuffer(bucket, key);
+          buffer = obj.buffer;
+          rawContentType = obj.contentType ?? null;
+        } else {
+          throw new Error('not-b2-chat');
+        }
+      } catch (b2Err: any) {
+        if (b2Err instanceof BadRequestException) throw b2Err;
+        // Only fetch when URL was not our B2 (we threw 'not-b2-chat'). Otherwise getObjectBuffer failed — rethrow.
+        if (b2Err?.message !== 'not-b2-chat') throw b2Err;
+        const headers: Record<string, string> = {};
+        if (accessToken) {
+          headers['Authorization'] = `Bearer ${accessToken}`;
+        }
+        const res = await fetch(fileUrl, { headers });
+        if (!res.ok) {
+          throw new BadRequestException(
+            `Failed to fetch file: ${res.status} ${res.statusText}`,
+          );
+        }
+        buffer = Buffer.from(await res.arrayBuffer());
+        rawContentType = res.headers.get('content-type')?.split(';')[0]?.trim() ?? null;
+      }
+
+      if (!buffer.length) {
+        throw new BadRequestException('File is empty');
+      }
+      const normalizedFileType =
+        fileType === 'image' ? 'image/png' : fileType === 'file' ? 'application/octet-stream' : fileType;
+      const contentType =
+        rawContentType || (normalizedFileType !== 'application/octet-stream' ? normalizedFileType : null) || 'application/octet-stream';
+      const safeName = name.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const key = `video-attachments/${projectId}/${videoId}/${userId}/${Date.now()}-${safeName}`;
+      const bucket = B2_BUCKETS.DRIVE_FILES;
+      const result = await this.b2Service.uploadFile(
+        bucket,
+        key,
+        buffer,
+        contentType,
+        { skipTypeValidation: true },
+      );
+      const service = this.supabaseService.getServiceClient();
+      const { data: row, error } = await service
+        .from('video_attachments')
+        .insert({
+          video_id: videoId,
+          uploaded_by: userId,
+          name: name,
+          storage_bucket: bucket,
+          storage_key: result.key,
+          file_url: result.url,
+          file_type: contentType,
+          file_size: buffer.length,
+          is_cover: false,
+        })
+        .select()
+        .single();
+      if (error) {
+        console.error('[VideosController] createAttachmentFromUrl insert error:', error);
+        throw new HttpException(
+          error.message || 'Failed to save attachment',
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
+      return { ...row, file_url: result.url };
+    } catch (err: any) {
+      if (err instanceof BadRequestException || err instanceof HttpException) {
+        throw err;
+      }
+      const msg = err?.message || String(err);
+      console.error('[VideosController] createAttachmentFromUrl error:', msg, err?.stack);
+      if (msg.includes('Missing B2') || msg.includes('not configured')) {
+        throw new HttpException('Storage not configured', HttpStatus.SERVICE_UNAVAILABLE);
+      }
+      if (msg.includes('File type not allowed') || msg.includes('not allowed')) {
+        throw new BadRequestException(msg);
+      }
+      throw new HttpException(
+        msg || 'Failed to add attachment from URL',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
   @Get('attachments/:attachmentId/image')
   @Header('Cache-Control', 'private, max-age=300')
   async getAttachmentImage(

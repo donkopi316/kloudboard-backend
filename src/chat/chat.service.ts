@@ -196,6 +196,20 @@ export class ChatService {
     );
   }
 
+  async getMessageAttachmentUrl(
+    projectId: string,
+    channelId: string,
+    messageId: string,
+    userId: string,
+  ): Promise<string | null> {
+    return this.chatMessagesService.getMessageAttachmentUrl(
+      projectId,
+      channelId,
+      messageId,
+      userId,
+    );
+  }
+
   async getRepliesForMessage(
     projectId: string,
     channelId: string,

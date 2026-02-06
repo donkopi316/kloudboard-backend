@@ -755,6 +755,60 @@ export class ProjectsService {
   }
 
 
+  async getUserDisplayName(
+    projectId: string,
+    requesterUserId: string,
+    targetUserId: string,
+    _accessToken?: string,
+  ): Promise<{ displayName: string }> {
+    const supabase = this.supabaseService.getServiceClient();
+
+    const { data: project, error: projectError } = await supabase
+      .from('projects')
+      .select('user_id')
+      .eq('id', projectId)
+      .maybeSingle();
+
+    if (projectError || !project) {
+      throw new NotFoundException('Project not found');
+    }
+
+    const isOwner = project.user_id === requesterUserId;
+    if (!isOwner) {
+      const { data: member } = await supabase
+        .from('project_members')
+        .select('id')
+        .eq('project_id', projectId)
+        .eq('user_id', requesterUserId)
+        .maybeSingle();
+
+      if (!member) {
+        throw new ForbiddenException('You do not have access to this project');
+      }
+    }
+
+    const { data: targetMember } = await supabase
+      .from('project_members')
+      .select('user_id')
+      .eq('project_id', projectId)
+      .eq('user_id', targetUserId)
+      .maybeSingle();
+
+    if (!targetMember) {
+      return { displayName: 'Someone' };
+    }
+
+    const { data: user } = await supabase
+      .from('users')
+      .select('full_name, email')
+      .eq('id', targetUserId)
+      .maybeSingle();
+
+    const displayName =
+      (user?.full_name as string) || (user?.email as string)?.split('@')[0] || 'Someone';
+    return { displayName };
+  }
+
   async getTeamWithNames(projectId: string, userId: string, accessToken?: string) {
     try {
       const supabase = this.supabaseService.getServiceClient();
@@ -833,26 +887,42 @@ export class ProjectsService {
     userId: string,
     accessToken?: string,
   ) {
-    const supabase = accessToken
-      ? await this.supabaseService.getAuthenticatedClient(accessToken)
-      : this.supabaseService.getClient();
+    const serviceClient = this.supabaseService.getServiceClient();
 
-    const { data: admin, error: adminError } = await supabase
-      .from('project_members')
-      .select('role')
-      .eq('project_id', projectId)
-      .eq('user_id', userId)
+    const { data: project, error: projectError } = await serviceClient
+      .from('projects')
+      .select('user_id')
+      .eq('id', projectId)
       .single();
 
-    if (adminError || !admin) {
+    if (projectError || !project) {
       throw new ForbiddenException('You do not have access to this project');
     }
 
-    if (admin.role !== 'admin' && admin.role !== 'owner') {
-      throw new ForbiddenException('Only project admins can remove team members');
+    const isOwner = project.user_id === userId;
+    if (!isOwner) {
+      const supabase = accessToken
+        ? await this.supabaseService.getAuthenticatedClient(accessToken)
+        : this.supabaseService.getClient();
+
+      const { data: admin, error: adminError } = await supabase
+        .from('project_members')
+        .select('role')
+        .eq('project_id', projectId)
+        .eq('user_id', userId)
+        .single();
+
+      if (adminError || !admin) {
+        throw new ForbiddenException('You do not have access to this project');
+      }
+
+      const role = (admin.role || '').toString().toLowerCase();
+      if (role !== 'admin' && role !== 'owner') {
+        throw new ForbiddenException('Only project admins can remove team members');
+      }
     }
 
-    const { error } = await supabase
+    const { error } = await serviceClient
       .from('project_members')
       .delete()
       .eq('id', memberId)

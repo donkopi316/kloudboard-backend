@@ -99,14 +99,15 @@ export class AuthService {
       });
 
       if (error) {
-        console.error('[AUTH SERVICE] Supabase sign in error:', error);
-        if (error.message?.includes('Email not confirmed') || error.message?.includes('email_not_confirmed')) {
+        const code = (error as any)?.code;
+        const msg = (error as any)?.message ?? '';
+        if (code === 'email_not_confirmed' || msg?.toLowerCase().includes('email not confirmed')) {
           throw new UnauthorizedException('Please check your email and confirm your account before signing in.');
         }
-        if (error.message?.includes('Invalid login credentials') || error.message?.includes('invalid_credentials')) {
+        if (code === 'invalid_credentials' || msg?.toLowerCase().includes('invalid login credentials')) {
           throw new UnauthorizedException('Invalid email or password');
         }
-        throw new UnauthorizedException(error.message || 'Invalid email or password');
+        throw new UnauthorizedException(msg || 'Invalid email or password');
       }
 
       if (!data.session || !data.user?.id || !data.user?.email) {

@@ -28,7 +28,7 @@ export class UploadsService {
       throw new BadRequestException('File too large. Maximum size is 5MB.');
     }
 
-    const supabase = this.supabaseService.getClient();
+    const supabase = this.supabaseService.getServiceClient();
 
     const { data: userData } = await supabase
       .from('users')

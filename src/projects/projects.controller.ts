@@ -254,6 +254,30 @@ export class ProjectsController {
     }
   }
 
+  @Get(':projectId/users/:userId/display-name')
+  async getUserDisplayName(
+    @Param('projectId') projectId: string,
+    @Param('userId') userId: string,
+    @Request() req: any,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.getUserDisplayName(
+        projectId,
+        req.user.userId,
+        userId,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(
+        message || 'Failed to fetch user display name',
+        status,
+      );
+    }
+  }
+
   @Get(':projectId/team-with-names')
   async getTeamWithNames(@Param('projectId') projectId: string, @Request() req: any) {
     try {

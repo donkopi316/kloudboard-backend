@@ -370,6 +370,56 @@ export class ChatMessagesService {
     return { attachments };
   }
 
+  /** Returns the first attachment URL for a message if the user has access. Used for serving attachment images. */
+  async getMessageAttachmentUrl(
+    projectId: string,
+    channelId: string,
+    messageId: string,
+    userId: string,
+  ): Promise<string | null> {
+    const supabase = this.supabaseService.getServiceClient();
+
+    const { data: channel, error: channelError } = await supabase
+      .from('chat_channels')
+      .select('id, project_id')
+      .eq('id', channelId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+
+    if (channelError || !channel) {
+      throw new NotFoundException('Channel not found in this project');
+    }
+
+    await this.chatAccessService.verifyProjectAccess(projectId, userId);
+
+    const { data: member, error: memberCheckError } = await supabase
+      .from('channel_members')
+      .select('id')
+      .eq('channel_id', channelId)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (memberCheckError || !member) {
+      throw new ForbiddenException('You are not a member of this channel');
+    }
+
+    const { data: message, error } = await supabase
+      .from('channel_messages')
+      .select('id, attachments')
+      .eq('id', messageId)
+      .eq('channel_id', channelId)
+      .eq('is_deleted', false)
+      .maybeSingle();
+
+    if (error || !message) {
+      return null;
+    }
+
+    const urls = Array.isArray(message.attachments) ? message.attachments : [];
+    const first = urls[0];
+    return typeof first === 'string' && first ? first : null;
+  }
+
   async getRepliesForMessage(
     projectId: string,
     channelId: string,

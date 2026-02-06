@@ -319,6 +319,117 @@ export class ProjectsChatController {
     }
   }
 
+  @Get('channels/:channelId/attachments/:messageId/image')
+  async getMessageAttachmentImage(
+    @Param('projectId') projectId: string,
+    @Param('channelId') channelId: string,
+    @Param('messageId') messageId: string,
+    @Request() req: any,
+  ) {
+    try {
+      const attachmentUrl = await this.chatService.getMessageAttachmentUrl(
+        projectId,
+        channelId,
+        messageId,
+        req.user.userId,
+      );
+      if (!attachmentUrl) {
+        throw new HttpException('Attachment not found', HttpStatus.NOT_FOUND);
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(attachmentUrl.trim());
+      } catch {
+        throw new BadRequestException('Invalid attachment URL');
+      }
+      const pathParts = parsed.pathname.replace(/^\//, '').split('/').filter(Boolean);
+      // B2 URL can be /bucket/key or /file/bucket/key (native B2 style)
+      const bucket = B2_BUCKETS.CHAT_ATTACHMENTS;
+      let key: string;
+      if (pathParts[0] === 'file' && pathParts[1] === bucket && pathParts.length >= 3) {
+        key = pathParts.slice(2).join('/');
+      } else if (pathParts[0] === bucket && pathParts.length >= 2) {
+        key = pathParts.slice(1).join('/');
+      } else {
+        throw new BadRequestException('Invalid attachment path');
+      }
+      const { buffer, contentType } = await this.b2Service.getObjectBuffer(bucket, key);
+      return new StreamableFile(buffer, {
+        type: contentType || 'image/jpeg',
+        disposition: 'inline',
+      });
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      if (error instanceof BadRequestException) throw error;
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found') || (error as any)?.status === 404) {
+        throw new HttpException(message || 'Not found', HttpStatus.NOT_FOUND);
+      }
+      if (message.includes('not have access') || message.includes('not a member')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to load attachment image',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Get('channels/:channelId/attachments/:messageId/download')
+  async downloadMessageAttachment(
+    @Param('projectId') projectId: string,
+    @Param('channelId') channelId: string,
+    @Param('messageId') messageId: string,
+    @Request() req: any,
+  ) {
+    try {
+      const attachmentUrl = await this.chatService.getMessageAttachmentUrl(
+        projectId,
+        channelId,
+        messageId,
+        req.user.userId,
+      );
+      if (!attachmentUrl) {
+        throw new HttpException('Attachment not found', HttpStatus.NOT_FOUND);
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(attachmentUrl.trim());
+      } catch {
+        throw new BadRequestException('Invalid attachment URL');
+      }
+      const pathParts = parsed.pathname.replace(/^\//, '').split('/').filter(Boolean);
+      const bucket = B2_BUCKETS.CHAT_ATTACHMENTS;
+      let key: string;
+      if (pathParts[0] === 'file' && pathParts[1] === bucket && pathParts.length >= 3) {
+        key = pathParts.slice(2).join('/');
+      } else if (pathParts[0] === bucket && pathParts.length >= 2) {
+        key = pathParts.slice(1).join('/');
+      } else {
+        throw new BadRequestException('Invalid attachment path');
+      }
+      const { buffer, contentType } = await this.b2Service.getObjectBuffer(bucket, key);
+      return new StreamableFile(buffer, {
+        type: contentType || 'application/octet-stream',
+        disposition: 'attachment',
+      });
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      if (error instanceof BadRequestException) throw error;
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found') || (error as any)?.status === 404) {
+        throw new HttpException(message || 'Not found', HttpStatus.NOT_FOUND);
+      }
+      if (message.includes('not have access') || message.includes('not a member')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to download attachment',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
   @Get('attachments/proxy')
   async proxyAttachmentImage(
     @Param('projectId') projectId: string,
@@ -342,12 +453,16 @@ export class ProjectsChatController {
       if (!host.includes('backblazeb2.com')) {
         throw new BadRequestException('Origin not allowed');
       }
-      const pathParts = parsed.pathname.split('/').filter(Boolean);
-      if (pathParts.length < 2 || pathParts[0] !== B2_BUCKETS.CHAT_ATTACHMENTS) {
+      const pathParts = parsed.pathname.replace(/^\//, '').split('/').filter(Boolean);
+      const bucket = B2_BUCKETS.CHAT_ATTACHMENTS;
+      let key: string;
+      if (pathParts[0] === 'file' && pathParts[1] === bucket && pathParts.length >= 3) {
+        key = pathParts.slice(2).join('/');
+      } else if (pathParts[0] === bucket && pathParts.length >= 2) {
+        key = pathParts.slice(1).join('/');
+      } else {
         throw new BadRequestException('Invalid attachment path');
       }
-      const bucket = B2_BUCKETS.CHAT_ATTACHMENTS;
-      const key = pathParts.slice(1).join('/');
 
       await this.chatAccessService.verifyProjectAccess(projectId, req.user.userId);
 
@@ -396,9 +511,10 @@ export class ProjectsChatController {
         file.mimetype || 'application/octet-stream',
         { skipTypeValidation: false },
       );
+      const fileName = file.originalname || 'file';
       const createMessageDto: CreateMessageDto = {
         channelId,
-        content: '',
+        content: `📎 ${fileName}`,
         attachments: [result.url],
       };
       return await this.chatService.createMessageForProject(

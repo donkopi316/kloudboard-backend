@@ -49,7 +49,7 @@ jobs:
           REMOTE_USER: ${{ secrets.REMOTE_USER }}
           TARGET: ${{ secrets.REMOTE_TARGET }}
 
-      - name: Start/Retart the Server
+      - name: Start/Restart the Server
         if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
         run: |
           ssh ec2 << 'EOF'

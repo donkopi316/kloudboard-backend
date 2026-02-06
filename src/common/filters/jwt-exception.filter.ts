@@ -29,13 +29,22 @@ export class JwtExceptionFilter implements ExceptionFilter {
     }
 
     const status = exception instanceof HttpException ? exception.getStatus() : HttpStatus.UNAUTHORIZED;
-    const message = exception.message || exception.name || 'Unauthorized';
+    const res = exception instanceof HttpException ? exception.getResponse() : null;
+    const message =
+      (typeof res === 'string' ? res : null) ||
+      (typeof res === 'object' && res !== null && typeof (res as any).message === 'string'
+        ? (res as any).message
+        : null) ||
+      (Array.isArray((res as any)?.message) ? (res as any).message[0] : null) ||
+      exception?.message ||
+      exception?.name ||
+      'Unauthorized';
 
     const url = request.url || request.path || 'unknown';
 
     response.status(status).json({
       statusCode: status,
-      message: message || 'Unauthorized',
+      message,
       timestamp: new Date().toISOString(),
       path: url,
     });
