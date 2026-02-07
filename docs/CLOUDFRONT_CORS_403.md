@@ -1,5 +1,7 @@
 # Fixing CORS and 403 errors when API is behind CloudFront
 
+**Image/chat upload returns 403?** CloudFront or WAF is blocking the POST. See [§2 Fix 403 on uploads](#2-fix-403-on-uploads-eg-chat-attachments) and ensure POST, multipart/form-data, and required headers are allowed.
+
 When the frontend (`app.kloudboard.com`) calls the API (`api.kloudboard.com`) and the API is behind **CloudFront**, you can see:
 
 - **CORS**: "No 'Access-Control-Allow-Origin' header" / "blocked by CORS policy"

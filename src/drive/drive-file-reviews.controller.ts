@@ -8,6 +8,7 @@ import {
   Request,
   HttpException,
   HttpStatus,
+  Logger,
 } from '@nestjs/common';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SupabaseService } from '../supabase/supabase.service';
@@ -16,6 +17,8 @@ import { extractAccessToken } from '../common/utils/request.util';
 @Controller('api/projects/:projectId/drive/files/:fileId/reviews')
 @UseGuards(SupabaseAuthGuard)
 export class DriveFileReviewsController {
+  private readonly logger = new Logger(DriveFileReviewsController.name);
+
   constructor(private readonly supabaseService: SupabaseService) {}
 
   private async ensureFileAccess(projectId: string, fileId: string, userId: string, accessToken?: string) {
@@ -89,7 +92,15 @@ export class DriveFileReviewsController {
       resolved: false,
     };
     const { data: review, error } = await service.from('file_reviews').insert(insertPayload).select().single();
-    if (error) throw new HttpException(error.message || 'Failed to create review', HttpStatus.INTERNAL_SERVER_ERROR);
+    if (error) {
+      const errDetail = typeof error.details === 'string' ? error.details : JSON.stringify(error);
+      this.logger.error(`Failed to create file review: ${error.message}`, errDetail);
+      throw new HttpException(
+        error.message || 'Failed to create review',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+        { cause: error },
+      );
+    }
     return { review };
   }
 }

@@ -25,25 +25,66 @@ export class DriveService {
     accessToken?: string,
     parentId?: string,
     searchQuery?: string,
+    starredOnly?: boolean,
+    sharedOnly?: boolean,
   ) {
     try {
       const supabase = accessToken
         ? await this.supabase.getAuthenticatedClient(accessToken)
         : this.supabase.getClient();
 
+      const serviceClient = this.supabase.getServiceClient();
+
+      // Shared: return folders that have explicit permissions in drive_folder_permissions
+      if (sharedOnly) {
+        const { data: permRows, error: permError } = await serviceClient
+          .from('drive_folder_permissions')
+          .select('folder_id')
+          .eq('project_id', projectId);
+
+        if (permError || !permRows || permRows.length === 0) {
+          return { files: [] };
+        }
+
+        const folderIds = [...new Set((permRows as any[]).map((r: any) => r.folder_id).filter(Boolean))];
+        if (folderIds.length === 0) {
+          return { files: [] };
+        }
+
+        const { data: sharedFiles, error } = await serviceClient
+          .from('drive_files')
+          .select('*')
+          .eq('project_id', projectId)
+          .eq('type', 'folder')
+          .eq('trashed', false)
+          .in('id', folderIds)
+          .order('created_at', { ascending: false });
+
+        if (error || !sharedFiles) {
+          return { files: [] };
+        }
+
+        const filesWithUrls = (sharedFiles || []).map((file: any) =>
+          file.type === 'folder' ? { ...file, url: null, shared: true } : { ...file, url: null, shared: true },
+        );
+        return { files: filesWithUrls };
+      }
+
       let query = supabase
         .from('drive_files')
         .select('*')
         .eq('project_id', projectId);
 
-      if (parentId) {
-        query = query.eq('parent_id', parentId);
-      } else {
-        query = query.is('parent_id', null);
-      }
-
-      if (searchQuery) {
+      if (starredOnly) {
+        query = query.eq('starred', true).eq('type', 'file').eq('trashed', false);
+      } else if (searchQuery) {
         query = query.ilike('name', `%${searchQuery}%`);
+      } else {
+        if (parentId) {
+          query = query.eq('parent_id', parentId);
+        } else {
+          query = query.is('parent_id', null);
+        }
       }
 
       const { data: files, error } = await query.order('created_at', { ascending: false });
@@ -52,7 +93,26 @@ export class DriveService {
         return { files: [] };
       }
 
-      return { files: files || [] };
+      const SIGNED_URL_EXPIRY = 86400; // 24 hours
+      const filesWithUrls = await Promise.all(
+        (files || []).map(async (file: any) => {
+          if (file.type === 'folder' || !file.storage_path) {
+            return { ...file, url: null };
+          }
+          try {
+            const url = await this.b2.getSignedDownloadUrl(
+              B2_BUCKETS.DRIVE_FILES,
+              file.storage_path,
+              SIGNED_URL_EXPIRY,
+            );
+            return { ...file, url };
+          } catch {
+            return { ...file, url: null };
+          }
+        }),
+      );
+
+      return { files: filesWithUrls };
     } catch {
       return { files: [] };
     }
@@ -267,7 +327,20 @@ export class DriveService {
       throw new NotFoundException('File not found');
     }
 
-    return { file };
+    let url: string | null = null;
+    if (file.type === 'file' && file.storage_path) {
+      try {
+        url = await this.b2.getSignedDownloadUrl(
+          B2_BUCKETS.DRIVE_FILES,
+          file.storage_path,
+          86400,
+        );
+      } catch {
+        // leave url null on error
+      }
+    }
+
+    return { file: { ...file, url } };
   }
 
 
@@ -285,31 +358,50 @@ export class DriveService {
     }
 
     try {
-      const supabase = accessToken
+      const authClient = accessToken
         ? await this.supabase.getAuthenticatedClient(accessToken)
         : this.supabase.getClient();
 
-      const { data, error } = await supabase
-        .from('project_folders')
+      const [{ data: membership }, { data: project, error: projectError }] =
+        await Promise.all([
+          authClient
+            .from('project_members')
+            .select('id')
+            .eq('project_id', projectId)
+            .eq('user_id', userId)
+            .maybeSingle(),
+          authClient.from('projects').select('user_id').eq('id', projectId).single(),
+        ]);
+
+      if (projectError || !project) {
+        return { error: 'Project not found' };
+      }
+
+      const isOwner = project.user_id === userId;
+      const isMember = !!membership;
+      if (!isOwner && !isMember) {
+        return { error: 'Not a project member' };
+      }
+
+      const serviceClient = this.supabase.getServiceClient();
+
+      const { data, error } = await serviceClient
+        .from('drive_files')
         .insert({
           project_id: projectId,
-          name,
           parent_id: parentId,
-          created_by: userId,
+          name,
+          type: 'folder',
+          mime_type: 'folder',
+          size: 0,
+          storage_path: '',
+          uploaded_by: userId,
+          trashed: false,
         })
         .select()
         .single();
 
       if (error) {
-        if (error.code === '42P01') {
-          return {
-            id: 'temp-folder-' + Date.now().toString(),
-            name,
-            parent_id: parentId,
-            project_id: projectId,
-            created_by: userId,
-          };
-        }
         return { error: error.message };
       }
 
@@ -437,7 +529,7 @@ export class DriveService {
   async updateFile(
     projectId: string,
     fileId: string,
-    body: { name?: string },
+    body: { name?: string; starred?: boolean },
     userId: string,
     accessToken?: string,
   ) {
@@ -446,8 +538,11 @@ export class DriveService {
       : this.supabase.getClient();
 
     const updateData: any = {};
-    if (body.name) {
+    if (body.name !== undefined) {
       updateData.name = body.name;
+    }
+    if (body.starred !== undefined) {
+      updateData.starred = body.starred;
     }
     updateData.updated_at = new Date().toISOString();
 
@@ -487,6 +582,222 @@ export class DriveService {
       throw new Error(`Failed to delete file: ${error.message}`);
     }
 
+    return { success: true };
+  }
+
+
+  /** Get folder permissions. */
+  async getFolderPermissions(
+    projectId: string,
+    folderId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    const authClient = accessToken
+      ? await this.supabase.getAuthenticatedClient(accessToken)
+      : this.supabase.getClient();
+
+    const [{ data: membership }, { data: project, error: projectError }, { data: folder, error: folderError }] =
+      await Promise.all([
+        authClient
+          .from('project_members')
+          .select('id')
+          .eq('project_id', projectId)
+          .eq('user_id', userId)
+          .maybeSingle(),
+        authClient.from('projects').select('user_id').eq('id', projectId).single(),
+        authClient
+          .from('drive_files')
+          .select('id')
+          .eq('id', folderId)
+          .eq('project_id', projectId)
+          .eq('type', 'folder')
+          .single(),
+      ]);
+
+    if (projectError || !project) {
+      throw new NotFoundException('Project not found');
+    }
+    if (folderError || !folder) {
+      throw new NotFoundException('Folder not found');
+    }
+
+    const isOwner = project.user_id === userId;
+    const isMember = !!membership;
+    if (!isOwner && !isMember) {
+      throw new BadRequestException('Not a project member');
+    }
+
+    const serviceClient = this.supabase.getServiceClient();
+    const { data: rows, error } = await serviceClient
+      .from('drive_folder_permissions')
+      .select('*')
+      .eq('folder_id', folderId)
+      .eq('project_id', projectId);
+
+    if (error) {
+      return { permissions: [] };
+    }
+
+    const permIds = (rows || []).filter((r: any) => r.user_id).map((r: any) => r.user_id);
+    let userMap = new Map<string, any>();
+    if (permIds.length > 0) {
+      const { data: users } = await serviceClient
+        .from('users')
+        .select('id, email, full_name, avatar_url')
+        .in('id', permIds);
+      userMap = new Map((users || []).map((u: any) => [u.id, u]));
+    }
+
+    const permissions = (rows || []).map((r: any) => ({
+      id: r.id,
+      folder_id: r.folder_id,
+      user_id: r.user_id,
+      permission_level: r.permission_level,
+      inherit_to_children: r.inherit_to_children,
+      user: r.user_id ? {
+        user_id: r.user_id,
+        full_name: userMap.get(r.user_id)?.full_name ?? null,
+        email: userMap.get(r.user_id)?.email ?? null,
+        avatar_url: userMap.get(r.user_id)?.avatar_url ?? null,
+      } : undefined,
+    }));
+
+    return { permissions };
+  }
+
+
+  /** Add or update folder permission. */
+  async addOrUpdateFolderPermission(
+    projectId: string,
+    folderId: string,
+    userId: string,
+    body: { user_id?: string | null; permission_level: string; inherit_to_children?: boolean },
+    accessToken?: string,
+  ) {
+    const authClient = accessToken
+      ? await this.supabase.getAuthenticatedClient(accessToken)
+      : this.supabase.getClient();
+
+    const [{ data: membership }, { data: project, error: projectError }, { data: folder, error: folderError }] =
+      await Promise.all([
+        authClient
+          .from('project_members')
+          .select('id, role')
+          .eq('project_id', projectId)
+          .eq('user_id', userId)
+          .maybeSingle(),
+        authClient.from('projects').select('user_id').eq('id', projectId).single(),
+        authClient
+          .from('drive_files')
+          .select('id')
+          .eq('id', folderId)
+          .eq('project_id', projectId)
+          .eq('type', 'folder')
+          .single(),
+      ]);
+
+    if (projectError || !project) {
+      throw new NotFoundException('Project not found');
+    }
+    if (folderError || !folder) {
+      throw new NotFoundException('Folder not found');
+    }
+
+    const isOwner = project.user_id === userId;
+    const isAdmin = membership?.role === 'admin' || membership?.role === 'owner';
+    if (!isOwner && (!membership || !isAdmin)) {
+      throw new BadRequestException('Only project admins can manage folder permissions');
+    }
+
+    const permLevel = (body.permission_level || 'view') as string;
+    const validLevels = ['view', 'edit', 'upload', 'delete', 'manage'];
+    if (!validLevels.includes(permLevel)) {
+      throw new BadRequestException('Invalid permission_level');
+    }
+
+    const targetUserId = body.user_id === '' || body.user_id === undefined ? null : body.user_id;
+    const inheritToChildren = body.inherit_to_children ?? true;
+
+    const serviceClient = this.supabase.getServiceClient();
+
+    const { data: existing } = await serviceClient
+      .from('drive_folder_permissions')
+      .select('id')
+      .eq('folder_id', folderId)
+      .eq('project_id', projectId)
+      .is('user_id', targetUserId)
+      .maybeSingle();
+
+    if (existing) {
+      const { error } = await serviceClient
+        .from('drive_folder_permissions')
+        .update({
+          permission_level: permLevel,
+          inherit_to_children: inheritToChildren,
+        })
+        .eq('id', existing.id);
+      if (error) throw new Error(error.message);
+      return { success: true };
+    }
+
+    const { error: insertError } = await serviceClient
+      .from('drive_folder_permissions')
+      .insert({
+        folder_id: folderId,
+        project_id: projectId,
+        user_id: targetUserId,
+        permission_level: permLevel,
+        inherit_to_children: inheritToChildren,
+      });
+
+    if (insertError) throw new Error(insertError.message);
+    return { success: true };
+  }
+
+
+  /** Remove folder permission. */
+  async removeFolderPermission(
+    projectId: string,
+    folderId: string,
+    permissionId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    const authClient = accessToken
+      ? await this.supabase.getAuthenticatedClient(accessToken)
+      : this.supabase.getClient();
+
+    const [{ data: membership }, { data: project, error: projectError }] =
+      await Promise.all([
+        authClient
+          .from('project_members')
+          .select('id, role')
+          .eq('project_id', projectId)
+          .eq('user_id', userId)
+          .maybeSingle(),
+        authClient.from('projects').select('user_id').eq('id', projectId).single(),
+      ]);
+
+    if (projectError || !project) {
+      throw new NotFoundException('Project not found');
+    }
+
+    const isOwner = project.user_id === userId;
+    const isAdmin = membership?.role === 'admin' || membership?.role === 'owner';
+    if (!isOwner && (!membership || !isAdmin)) {
+      throw new BadRequestException('Only project admins can manage folder permissions');
+    }
+
+    const serviceClient = this.supabase.getServiceClient();
+    const { error } = await serviceClient
+      .from('drive_folder_permissions')
+      .delete()
+      .eq('id', permissionId)
+      .eq('folder_id', folderId)
+      .eq('project_id', projectId);
+
+    if (error) throw new Error(error.message);
     return { success: true };
   }
 }
