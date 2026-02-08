@@ -11,7 +11,7 @@ export class ChatMetadataService {
   constructor(
     private supabaseService: SupabaseService,
     private chatAccessService: ChatAccessService,
-  ) {}
+  ) { }
 
   async getBulkMetadata(
     projectId: string,

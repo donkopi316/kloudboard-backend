@@ -14,7 +14,7 @@ export class ChatInboxService {
   constructor(
     private supabaseService: SupabaseService,
     private chatAccessService: ChatAccessService,
-  ) {}
+  ) { }
 
   async getInbox(userId: string) {
     const supabase = this.supabaseService.getClient();

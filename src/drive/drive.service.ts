@@ -11,6 +11,11 @@ interface CreateFolderDto {
   parentId?: string | null;
 }
 
+interface CreateDocumentDto {
+  name: string;
+  parentId?: string | null;
+}
+
 @Injectable()
 export class DriveService {
   constructor(
@@ -27,6 +32,7 @@ export class DriveService {
     searchQuery?: string,
     starredOnly?: boolean,
     sharedOnly?: boolean,
+    trashedOnly?: boolean,
   ) {
     try {
       const supabase = accessToken
@@ -67,7 +73,8 @@ export class DriveService {
         const filesWithUrls = (sharedFiles || []).map((file: any) =>
           file.type === 'folder' ? { ...file, url: null, shared: true } : { ...file, url: null, shared: true },
         );
-        return { files: filesWithUrls };
+        const enriched = await this.enrichFilesWithUploaderNames(serviceClient, filesWithUrls);
+        return { files: enriched };
       }
 
       let query = supabase
@@ -75,15 +82,20 @@ export class DriveService {
         .select('*')
         .eq('project_id', projectId);
 
-      if (starredOnly) {
+      if (trashedOnly) {
+        query = query.eq('trashed', true);
+      } else if (starredOnly) {
         query = query.eq('starred', true).eq('type', 'file').eq('trashed', false);
       } else if (searchQuery) {
-        query = query.ilike('name', `%${searchQuery}%`);
+        query = query
+          .eq('trashed', false)
+          .ilike('name', `%${searchQuery}%`)
+          .limit(80);
       } else {
         if (parentId) {
-          query = query.eq('parent_id', parentId);
+          query = query.eq('parent_id', parentId).eq('trashed', false);
         } else {
-          query = query.is('parent_id', null);
+          query = query.is('parent_id', null).eq('trashed', false);
         }
       }
 
@@ -93,11 +105,25 @@ export class DriveService {
         return { files: [] };
       }
 
+      const folderIds = (files || []).filter((f: any) => f.type === 'folder').map((f: any) => f.id);
+      let sharedFolderIds = new Set<string>();
+      if (folderIds.length > 0) {
+        const { data: permRows } = await serviceClient
+          .from('drive_folder_permissions')
+          .select('folder_id')
+          .eq('project_id', projectId)
+          .in('folder_id', folderIds);
+        sharedFolderIds = new Set((permRows || []).map((r: any) => r.folder_id).filter(Boolean));
+      }
+
       const SIGNED_URL_EXPIRY = 86400; // 24 hours
       const filesWithUrls = await Promise.all(
         (files || []).map(async (file: any) => {
+          const base = file.type === 'folder'
+            ? { ...file, url: null, shared: sharedFolderIds.has(file.id) }
+            : { ...file, url: null };
           if (file.type === 'folder' || !file.storage_path) {
-            return { ...file, url: null };
+            return base;
           }
           try {
             const url = await this.b2.getSignedDownloadUrl(
@@ -105,17 +131,58 @@ export class DriveService {
               file.storage_path,
               SIGNED_URL_EXPIRY,
             );
-            return { ...file, url };
+            return { ...base, url };
           } catch {
-            return { ...file, url: null };
+            return { ...base, url: null };
           }
         }),
       );
 
-      return { files: filesWithUrls };
+      const enriched = await this.enrichFilesWithUploaderNames(serviceClient, filesWithUrls);
+      return { files: enriched };
     } catch {
       return { files: [] };
     }
+  }
+
+  /** Resolve uploaded_by to owner string and uploader object for display. */
+  private async enrichFilesWithUploaderNames(
+    serviceClient: any,
+    files: any[],
+  ): Promise<any[]> {
+    type UserRow = { id: string; full_name?: string | null; email?: string | null };
+    const uploaderIds = [...new Set(
+      (files || []).map((f: any) => f.uploaded_by).filter(Boolean),
+    )] as string[];
+    if (uploaderIds.length === 0) {
+      return (files || []).map((f: any) => ({
+        ...f,
+        owner: null,
+        uploader: undefined,
+      }));
+    }
+    const { data: users } = await serviceClient
+      .from('users')
+      .select('id, full_name, email')
+      .in('id', uploaderIds);
+    const userMap = new Map<string, UserRow>(
+      (users || []).map((u: UserRow) => [u.id, u]),
+    );
+    const displayName = (u: UserRow) =>
+      (u?.full_name as string) || (u?.email as string)?.split('@')[0] || null;
+    return (files || []).map((file: any) => {
+      const u: UserRow | undefined = file.uploaded_by
+        ? userMap.get(file.uploaded_by)
+        : undefined;
+      const name = u ? displayName(u) : null;
+      return {
+        ...file,
+        owner: name ?? undefined,
+        uploader: u
+          ? { full_name: u.full_name ?? undefined, email: u.email ?? undefined }
+          : undefined,
+      };
+    });
   }
 
 
@@ -293,7 +360,7 @@ export class DriveService {
       .single();
 
     if (dbError || !driveFile) {
-      await this.b2.deleteFile(B2_BUCKETS.DRIVE_FILES, storagePath).catch(() => {});
+      await this.b2.deleteFile(B2_BUCKETS.DRIVE_FILES, storagePath).catch(() => { });
       throw new Error(dbError?.message || 'Failed to create file record');
     }
 
@@ -411,6 +478,74 @@ export class DriveService {
     }
   }
 
+  async createDocument(
+    projectId: string,
+    body: CreateDocumentDto,
+    userId: string,
+    accessToken?: string,
+  ) {
+    const name = (body.name || '').trim() || 'Untitled document';
+    const parentId =
+      body.parentId != null && String(body.parentId).trim()
+        ? String(body.parentId).trim()
+        : null;
+
+    try {
+      const authClient = accessToken
+        ? await this.supabase.getAuthenticatedClient(accessToken)
+        : this.supabase.getClient();
+
+      const [{ data: membership }, { data: project, error: projectError }] =
+        await Promise.all([
+          authClient
+            .from('project_members')
+            .select('id')
+            .eq('project_id', projectId)
+            .eq('user_id', userId)
+            .maybeSingle(),
+          authClient.from('projects').select('user_id').eq('id', projectId).single(),
+        ]);
+
+      if (projectError || !project) {
+        throw new NotFoundException('Project not found');
+      }
+
+      const isOwner = project.user_id === userId;
+      const isMember = !!membership;
+      if (!isOwner && !isMember) {
+        throw new BadRequestException('Not a project member');
+      }
+
+      const serviceClient = this.supabase.getServiceClient();
+
+      const { data, error } = await serviceClient
+        .from('drive_files')
+        .insert({
+          project_id: projectId,
+          parent_id: parentId,
+          name,
+          type: 'doc',
+          mime_type: 'application/kloudboard.document',
+          size: 0,
+          storage_path: '',
+          uploaded_by: userId,
+          trashed: false,
+        })
+        .select()
+        .single();
+
+      if (error) {
+        throw new BadRequestException(error.message);
+      }
+
+      return data;
+    } catch (error: any) {
+      if (error instanceof NotFoundException || error instanceof BadRequestException) {
+        throw error;
+      }
+      throw new BadRequestException(error?.message || 'Failed to create document');
+    }
+  }
 
   async uploadFile(params: {
     projectId: string;
@@ -529,11 +664,11 @@ export class DriveService {
   async updateFile(
     projectId: string,
     fileId: string,
-    body: { name?: string; starred?: boolean },
+    body: { name?: string; starred?: boolean; document_content?: any },
     userId: string,
     accessToken?: string,
   ) {
-    const supabase = accessToken
+    const authClient = accessToken
       ? await this.supabase.getAuthenticatedClient(accessToken)
       : this.supabase.getClient();
 
@@ -544,9 +679,25 @@ export class DriveService {
     if (body.starred !== undefined) {
       updateData.starred = body.starred;
     }
+    if (body.document_content !== undefined) {
+      updateData.document_content = body.document_content;
+    }
     updateData.updated_at = new Date().toISOString();
 
-    const { data, error } = await supabase
+    // Verify user has access to the project and file exists
+    const { data: existing } = await authClient
+      .from('drive_files')
+      .select('id')
+      .eq('id', fileId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+    if (!existing) {
+      throw new NotFoundException('File not found');
+    }
+
+    // Use service client for update so document_content save is reliable (avoids RLS/fetch issues)
+    const serviceClient = this.supabase.getServiceClient();
+    const { data, error } = await serviceClient
       .from('drive_files')
       .update(updateData)
       .eq('id', fileId)
@@ -572,9 +723,10 @@ export class DriveService {
       ? await this.supabase.getAuthenticatedClient(accessToken)
       : this.supabase.getClient();
 
+    // Soft delete: move to trash instead of permanently removing
     const { error } = await supabase
       .from('drive_files')
-      .delete()
+      .update({ trashed: true, updated_at: new Date().toISOString() })
       .eq('id', fileId)
       .eq('project_id', projectId);
 

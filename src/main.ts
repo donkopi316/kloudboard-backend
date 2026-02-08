@@ -67,20 +67,37 @@ async function bootstrap() {
 
         try {
           const supabase = await supabaseService.getAuthenticatedClient(token);
-
           try {
-            const getUserPromise = supabase.auth.getUser(token);
-            const wrapperTimeout = new Promise<never>((_, reject) => {
-              setTimeout(
-                () => reject(new Error("getUser timeout after 45 seconds")),
-                45000,
-              );
-            });
+            const GET_USER_TIMEOUT_MS = 75000;
+            const runGetUser = () => {
+              const getUserPromise = supabase.auth.getUser(token);
+              const wrapperTimeout = new Promise<never>((_, reject) => {
+                setTimeout(
+                  () => reject(new Error("getUser timeout")),
+                  GET_USER_TIMEOUT_MS,
+                );
+              });
+              return Promise.race([getUserPromise, wrapperTimeout]) as Promise<
+                Awaited<ReturnType<typeof supabase.auth.getUser>>
+              >;
+            };
 
-            const result = (await Promise.race([
-              getUserPromise,
-              wrapperTimeout,
-            ])) as Awaited<ReturnType<typeof supabase.auth.getUser>>;
+            let result: Awaited<ReturnType<typeof supabase.auth.getUser>>;
+            try {
+              result = await runGetUser();
+            } catch (firstError: any) {
+              const isRetryable =
+                firstError?.code === "TIMEOUT" ||
+                firstError?.cause?.code === "UND_ERR_CONNECT_TIMEOUT" ||
+                firstError?.message?.includes("timeout") ||
+                firstError?.message?.includes("fetch failed");
+              if (isRetryable) {
+                await new Promise((r) => setTimeout(r, 2000));
+                result = await runGetUser();
+              } else {
+                throw firstError;
+              }
+            }
 
             const {
               data: { user },
@@ -123,6 +140,7 @@ async function bootstrap() {
             }
           } catch (getUserError: any) {
             const isNetworkError =
+              getUserError?.code === "TIMEOUT" ||
               getUserError?.code === "UND_ERR_CONNECT_TIMEOUT" ||
               getUserError?.cause?.code === "UND_ERR_CONNECT_TIMEOUT" ||
               getUserError?.cause?.code === "EAI_AGAIN" ||
@@ -138,6 +156,12 @@ async function bootstrap() {
               getUserError?.message?.includes("invalid JWT");
 
             if (isNetworkError) {
+              if (!res.headersSent) {
+                res.status(503).json({
+                  error: "Authentication service unavailable",
+                  code: "AUTH_SERVICE_UNAVAILABLE",
+                });
+              }
               return;
             }
             if (!isExpiredToken) {

@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { DriveController } from './drive.controller';
+import { DriveDocumentsController } from './drive-documents.controller';
 import { DriveFoldersController } from './drive-folders.controller';
 import { DriveCopyFromUrlController } from './drive-copy-from-url.controller';
 import { DriveFileReviewsController } from './drive-file-reviews.controller';
@@ -12,6 +13,7 @@ import { StorageModule } from '../storage/storage.module';
   imports: [SupabaseModule, AuthModule, StorageModule],
   controllers: [
     DriveController,
+    DriveDocumentsController,
     DriveFoldersController,
     DriveCopyFromUrlController,
     DriveFileReviewsController,

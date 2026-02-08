@@ -7,7 +7,7 @@ import { SupabaseService } from '../supabase/supabase.service';
 
 @Injectable()
 export class ChatAccessService {
-  constructor(private supabaseService: SupabaseService) {}
+  constructor(private supabaseService: SupabaseService) { }
 
   async verifyProjectAccess(
     projectId: string,

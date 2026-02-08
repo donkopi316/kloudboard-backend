@@ -4,12 +4,15 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { Agent } from 'undici';
 import type { Dispatcher } from 'undici-types';
 
+const CONNECT_TIMEOUT_MS = 60000;
+const REQUEST_TIMEOUT_MS = 90000;
+
 const supabaseAgent = new Agent({
   connect: {
-    timeout: 30000,
+    timeout: CONNECT_TIMEOUT_MS,
   },
-  headersTimeout: 30000,
-  bodyTimeout: 60000,
+  headersTimeout: REQUEST_TIMEOUT_MS,
+  bodyTimeout: REQUEST_TIMEOUT_MS,
 }) as unknown as Dispatcher;
 
 async function fetchWithTimeout(input: string | URL | Request, init?: RequestInit): Promise<Response> {
@@ -17,7 +20,7 @@ async function fetchWithTimeout(input: string | URL | Request, init?: RequestIni
 
   const timeout = setTimeout(() => {
     controller.abort();
-  }, 60000);
+  }, REQUEST_TIMEOUT_MS);
 
   try {
     const existingSignal = init?.signal;
@@ -44,7 +47,7 @@ async function fetchWithTimeout(input: string | URL | Request, init?: RequestIni
     clearTimeout(timeout);
 
     if (error.name === 'AbortError' || error.code === 'UND_ERR_CONNECT_TIMEOUT' || error.cause?.code === 'UND_ERR_CONNECT_TIMEOUT') {
-      const timeoutError = new Error(`Request timeout after 60 seconds`);
+      const timeoutError = new Error(`Request timeout after ${REQUEST_TIMEOUT_MS / 1000} seconds`);
       (timeoutError as any).code = 'TIMEOUT';
       (timeoutError as any).cause = error.cause || error;
       throw timeoutError;
