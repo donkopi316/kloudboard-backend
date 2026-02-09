@@ -4,6 +4,7 @@ import { SupabaseService } from '../supabase/supabase.service';
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const YOUTUBE_CHANNELS_URL = 'https://www.googleapis.com/youtube/v3/channels';
+const YOUTUBE_ANALYTICS_REPORTS_URL = 'https://youtubeanalytics.googleapis.com/v2/reports';
 const TWITTER_USERS_ME_URL = 'https://api.x.com/2/users/me';
 /** When we already know X API returns 403 (e.g. Free tier), skip calling again for this long. */
 const TWITTER_403_BACKOFF_MS = 60 * 60 * 1000; // 1 hour
@@ -122,14 +123,26 @@ export class SocialStatsService {
       this.logger.warn('[refreshYouTubeStats] No YouTube channel found - inserting zero stats');
     }
 
+    let estimatedRevenue = 0;
+    let adRevenue = 0;
+    let revenueError: string | null = null;
+    if (channelId && accessToken) {
+      const revenueResult = await this.fetchYouTubeRevenue(accessToken, channelId);
+      estimatedRevenue = revenueResult.estimatedRevenue;
+      adRevenue = revenueResult.adRevenue;
+      if (revenueResult.apiError) {
+        revenueError = revenueResult.apiError;
+      }
+    }
+
     const row = {
       connection_id: connection.id,
       subscribers_count: subscribersCount,
       total_views: totalViews,
       total_watch_hours: 0,
       total_videos: totalVideos,
-      estimated_revenue: 0,
-      ad_revenue: 0,
+      estimated_revenue: estimatedRevenue,
+      ad_revenue: adRevenue,
       likes_count: 0,
       comments_count: 0,
       shares_count: 0,
@@ -163,7 +176,7 @@ export class SocialStatsService {
       .from('social_connections')
       .update({
         last_sync_at: now,
-        connection_error: null,
+        connection_error: revenueError,
         updated_at: now,
         ...(channelUrl && { channel_url: channelUrl }),
         ...(snippet?.title && { platform_display_name: snippet.title }),
@@ -174,6 +187,83 @@ export class SocialStatsService {
       .eq('id', connection.id);
 
     this.logger.log(`[refreshYouTubeStats] Refreshed stats for connection ${connection.id}`);
+  }
+
+  /**
+   * Fetches estimated revenue and ad revenue from YouTube Analytics API.
+   * Returns { estimatedRevenue, adRevenue } (zeros if not monetized or no data).
+   * Sets apiError when the API returns an error (e.g. 403 scope, 401 token) so we can surface it to the user.
+   */
+  private async fetchYouTubeRevenue(
+    accessToken: string,
+    channelId: string,
+  ): Promise<{ estimatedRevenue: number; adRevenue: number; apiError?: string }> {
+    const endDate = new Date();
+    const startDate = new Date();
+    startDate.setFullYear(startDate.getFullYear() - 1);
+    const startStr = startDate.toISOString().slice(0, 10);
+    const endStr = endDate.toISOString().slice(0, 10);
+
+    const url = new URL(YOUTUBE_ANALYTICS_REPORTS_URL);
+    url.searchParams.set('ids', `channel==${channelId}`);
+    url.searchParams.set('startDate', startStr);
+    url.searchParams.set('endDate', endStr);
+    url.searchParams.set('metrics', 'estimatedRevenue,estimatedAdRevenue');
+
+    const res = await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      this.logger.warn(
+        `[fetchYouTubeRevenue] Analytics API error: ${res.status} ${errText}`,
+      );
+      const msg = res.status === 403
+        ? 'YouTube revenue unavailable. Reconnect your account to grant Analytics access.'
+        : res.status === 401
+          ? 'YouTube token expired. Reconnect your account.'
+          : `YouTube Analytics error (${res.status}). Revenue may show $0.`;
+      return { estimatedRevenue: 0, adRevenue: 0, apiError: msg };
+    }
+
+    const data = (await res.json()) as {
+      rows?: (string | number)[][];
+      columnHeaders?: Array<{ name?: string }>;
+    };
+    const rows = data?.rows;
+    if (!rows || rows.length === 0) {
+      return { estimatedRevenue: 0, adRevenue: 0 };
+    }
+
+    let estimatedRevenue = 0;
+    let adRevenue = 0;
+    const headers = data.columnHeaders ?? [];
+    const revIdx = headers.findIndex(
+      (h) => h?.name?.toLowerCase() === 'estimatedrevenue',
+    );
+    const adRevIdx = headers.findIndex(
+      (h) => h?.name?.toLowerCase() === 'estimatedadrevenue',
+    );
+    for (const row of rows) {
+      if (revIdx >= 0 && row[revIdx] != null)
+        estimatedRevenue += Number(row[revIdx]) || 0;
+      if (adRevIdx >= 0 && row[adRevIdx] != null)
+        adRevenue += Number(row[adRevIdx]) || 0;
+    }
+    return { estimatedRevenue, adRevenue };
+  }
+
+  /**
+   * Estimates X (Twitter) revenue. X does not provide revenue via API.
+   * Uses a conservative heuristic: ~$1.50 CPM on estimated monthly impressions
+   * (followers * 1.5 + tweets * 25). Result is stored in estimated_revenue;
+   * UI must indicate this is not revenue provided by X.
+   */
+  private estimateTwitterRevenue(followersCount: number, tweetCount: number): number {
+    const estimatedMonthlyImpressions = followersCount * 1.5 + Math.min(tweetCount, 10000) * 25;
+    const cpm = 1.5; // $ per 1000 impressions (conservative)
+    return Math.round((estimatedMonthlyImpressions / 1000) * cpm);
   }
 
   async refreshTwitterStats(userId: string): Promise<void> {
@@ -284,6 +374,9 @@ export class SocialStatsService {
     const followersCount = metrics.followers_count ?? 0;
     const tweetCount = metrics.tweet_count ?? 0;
 
+    // X does not provide revenue via API. Store our own estimate in estimated_revenue.
+    const estimatedRevenue = this.estimateTwitterRevenue(followersCount, tweetCount);
+
     const now = new Date().toISOString();
     const row = {
       connection_id: connection.id,
@@ -291,7 +384,7 @@ export class SocialStatsService {
       total_views: 0,
       total_watch_hours: 0,
       total_videos: tweetCount,
-      estimated_revenue: 0,
+      estimated_revenue: estimatedRevenue,
       ad_revenue: 0,
       likes_count: 0,
       comments_count: 0,

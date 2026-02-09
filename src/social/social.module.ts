@@ -11,4 +11,4 @@ import { SupabaseModule } from '../supabase/supabase.module';
   controllers: [SocialAuthController, SocialCallbackController],
   providers: [SocialStatsService, TwitterOAuthStateService],
 })
-export class SocialModule {}
+export class SocialModule { }

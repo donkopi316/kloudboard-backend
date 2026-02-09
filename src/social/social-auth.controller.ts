@@ -11,7 +11,12 @@ const VALID_PLATFORMS = ['youtube', 'instagram', 'tiktok', 'facebook', 'twitter'
 const OAUTH_CONFIGS: Record<string, { authUrl: string; scopes: string[]; clientIdEnv: string }> = {
   youtube: {
     authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
-    scopes: ['https://www.googleapis.com/auth/youtube.upload', 'https://www.googleapis.com/auth/youtube.readonly', 'https://www.googleapis.com/auth/youtube'],
+    scopes: [
+      'https://www.googleapis.com/auth/youtube.upload',
+      'https://www.googleapis.com/auth/youtube.readonly',
+      'https://www.googleapis.com/auth/youtube',
+      'https://www.googleapis.com/auth/yt-analytics-monetary.readonly',
+    ],
     clientIdEnv: 'GOOGLE_CLIENT_ID',
   },
   google: {
