@@ -34,6 +34,7 @@ export class DriveController {
     @Query('starred') starredParam: string | undefined,
     @Query('shared') sharedParam: string | undefined,
     @Query('trashed') trashedParam: string | undefined,
+    @Query('all_files') allFilesParam: string | undefined,
     @Request() req: any,
   ) {
     try {
@@ -49,7 +50,8 @@ export class DriveController {
       const starredOnly = starredParam === 'true';
       const sharedOnly = sharedParam === 'true';
       const trashedOnly = trashedParam === 'true';
-      return await this.driveService.getFiles(projectId, req.user.userId, accessToken, parentId, searchQuery, starredOnly, sharedOnly, trashedOnly);
+      const allFilesOnly = allFilesParam === 'true';
+      return await this.driveService.getFiles(projectId, req.user.userId, accessToken, parentId, searchQuery, starredOnly, sharedOnly, trashedOnly, allFilesOnly);
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
       const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;

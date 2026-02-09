@@ -33,6 +33,7 @@ export class DriveService {
     starredOnly?: boolean,
     sharedOnly?: boolean,
     trashedOnly?: boolean,
+    allFilesOnly?: boolean,
   ) {
     try {
       const supabase = accessToken
@@ -84,6 +85,8 @@ export class DriveService {
 
       if (trashedOnly) {
         query = query.eq('trashed', true);
+      } else if (allFilesOnly) {
+        query = query.eq('type', 'file').eq('trashed', false);
       } else if (starredOnly) {
         query = query.eq('starred', true).eq('type', 'file').eq('trashed', false);
       } else if (searchQuery) {
