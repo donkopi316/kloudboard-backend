@@ -667,7 +667,7 @@ export class DriveService {
   async updateFile(
     projectId: string,
     fileId: string,
-    body: { name?: string; starred?: boolean; document_content?: any },
+    body: { name?: string; starred?: boolean; document_content?: any; parent_id?: string | null },
     userId: string,
     accessToken?: string,
   ) {
@@ -684,6 +684,9 @@ export class DriveService {
     }
     if (body.document_content !== undefined) {
       updateData.document_content = body.document_content;
+    }
+    if (body.parent_id !== undefined) {
+      updateData.parent_id = body.parent_id;
     }
     updateData.updated_at = new Date().toISOString();
 

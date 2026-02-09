@@ -148,7 +148,7 @@ export class DriveController {
   async updateFile(
     @Param('projectId') projectId: string,
     @Param('fileId') fileId: string,
-    @Body() body: { name?: string; starred?: boolean; document_content?: any },
+    @Body() body: { name?: string; starred?: boolean; document_content?: any; parent_id?: string | null },
     @Request() req: any,
   ) {
     try {
