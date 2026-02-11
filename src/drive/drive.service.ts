@@ -195,19 +195,17 @@ export class DriveService {
     userId: string,
     accessToken?: string,
   ) {
-    const authClient = accessToken
-      ? await this.supabase.getAuthenticatedClient(accessToken)
-      : this.supabase.getClient();
-
+    // Use service client so RLS does not block valid project members (e.g. invited users).
+    const serviceClient = this.supabase.getServiceClient();
     const [{ data: membership }, { data: project, error: projectError }] =
       await Promise.all([
-        authClient
+        serviceClient
           .from('project_members')
           .select('id')
           .eq('project_id', projectId)
           .eq('user_id', userId)
           .maybeSingle(),
-        authClient.from('projects').select('user_id').eq('id', projectId).single(),
+        serviceClient.from('projects').select('user_id').eq('id', projectId).single(),
       ]);
 
     if (projectError || !project) {
@@ -220,7 +218,6 @@ export class DriveService {
       throw new BadRequestException('Not a project member');
     }
 
-    const serviceClient = this.supabase.getServiceClient();
     const { data: folders, error } = await serviceClient
       .from('drive_files')
       .select('id, name, parent_id')
@@ -281,19 +278,17 @@ export class DriveService {
     }
     const key = pathParts.slice(1).join('/');
 
-    const authClient = accessToken
-      ? await this.supabase.getAuthenticatedClient(accessToken)
-      : this.supabase.getClient();
-
+    // Use service client so RLS does not block valid project members (e.g. invited users).
+    const serviceClient = this.supabase.getServiceClient();
     const [{ data: membership }, { data: project, error: projectError }] =
       await Promise.all([
-        authClient
+        serviceClient
           .from('project_members')
           .select('id')
           .eq('project_id', projectId)
           .eq('user_id', userId)
           .maybeSingle(),
-        authClient.from('projects').select('user_id').eq('id', projectId).single(),
+        serviceClient.from('projects').select('user_id').eq('id', projectId).single(),
       ]);
 
     if (projectError || !project) {
@@ -316,7 +311,6 @@ export class DriveService {
       (body.mimeType && typeof body.mimeType === 'string' ? body.mimeType : null) ||
       'application/octet-stream';
 
-    const serviceClient = this.supabase.getServiceClient();
     const { data: storageData } = await serviceClient
       .from('drive_files')
       .select('size')
@@ -428,19 +422,17 @@ export class DriveService {
     }
 
     try {
-      const authClient = accessToken
-        ? await this.supabase.getAuthenticatedClient(accessToken)
-        : this.supabase.getClient();
-
+      // Use service client so RLS does not block valid project members (e.g. invited users).
+      const serviceClient = this.supabase.getServiceClient();
       const [{ data: membership }, { data: project, error: projectError }] =
         await Promise.all([
-          authClient
+          serviceClient
             .from('project_members')
             .select('id')
             .eq('project_id', projectId)
             .eq('user_id', userId)
             .maybeSingle(),
-          authClient.from('projects').select('user_id').eq('id', projectId).single(),
+          serviceClient.from('projects').select('user_id').eq('id', projectId).single(),
         ]);
 
       if (projectError || !project) {
@@ -452,8 +444,6 @@ export class DriveService {
       if (!isOwner && !isMember) {
         return { error: 'Not a project member' };
       }
-
-      const serviceClient = this.supabase.getServiceClient();
 
       const { data, error } = await serviceClient
         .from('drive_files')
@@ -494,19 +484,17 @@ export class DriveService {
         : null;
 
     try {
-      const authClient = accessToken
-        ? await this.supabase.getAuthenticatedClient(accessToken)
-        : this.supabase.getClient();
-
+      // Use service client so RLS does not block valid project members (e.g. invited users).
+      const serviceClient = this.supabase.getServiceClient();
       const [{ data: membership }, { data: project, error: projectError }] =
         await Promise.all([
-          authClient
+          serviceClient
             .from('project_members')
             .select('id')
             .eq('project_id', projectId)
             .eq('user_id', userId)
             .maybeSingle(),
-          authClient.from('projects').select('user_id').eq('id', projectId).single(),
+          serviceClient.from('projects').select('user_id').eq('id', projectId).single(),
         ]);
 
       if (projectError || !project) {
@@ -518,8 +506,6 @@ export class DriveService {
       if (!isOwner && !isMember) {
         throw new BadRequestException('Not a project member');
       }
-
-      const serviceClient = this.supabase.getServiceClient();
 
       const { data, error } = await serviceClient
         .from('drive_files')
@@ -575,19 +561,17 @@ export class DriveService {
       throw new BadRequestException('File too large. Maximum size is 100MB.');
     }
 
-    const authClient = accessToken
-      ? await this.supabase.getAuthenticatedClient(accessToken)
-      : this.supabase.getClient();
-
+    // Use service client so RLS does not block valid project members (e.g. invited users).
+    const serviceClient = this.supabase.getServiceClient();
     const [{ data: membership }, { data: project, error: projectError }] =
       await Promise.all([
-        authClient
+        serviceClient
           .from('project_members')
           .select('id')
           .eq('project_id', projectId)
           .eq('user_id', userId)
           .maybeSingle(),
-        authClient.from('projects').select('user_id').eq('id', projectId).single(),
+        serviceClient.from('projects').select('user_id').eq('id', projectId).single(),
       ]);
 
     if (projectError || !project) {
@@ -599,8 +583,6 @@ export class DriveService {
     if (!isOwner && !isMember) {
       throw new BadRequestException('Not a project member');
     }
-
-    const serviceClient = this.supabase.getServiceClient();
 
     const { data: storageData } = await serviceClient
       .from('drive_files')
@@ -751,20 +733,18 @@ export class DriveService {
     userId: string,
     accessToken?: string,
   ) {
-    const authClient = accessToken
-      ? await this.supabase.getAuthenticatedClient(accessToken)
-      : this.supabase.getClient();
-
+    // Use service client so RLS does not block valid project members (e.g. invited users).
+    const serviceClient = this.supabase.getServiceClient();
     const [{ data: membership }, { data: project, error: projectError }, { data: folder, error: folderError }] =
       await Promise.all([
-        authClient
+        serviceClient
           .from('project_members')
           .select('id')
           .eq('project_id', projectId)
           .eq('user_id', userId)
           .maybeSingle(),
-        authClient.from('projects').select('user_id').eq('id', projectId).single(),
-        authClient
+        serviceClient.from('projects').select('user_id').eq('id', projectId).single(),
+        serviceClient
           .from('drive_files')
           .select('id')
           .eq('id', folderId)
@@ -786,7 +766,6 @@ export class DriveService {
       throw new BadRequestException('Not a project member');
     }
 
-    const serviceClient = this.supabase.getServiceClient();
     const { data: rows, error } = await serviceClient
       .from('drive_folder_permissions')
       .select('*')
@@ -833,20 +812,18 @@ export class DriveService {
     body: { user_id?: string | null; permission_level: string; inherit_to_children?: boolean },
     accessToken?: string,
   ) {
-    const authClient = accessToken
-      ? await this.supabase.getAuthenticatedClient(accessToken)
-      : this.supabase.getClient();
-
+    // Use service client so RLS does not block valid project members (e.g. invited users).
+    const serviceClient = this.supabase.getServiceClient();
     const [{ data: membership }, { data: project, error: projectError }, { data: folder, error: folderError }] =
       await Promise.all([
-        authClient
+        serviceClient
           .from('project_members')
           .select('id, role')
           .eq('project_id', projectId)
           .eq('user_id', userId)
           .maybeSingle(),
-        authClient.from('projects').select('user_id').eq('id', projectId).single(),
-        authClient
+        serviceClient.from('projects').select('user_id').eq('id', projectId).single(),
+        serviceClient
           .from('drive_files')
           .select('id')
           .eq('id', folderId)
@@ -876,8 +853,6 @@ export class DriveService {
 
     const targetUserId = body.user_id === '' || body.user_id === undefined ? null : body.user_id;
     const inheritToChildren = body.inherit_to_children ?? true;
-
-    const serviceClient = this.supabase.getServiceClient();
 
     const { data: existing } = await serviceClient
       .from('drive_folder_permissions')
@@ -922,19 +897,17 @@ export class DriveService {
     userId: string,
     accessToken?: string,
   ) {
-    const authClient = accessToken
-      ? await this.supabase.getAuthenticatedClient(accessToken)
-      : this.supabase.getClient();
-
+    // Use service client so RLS does not block valid project members (e.g. invited users).
+    const serviceClient = this.supabase.getServiceClient();
     const [{ data: membership }, { data: project, error: projectError }] =
       await Promise.all([
-        authClient
+        serviceClient
           .from('project_members')
           .select('id, role')
           .eq('project_id', projectId)
           .eq('user_id', userId)
           .maybeSingle(),
-        authClient.from('projects').select('user_id').eq('id', projectId).single(),
+        serviceClient.from('projects').select('user_id').eq('id', projectId).single(),
       ]);
 
     if (projectError || !project) {
@@ -947,7 +920,6 @@ export class DriveService {
       throw new BadRequestException('Only project admins can manage folder permissions');
     }
 
-    const serviceClient = this.supabase.getServiceClient();
     const { error } = await serviceClient
       .from('drive_folder_permissions')
       .delete()

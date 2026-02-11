@@ -199,7 +199,7 @@ export class ProjectsService {
     if (!isOwner) {
       const { data: member, error: memberError } = await supabase
         .from('project_members')
-        .select('role')
+        .select('role, role_tier')
         .eq('project_id', projectId)
         .eq('user_id', userId)
         .single();
@@ -209,7 +209,9 @@ export class ProjectsService {
       }
 
       const role = (member.role || '').toString().toLowerCase();
-      if (role !== 'admin' && role !== 'owner') {
+      const roleTier = (member.role_tier || '').toString().toLowerCase();
+      const canInvite = role === 'admin' || role === 'owner' || roleTier === 'admin';
+      if (!canInvite) {
         throw new ForbiddenException(
           'Only project admins can invite team members',
         );
@@ -337,19 +339,13 @@ export class ProjectsService {
 
     const { data: invitation, error: invitationError } = await supabase
       .from('project_invitations')
-      .select('id, project_id, status')
+      .select('id, project_id')
       .eq('id', invitationId)
       .eq('project_id', projectId)
       .single();
 
     if (invitationError || !invitation) {
       throw new NotFoundException('Invitation not found');
-    }
-
-    if (invitation.status !== 'pending') {
-      throw new BadRequestException(
-        'Invitation has already been processed and cannot be cancelled',
-      );
     }
 
     const { error } = await supabase
@@ -412,13 +408,86 @@ export class ProjectsService {
     return { success: true, data: data?.[0] };
   }
 
+  async updateMember(
+    projectId: string,
+    userId: string,
+    memberId: string,
+    body: { role_tier?: string; permissions?: Record<string, unknown> },
+    accessToken?: string,
+  ) {
+    const service = this.supabaseService.getServiceClient();
+
+    const { data: project, error: projectError } = await service
+      .from('projects')
+      .select('user_id')
+      .eq('id', projectId)
+      .single();
+
+    if (projectError || !project) {
+      throw new NotFoundException('Project not found');
+    }
+
+    const isOwner = project.user_id === userId;
+    if (!isOwner) {
+      const { data: admin, error: adminError } = await service
+        .from('project_members')
+        .select('role, role_tier')
+        .eq('project_id', projectId)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (adminError || !admin) {
+        throw new ForbiddenException('You do not have access to this project');
+      }
+
+      const role = (admin.role || '').toString().toLowerCase();
+      const roleTierAdmin = (admin.role_tier || '').toString().toLowerCase() === 'admin';
+      const canUpdate = role === 'admin' || role === 'owner' || roleTierAdmin;
+      if (!canUpdate) {
+        throw new ForbiddenException(
+          'Only project admins can update member roles',
+        );
+      }
+    }
+
+    const roleMapping: Record<string, string> = {
+      admin: 'Team Member',
+      freelancer: 'Freelancer',
+      guest: 'Guest',
+    };
+    const tier = (body.role_tier || '').toString().toLowerCase();
+    const roleTier = ['admin', 'freelancer', 'guest'].includes(tier) ? tier : 'freelancer';
+    const role = roleMapping[roleTier] ?? roleMapping.freelancer;
+
+    const updatePayload: Record<string, unknown> = {
+      role_tier: roleTier,
+      role,
+      ...(body.permissions !== undefined && { permissions: body.permissions }),
+    };
+
+    const { data, error } = await service
+      .from('project_members')
+      .update(updatePayload)
+      .eq('id', memberId)
+      .eq('project_id', projectId)
+      .select();
+
+    if (error) {
+      throw new Error(`Failed to update member: ${error.message}`);
+    }
+
+    if (!data || data.length === 0) {
+      throw new NotFoundException('Team member not found');
+    }
+
+    return { success: true, data: data?.[0] };
+  }
 
   async getVideos(projectId: string, userId: string, accessToken?: string) {
-    const supabase = accessToken
-      ? await this.supabaseService.getAuthenticatedClient(accessToken)
-      : this.supabaseService.getClient();
+    await this.ensureProjectAccess(projectId, userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
 
-    const { data: videos, error } = await supabase
+    const { data: videos, error } = await service
       .from('videos')
       .select('*')
       .eq('project_id', projectId)
@@ -432,7 +501,6 @@ export class ProjectsService {
     if (list.length === 0) return { videos: list };
 
     const videoIds = list.map((v: any) => v.id);
-    const service = this.supabaseService.getServiceClient();
     const { data: assigneesRows } = await service
       .from('video_assignees')
       .select('id, video_id, user_id')

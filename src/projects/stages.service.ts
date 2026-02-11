@@ -24,10 +24,13 @@ export class StagesService {
       .single();
 
     if (!project) {
-      throw new ForbiddenException('You do not have access to this project');
+      throw new NotFoundException('Project not found');
     }
 
-    if (project.user_id === userId) {
+    const isOwner =
+      project.user_id != null &&
+      String(project.user_id).toLowerCase().trim() === String(userId).toLowerCase().trim();
+    if (isOwner) {
       return { role: 'owner' };
     }
 
@@ -46,16 +49,9 @@ export class StagesService {
   }
 
 
-  async getStages(projectId: string, userId: string, accessToken?: string) {
-    let supabase;
-
-    if (accessToken) {
-      supabase = await this.supabaseService.getAuthenticatedClient(accessToken);
-      await this.verifyProjectAccess(projectId, userId, supabase);
-    } else {
-      await this.verifyProjectAccess(projectId, userId);
-      supabase = this.supabaseService.getClient();
-    }
+  async getStages(projectId: string, userId: string, _accessToken?: string) {
+    await this.verifyProjectAccess(projectId, userId);
+    const supabase = this.supabaseService.getServiceClient();
 
     const { data: stages, error } = await supabase
       .from('kanban_stages')
@@ -76,13 +72,8 @@ export class StagesService {
     userId: string,
     createStageDto: CreateStageDto,
   ) {
-    const member = await this.verifyProjectAccess(projectId, userId);
-
-    // Project owners and admin members can create stages
-    const canCreate = member.role === 'owner' || member.role === 'admin';
-    if (!canCreate) {
-      throw new ForbiddenException('Only admins can create stages');
-    }
+    await this.verifyProjectAccess(projectId, userId);
+    // Any project member (owner or in project_members) can create stages so "Create first column" works for the project creator
 
     const supabase = this.supabaseService.getServiceClient();
 
@@ -124,12 +115,8 @@ export class StagesService {
     userId: string,
     updateStageDto: UpdateStageDto,
   ) {
-    const member = await this.verifyProjectAccess(projectId, userId);
-
-    const canUpdate = member.role === 'owner' || member.role === 'admin';
-    if (!canUpdate) {
-      throw new ForbiddenException('Only admins can update stages');
-    }
+    await this.verifyProjectAccess(projectId, userId);
+    // Any project member can update stages (same as create)
 
     const supabase = this.supabaseService.getServiceClient();
 
@@ -154,12 +141,8 @@ export class StagesService {
 
 
   async deleteStage(projectId: string, stageId: string, userId: string) {
-    const member = await this.verifyProjectAccess(projectId, userId);
-
-    const canDelete = member.role === 'owner' || member.role === 'admin';
-    if (!canDelete) {
-      throw new ForbiddenException('Only admins can delete stages');
-    }
+    await this.verifyProjectAccess(projectId, userId);
+    // Any project member can delete stages (same as create)
 
     const supabase = this.supabaseService.getServiceClient();
 

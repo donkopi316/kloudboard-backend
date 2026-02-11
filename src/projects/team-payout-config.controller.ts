@@ -16,7 +16,7 @@ import { extractAccessToken } from '../common/utils/request.util';
 @Controller('api/projects/:projectId/team/:memberId/payout-config')
 @UseGuards(SupabaseAuthGuard)
 export class TeamPayoutConfigController {
-  constructor(private readonly supabaseService: SupabaseService) {}
+  constructor(private readonly supabaseService: SupabaseService) { }
 
   private async ensureProjectAccess(projectId: string, userId: string, _accessToken?: string) {
     const service = this.supabaseService.getServiceClient();
@@ -67,10 +67,16 @@ export class TeamPayoutConfigController {
       .eq('project_id', projectId)
       .eq('member_id', memberId)
       .maybeSingle();
+    const payload = {
+      config: body.config ?? null,
+      configs: body.configs ?? null,
+      updated_at: new Date().toISOString(),
+    };
+
     if (existing) {
       const { data: config, error } = await service
         .from('payout_config')
-        .update(body)
+        .update(payload)
         .eq('id', existing.id)
         .select()
         .single();
@@ -79,7 +85,12 @@ export class TeamPayoutConfigController {
     }
     const { data: config, error } = await service
       .from('payout_config')
-      .insert({ project_id: projectId, member_id: memberId, ...body })
+      .insert({
+        project_id: projectId,
+        member_id: memberId,
+        config: payload.config,
+        configs: payload.configs,
+      })
       .select()
       .single();
     if (error) throw new HttpException(error.message || 'Failed to create config', HttpStatus.INTERNAL_SERVER_ERROR);

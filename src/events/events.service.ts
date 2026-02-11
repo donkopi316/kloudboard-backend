@@ -11,6 +11,29 @@ import { UpdateEventDto } from './dto/update-event.dto';
 export class EventsService {
   constructor(private supabaseService: SupabaseService) { }
 
+  /** Returns true if user is owner or has the given permission in project_members.permissions. */
+  private async hasCalendarPermission(
+    projectId: string,
+    userId: string,
+    permission: 'calendar_create_events' | 'calendar_edit_events' | 'calendar_delete_events',
+  ): Promise<boolean> {
+    const admin = this.supabaseService.getServiceClient();
+    const { data: project } = await admin
+      .from('projects')
+      .select('user_id')
+      .eq('id', projectId)
+      .maybeSingle();
+    if (!project) return false;
+    if (project.user_id === userId) return true;
+    const { data: member } = await admin
+      .from('project_members')
+      .select('permissions')
+      .eq('project_id', projectId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    const perms = member?.permissions as Record<string, boolean> | null;
+    return perms?.[permission] === true;
+  }
 
   async getEvents(projectId: string, userId: string, accessToken?: string) {
     try {
@@ -41,11 +64,9 @@ export class EventsService {
     createEventDto: CreateEventDto,
     accessToken?: string,
   ) {
-    const supabase = accessToken
-      ? await this.supabaseService.getAuthenticatedClient(accessToken)
-      : this.supabaseService.getClient();
-
-    const { data: project, error: projectError } = await supabase
+    // Use service role for access check so RLS does not block valid members
+    const admin = this.supabaseService.getServiceClient();
+    const { data: project, error: projectError } = await admin
       .from('projects')
       .select('user_id')
       .eq('id', projectId)
@@ -58,9 +79,9 @@ export class EventsService {
     const isOwner = project.user_id === userId;
 
     if (!isOwner) {
-      const { data: member, error: memberError } = await supabase
+      const { data: member, error: memberError } = await admin
         .from('project_members')
-        .select('role')
+        .select('role, permissions')
         .eq('project_id', projectId)
         .eq('user_id', userId)
         .maybeSingle();
@@ -68,7 +89,15 @@ export class EventsService {
       if (memberError || !member) {
         throw new ForbiddenException('You do not have access to this project');
       }
+      const perms = (member as { permissions?: Record<string, boolean> }).permissions;
+      if (perms?.calendar_create_events !== true) {
+        throw new ForbiddenException('You do not have permission to create calendar events');
+      }
     }
+
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
 
     const eventData: any = {
       project_id: projectId,
@@ -114,7 +143,7 @@ export class EventsService {
 
     const { data: event, error: eventError } = await supabase
       .from('calendar_events')
-      .select('user_id')
+      .select('user_id, project_id')
       .eq('id', eventId)
       .maybeSingle();
 
@@ -124,6 +153,11 @@ export class EventsService {
 
     if (event.user_id !== userId) {
       throw new ForbiddenException('You can only update your own events');
+    }
+
+    const projectId = (event as { project_id?: string }).project_id;
+    if (projectId && !(await this.hasCalendarPermission(projectId, userId, 'calendar_edit_events'))) {
+      throw new ForbiddenException('You do not have permission to edit calendar events');
     }
 
     const updateData: any = {
@@ -159,7 +193,7 @@ export class EventsService {
 
     const { data: event, error: eventError } = await supabase
       .from('calendar_events')
-      .select('user_id')
+      .select('user_id, project_id')
       .eq('id', eventId)
       .maybeSingle();
 
@@ -169,6 +203,11 @@ export class EventsService {
 
     if (event.user_id !== userId) {
       throw new ForbiddenException('You can only delete your own events');
+    }
+
+    const projectId = (event as { project_id?: string }).project_id;
+    if (projectId && !(await this.hasCalendarPermission(projectId, userId, 'calendar_delete_events'))) {
+      throw new ForbiddenException('You do not have permission to delete calendar events');
     }
 
     const { error } = await supabase

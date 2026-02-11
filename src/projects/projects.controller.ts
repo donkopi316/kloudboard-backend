@@ -2,6 +2,7 @@ import {
   Controller,
   Get,
   Put,
+  Patch,
   Post,
   Delete,
   Body,
@@ -313,6 +314,37 @@ export class ProjectsController {
       }
 
       return { members: [], invitations: [] };
+    }
+  }
+
+  @Patch(':projectId/team/:memberId')
+  async updateMember(
+    @Param('projectId') projectId: string,
+    @Param('memberId') memberId: string,
+    @Request() req: any,
+    @Body() body: { role_tier?: string; permissions?: Record<string, unknown> },
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.projectsService.updateMember(
+        projectId,
+        req.user.userId,
+        memberId,
+        body,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not have access') || message.includes('admin')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      throw new HttpException(
+        message || 'Failed to update member',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
     }
   }
 

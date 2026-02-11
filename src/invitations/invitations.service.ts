@@ -79,14 +79,23 @@ export class InvitationsService {
     }
 
     if (!existingMember) {
+      const memberPayload: Record<string, unknown> = {
+        project_id: invitation.project_id,
+        user_id: userId,
+        role: invitation.role || 'member',
+        created_at: new Date().toISOString(),
+      };
+      if (invitation.role_tier != null) {
+        memberPayload.role_tier = invitation.role_tier;
+      }
+      const invitePerms = invitation.permissions ?? invitation.custom_permissions;
+      if (invitePerms != null && typeof invitePerms === 'object' && Object.keys(invitePerms).length > 0) {
+        memberPayload.permissions = invitePerms;
+      }
+
       const { error: teamError } = await supabase
         .from('project_members')
-        .insert({
-          project_id: invitation.project_id,
-          user_id: userId,
-          role: invitation.role || 'member',
-          created_at: new Date().toISOString(),
-        });
+        .insert(memberPayload);
 
       if (teamError) {
         throw new Error(`Failed to add team member: ${teamError.message}`);
