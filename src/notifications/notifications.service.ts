@@ -225,56 +225,75 @@ export class NotificationsService {
     bypassRLS: boolean = false,
     accessToken?: string | null,
   ) {
-    try {
-      // Prefer service role so the update runs regardless of RLS; fall back to user token if no service key.
-      let supabase: Awaited<ReturnType<SupabaseService['getAuthenticatedClient']>> | ReturnType<SupabaseService['getClientWithRLS']>;
-      try {
-        supabase = this.supabaseService.getClientWithRLS(true);
-      } catch {
-        supabase = accessToken
-          ? await this.supabaseService.getAuthenticatedClient(accessToken)
-          : this.supabaseService.getClientWithRLS(bypassRLS);
-      }
+    // Build update payload; ensure audio_volume is a number (0–1) so Postgres numeric column accepts it
+    const updateData: Record<string, unknown> = {
+      ...updatePreferencesDto,
+      updated_at: new Date().toISOString(),
+    };
+    if (updatePreferencesDto.audio_volume !== undefined) {
+      const v = Number(updatePreferencesDto.audio_volume);
+      updateData.audio_volume = Number.isFinite(v) && !isNaN(v)
+        ? Math.min(1, Math.max(0, v))
+        : updatePreferencesDto.audio_volume;
+    }
 
-      // Build update payload; ensure audio_volume is a number (0–1) so Postgres numeric column accepts it
-      const updateData: Record<string, unknown> = {
-        ...updatePreferencesDto,
-        updated_at: new Date().toISOString(),
-      };
-      if (updatePreferencesDto.audio_volume !== undefined) {
-        const v = Number(updatePreferencesDto.audio_volume);
-        updateData.audio_volume = Number.isFinite(v) && !isNaN(v)
-          ? Math.min(1, Math.max(0, v))
-          : updatePreferencesDto.audio_volume;
-      }
+    // Upsert: insert if no row exists, otherwise update (handles new users)
+    const upsertPayload = { user_id: userId, ...updateData };
 
-      console.log('updateData :>> ', updateData);
-
-      const { data, error } = await supabase
+    const attemptUpsert = async (
+      client: Awaited<ReturnType<SupabaseService['getAuthenticatedClient']>> | ReturnType<SupabaseService['getClientWithRLS']>,
+    ) => {
+      return client
         .from('notification_preferences')
-        .update(updateData)
-        .eq('user_id', userId)
+        .upsert(upsertPayload, { onConflict: 'user_id' })
         .select();
+    };
 
-      console.log('error :>> ', error);
+    let usedServiceClient = false;
+    let serviceClientError: unknown = null;
 
+    try {
+      const serviceClient = this.supabaseService.getClientWithRLS(true);
+      usedServiceClient = true;
+      const { data, error } = await attemptUpsert(serviceClient);
+      if (!error) {
+        const prefs = data?.[0];
+        return { success: true, preferences: prefs, data: prefs };
+      }
+
+      serviceClientError = error;
+      if (!this.isTableMissingError(error)) {
+        throw new Error(`Failed to update preferences: ${error.message}`);
+      }
+      console.warn(
+        '[Notifications] Service client update failed (will retry with user-scoped client):',
+        error.message || error,
+      );
+    } catch (error: any) {
+      serviceClientError = error;
+      if (usedServiceClient && !this.isTableMissingError(error)) {
+        throw error;
+      }
+    }
+
+    // Fallback to authenticated client (or anon with RLS) if service client is unavailable or misconfigured.
+    try {
+      const fallbackClient = accessToken
+        ? await this.supabaseService.getAuthenticatedClient(accessToken)
+        : this.supabaseService.getClientWithRLS(bypassRLS);
+
+      const { data, error } = await attemptUpsert(fallbackClient);
       if (error) {
-        if (this.isTableMissingError(error)) {
-          console.warn(
-            '[Notifications] notification_preferences table missing. Run migration: supabase/migrations/create_notification_preferences.sql',
-          );
-          return { success: true, data: { user_id: userId, ...updatePreferencesDto } };
-        }
         throw new Error(`Failed to update preferences: ${error.message}`);
       }
 
-      return { success: true, data: data?.[0] };
-    } catch (error) {
-      if (this.isTableMissingError(error)) {
+      const prefs = data?.[0];
+      return { success: true, preferences: prefs, data: prefs };
+    } catch (error: any) {
+      if (this.isTableMissingError(error) || this.isTableMissingError(serviceClientError)) {
         console.warn(
           '[Notifications] notification_preferences table missing. Run migration: supabase/migrations/create_notification_preferences.sql',
         );
-        return { success: true, data: { user_id: userId, ...updatePreferencesDto } };
       }
       throw error;
     }
