@@ -16,4 +16,8 @@ export class UpdateProjectDto {
   @IsOptional()
   @IsString()
   icon?: string;
+
+  @IsOptional()
+  @IsString()
+  logo_url?: string | null;
 }

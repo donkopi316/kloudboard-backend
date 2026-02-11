@@ -82,21 +82,34 @@ export class ProjectsService {
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
 
-    const { data: member, error: memberError } = await supabase
-      .from('project_members')
-      .select('role')
-      .eq('project_id', projectId)
-      .eq('user_id', userId)
+    const { data: project, error: projectError } = await supabase
+      .from('projects')
+      .select('user_id')
+      .eq('id', projectId)
       .single();
 
-    if (memberError || !member) {
-      throw new ForbiddenException('You do not have access to this project');
+    if (projectError || !project) {
+      throw new NotFoundException('Project not found');
     }
 
-    if (member.role !== 'admin' && member.role !== 'owner') {
-      throw new ForbiddenException(
-        'Only project admins can update project details',
-      );
+    const isProjectOwner = project.user_id === userId;
+    if (!isProjectOwner) {
+      const { data: member, error: memberError } = await supabase
+        .from('project_members')
+        .select('role')
+        .eq('project_id', projectId)
+        .eq('user_id', userId)
+        .single();
+
+      if (memberError || !member) {
+        throw new ForbiddenException('You do not have access to this project');
+      }
+
+      if (member.role !== 'admin' && member.role !== 'owner') {
+        throw new ForbiddenException(
+          'Only project admins can update project details',
+        );
+      }
     }
 
     const { data, error } = await supabase
