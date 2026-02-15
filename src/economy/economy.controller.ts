@@ -167,6 +167,28 @@ export class EconomyController {
     }
   }
 
+  @Post('payout-lines')
+  async createPayoutLine(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() body: { freelancer_user_id: string; amount: number; reason?: string },
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+
+      return await this.economyService.createPayoutLine(
+        projectId,
+        req.user.userId,
+        body,
+        accessToken,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to create payout line';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
   @Post('payout-lines/approve')
   async approvePayoutLines(
     @Param('projectId') projectId: string,
@@ -206,6 +228,28 @@ export class EconomyController {
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to deny payout lines';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Post('payout-lines/delete')
+  async deletePayoutLines(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() body: { payout_line_ids: string[] },
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+
+      return await this.economyService.deletePayoutLines(
+        projectId,
+        req.user.userId,
+        body.payout_line_ids,
+        accessToken
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to delete payout lines';
       const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
       throw new HttpException(message, status);
     }

@@ -24,6 +24,8 @@ import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SupabaseService } from '../supabase/supabase.service';
 import { B2Service, B2_BUCKETS } from '../storage/b2.service';
 import { extractAccessToken } from '../common/utils/request.util';
+import { EconomyService } from '../economy/economy.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 const ATTACHMENT_IMAGE_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const ATTACHMENT_IMAGE_CACHE_MAX = 30;
@@ -40,6 +42,8 @@ export class VideosController {
   constructor(
     private readonly supabaseService: SupabaseService,
     private readonly b2Service: B2Service,
+    private readonly economyService: EconomyService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   private async ensureVideoAccess(projectId: string, videoId: string, userId: string, _accessToken?: string) {
@@ -160,6 +164,22 @@ export class VideosController {
       }
       throw new HttpException(error.message || 'Failed to add assignee', HttpStatus.INTERNAL_SERVER_ERROR);
     }
+
+    // Notify the assigned user (fire-and-forget; don't fail the request if notification fails)
+    try {
+      const { data: video } = await service.from('videos').select('title').eq('id', videoId).single();
+      const videoTitle = (video?.title && String(video.title).trim()) || 'a task';
+      await this.notificationsService.createNotification({
+        userId: body.userId,
+        type: 'task_assigned',
+        title: 'Task assigned to you',
+        message: `You were assigned to "${videoTitle}"`,
+        link: `/dashboard/board?video=${videoId}`,
+      });
+    } catch (_) {
+      // ignore
+    }
+
     return { assignee: row };
   }
 
@@ -765,7 +785,18 @@ export class VideosController {
       }
     }
     const { data: video } = await service.from('videos').select('*').eq('id', videoId).single();
-    return { video: video || {} };
+    const contributorsWithAmount = contributors.filter(
+      (c) => c.user_id && typeof c.amount === 'number' && c.amount > 0,
+    );
+    const { payout_lines } = await this.economyService.createPayoutLinesForVideoCompletion(
+      projectId,
+      req.user.userId,
+      videoId,
+      (video as { title?: string } | null)?.title ?? null,
+      contributorsWithAmount.map((c) => ({ user_id: c.user_id!, amount: c.amount! })),
+      accessToken,
+    );
+    return { video: video || {}, payout_lines };
   }
 
   @Get('stage-checklist/:itemId')

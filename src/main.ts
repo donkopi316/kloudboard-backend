@@ -6,7 +6,9 @@ import { SupabaseService } from "./supabase/supabase.service";
 import { JwtExceptionFilter } from "./common/filters/jwt-exception.filter";
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, {
+    rawBody: true, // required for webhook signature verification (e.g. Dots/Svix)
+  });
 
   const supabaseService = app.get(SupabaseService);
 

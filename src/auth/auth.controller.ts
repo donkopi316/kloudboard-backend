@@ -1,4 +1,4 @@
-import { Controller, Post, Body, Get, Req, UseGuards, HttpException, HttpStatus } from '@nestjs/common';
+import { Controller, Post, Body, Get, Patch, Req, UseGuards, HttpException, HttpStatus, BadRequestException } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { SignUpDto } from './dto/sign-up.dto';
 import { SignInDto } from './dto/sign-in.dto';
@@ -48,5 +48,21 @@ export class AuthController {
     }
 
     return this.authService.getMe({ user: req.user, betaData: req.betaData });
+  }
+
+  @Patch('update-profile')
+  @UseGuards(SupabaseAuthGuard)
+  async updateProfile(
+    @Req() req: any,
+    @Body('full_name') fullName: string | undefined,
+  ) {
+    if (!req.user?.userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+    if (typeof fullName !== 'string' || !fullName.trim()) {
+      throw new BadRequestException('full_name is required');
+    }
+    await this.authService.syncFullNameToPayoutLines(req.user.userId, fullName.trim());
+    return { success: true };
   }
 }

@@ -1,12 +1,14 @@
 import { Module } from '@nestjs/common';
 import { EconomyController } from './economy.controller';
+import { EconomyDotsWebhookController } from './economy-dots-webhook.controller';
 import { EconomyService } from './economy.service';
 import { SupabaseModule } from '../supabase/supabase.module';
 import { AuthModule } from '../auth/auth.module';
+import { DotsModule } from '../dots/dots.module';
 
 @Module({
-  imports: [SupabaseModule, AuthModule],
-  controllers: [EconomyController],
+  imports: [SupabaseModule, AuthModule, DotsModule],
+  controllers: [EconomyController, EconomyDotsWebhookController],
   providers: [EconomyService],
   exports: [EconomyService],
 })

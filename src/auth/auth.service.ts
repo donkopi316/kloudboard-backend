@@ -292,4 +292,17 @@ export class AuthService {
       );
     }
   }
+
+  async syncFullNameToPayoutLines(userId: string, fullName: string): Promise<void> {
+    const service = this.supabaseService.getServiceClient();
+
+    const { error: payoutError } = await service
+      .from('payout_lines')
+      .update({ freelancer_name: fullName })
+      .eq('freelancer_user_id', userId);
+
+    if (payoutError) {
+      console.warn('[AUTH SERVICE] Failed to sync full_name to payout_lines:', payoutError.message);
+    }
+  }
 }

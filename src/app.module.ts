@@ -1,5 +1,6 @@
 import { Module } from "@nestjs/common";
 import { ConfigModule } from "@nestjs/config";
+import { ScheduleModule } from "@nestjs/schedule";
 import { TestController } from "./test.controller";
 import { AuthModule } from "./auth/auth.module";
 import { SupabaseModule } from "./supabase/supabase.module";
@@ -18,6 +19,7 @@ import { BetaModule } from "./beta/beta.module";
 import { EmailModule } from "./email/email.module";
 import { MemoryModule } from "./memory/memory.module";
 import { EconomyModule } from "./economy/economy.module";
+import { DotsModule } from "./dots/dots.module";
 import { FeedbackModule } from "./feedback/feedback.module";
 import { WaitlistModule } from "./waitlist/waitlist.module";
 import { OnboardingModule } from "./onboarding/onboarding.module";
@@ -27,6 +29,7 @@ import { ParseTransactionModule } from "./parse-transaction/parse-transaction.mo
 
 @Module({
   imports: [
+    ScheduleModule.forRoot(),
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: [".env.local", ".env"],
@@ -48,6 +51,7 @@ import { ParseTransactionModule } from "./parse-transaction/parse-transaction.mo
     EmailModule,
     MemoryModule,
     EconomyModule,
+    DotsModule,
     FeedbackModule,
     WaitlistModule,
     OnboardingModule,
@@ -57,4 +61,4 @@ import { ParseTransactionModule } from "./parse-transaction/parse-transaction.mo
   ],
   controllers: [TestController],
 })
-export class AppModule {}
+export class AppModule { }

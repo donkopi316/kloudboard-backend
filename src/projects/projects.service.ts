@@ -779,11 +779,14 @@ export class ProjectsService {
 
         members = (membersData || []).map((member: any) => {
           const user = userMap.get(member.user_id);
+          const isProjectOwner = member.user_id === project.user_id;
           return {
             ...member,
             email: user?.email ?? null,
             full_name: user?.full_name ?? null,
             avatar_url: user?.avatar_url ?? null,
+            is_owner: isProjectOwner || !!member.is_owner,
+            role_tier: isProjectOwner ? 'owner' : (member.role_tier ?? 'freelancer'),
           };
         });
 
@@ -798,6 +801,8 @@ export class ProjectsService {
             email: ownerUser?.email ?? null,
             full_name: ownerUser?.full_name ?? null,
             avatar_url: ownerUser?.avatar_url ?? null,
+            is_owner: true,
+            role_tier: 'owner',
           });
         }
       } catch (membersError: any) {

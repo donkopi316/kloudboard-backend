@@ -14,9 +14,11 @@ import { SupabaseModule } from '../supabase/supabase.module';
 import { AuthModule } from '../auth/auth.module';
 import { EmailModule } from '../email/email.module';
 import { StorageModule } from '../storage/storage.module';
+import { EconomyModule } from '../economy/economy.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
-  imports: [SupabaseModule, AuthModule, EmailModule, StorageModule],
+  imports: [SupabaseModule, AuthModule, EmailModule, StorageModule, EconomyModule, NotificationsModule],
   controllers: [
     ProjectsController,
     StagesController,

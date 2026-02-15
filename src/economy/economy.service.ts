@@ -1,9 +1,13 @@
-import { Injectable, NotFoundException, InternalServerErrorException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, InternalServerErrorException, ForbiddenException, BadRequestException } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
+import { DotsService } from '../dots/dots.service';
 
 @Injectable()
 export class EconomyService {
-  constructor(private supabaseService: SupabaseService) { }
+  constructor(
+    private supabaseService: SupabaseService,
+    private dotsService: DotsService,
+  ) { }
 
 
   async getIncome(projectId: string, userId: string, accessToken?: string) {
@@ -275,17 +279,23 @@ export class EconomyService {
 
       await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
 
-      let query = supabase
+      // Run recurring generation and Dots sync in background so response is fast; next request/refetch will see updates
+      this.postGenerateRecurring(projectId, userId, accessToken).catch(() => { });
+      this.syncLinkSentPayoutsFromDots(projectId).catch(() => { });
+
+      // Use service client so RLS on payout_lines does not block reading (access already verified above)
+      const service = this.supabaseService.getServiceClient();
+      let query = service
         .from('payout_lines')
         .select('*')
         .eq('project_id', projectId);
 
       if (status) {
-        const statuses = status.split(',');
-        if (statuses.length === 1) {
-          query = query.eq('status', statuses[0]);
-        } else {
-          query = query.in('status', statuses);
+        const statusList = status.split(',').map((s: string) => s.trim()).filter(Boolean);
+        if (statusList.length === 1) {
+          query = query.eq('status', statusList[0]);
+        } else if (statusList.length > 0) {
+          query = query.in('status', statusList);
         }
       }
 
@@ -301,12 +311,177 @@ export class EconomyService {
         return { payout_lines: [], total: 0 };
       }
 
-      return { payout_lines: payoutLines || [], total: payoutLines?.length || 0 };
+      // Backfill schedule_label and start_date for recurring lines that lack them (e.g. created before we added these fields)
+      const recurringRuleByUserId = await this.getRecurringRuleByFreelancerUserId(projectId);
+      for (const line of payoutLines || []) {
+        const meta = line.metadata as any;
+        if (meta?.payout_type === 'recurring' && line.freelancer_user_id && (!meta.schedule_label || !meta.start_date)) {
+          const rule = recurringRuleByUserId.get(line.freelancer_user_id);
+          if (rule) {
+            const startDateStr = rule.startDate ?? rule.start_date ?? this.toUTCDateString(new Date(line.created_at));
+            line.metadata = {
+              ...meta,
+              schedule_label: meta.schedule_label ?? this.getScheduleLabel(rule),
+              start_date: meta.start_date ?? (typeof startDateStr === 'string' ? startDateStr.slice(0, 10) : this.toUTCDateString(new Date(line.created_at))),
+            };
+          }
+        }
+      }
+
+      return { payout_lines: payoutLines || [], total: payoutLines?.length ?? 0 };
     } catch {
       return { payout_lines: [], total: 0 };
     }
   }
 
+
+  async createPayoutLine(
+    projectId: string,
+    userId: string,
+    body: { freelancer_user_id: string; amount: number; reason?: string },
+    accessToken?: string,
+  ) {
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+
+    await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
+
+    const { freelancer_user_id, amount, reason } = body;
+    if (!freelancer_user_id) {
+      throw new BadRequestException('freelancer_user_id is required');
+    }
+    const amountNum = Number(amount);
+    if (isNaN(amountNum) || amountNum <= 0) {
+      throw new BadRequestException('amount must be a positive number');
+    }
+
+    // Use service client so RLS does not block reading other project members or inserting payout_lines
+    const service = this.supabaseService.getServiceClient();
+
+    const { data: member, error: memberError } = await service
+      .from('project_members')
+      .select('id')
+      .eq('project_id', projectId)
+      .eq('user_id', freelancer_user_id)
+      .maybeSingle();
+
+    if (memberError || !member) {
+      throw new BadRequestException('User is not a member of this project');
+    }
+
+    const { data: user, error: userError } = await service
+      .from('users')
+      .select('email, full_name')
+      .eq('id', freelancer_user_id)
+      .single();
+
+    if (userError || !user) {
+      throw new BadRequestException('User not found');
+    }
+
+    const now = new Date().toISOString();
+    const { data: inserted, error: insertError } = await service
+      .from('payout_lines')
+      .insert({
+        project_id: projectId,
+        video_id: null,
+        contributor_id: null,
+        freelancer_user_id,
+        video_title: reason ?? null,
+        freelancer_email: user.email ?? '',
+        freelancer_name: user.full_name ?? null,
+        amount: amountNum,
+        currency: 'USD',
+        rate_source: 'override',
+        payment_profile_id: null,
+        status: 'pending_approval',
+        needs_rate: false,
+        metadata: { source: 'manual', reason: reason ?? null },
+        created_at: now,
+      })
+      .select('id')
+      .single();
+
+    if (insertError) {
+      throw new InternalServerErrorException(
+        `Failed to create payout line: ${insertError.message}`,
+      );
+    }
+
+    return { id: inserted.id, success: true };
+  }
+
+  /**
+   * Create payout lines for contributors when a video is completed.
+   * Only creates lines for contributors with amount > 0.
+   */
+  async createPayoutLinesForVideoCompletion(
+    projectId: string,
+    userId: string,
+    videoId: string,
+    videoTitle: string | null,
+    contributors: Array<{ user_id: string; amount: number }>,
+    accessToken?: string,
+  ): Promise<{ payout_lines: Array<{ id: string }> }> {
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+
+    await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
+
+    const service = this.supabaseService.getServiceClient();
+    const created: Array<{ id: string }> = [];
+
+    for (const c of contributors) {
+      const amountNum = Number(c.amount);
+      if (!c.user_id || isNaN(amountNum) || amountNum <= 0) continue;
+
+      const { data: member } = await service
+        .from('project_members')
+        .select('id')
+        .eq('project_id', projectId)
+        .eq('user_id', c.user_id)
+        .maybeSingle();
+      if (!member) continue;
+
+      const { data: user, error: userError } = await service
+        .from('users')
+        .select('email, full_name')
+        .eq('id', c.user_id)
+        .single();
+      if (userError || !user) continue;
+
+      const now = new Date().toISOString();
+      const { data: inserted, error: insertError } = await service
+        .from('payout_lines')
+        .insert({
+          project_id: projectId,
+          video_id: videoId,
+          contributor_id: null,
+          freelancer_user_id: c.user_id,
+          video_title: videoTitle ?? null,
+          freelancer_email: user.email ?? '',
+          freelancer_name: user.full_name ?? null,
+          amount: amountNum,
+          currency: 'USD',
+          rate_source: 'override',
+          payment_profile_id: null,
+          status: 'pending_approval',
+          needs_rate: false,
+          metadata: { source: 'video_completion', video_id: videoId },
+          created_at: now,
+        })
+        .select('id')
+        .single();
+
+      if (!insertError && inserted?.id) {
+        created.push({ id: inserted.id });
+      }
+    }
+
+    return { payout_lines: created };
+  }
 
   async approvePayoutLines(
     projectId: string,
@@ -321,9 +496,11 @@ export class EconomyService {
 
       await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
 
-      const { error } = await supabase
+      // Use service client so RLS on payout_lines does not block the update (access already verified)
+      const service = this.supabaseService.getServiceClient();
+      const { error } = await service
         .from('payout_lines')
-        .update({ status: 'approved_unpaid', updated_at: new Date().toISOString() })
+        .update({ status: 'approved_unpaid' })
         .in('id', payoutLineIds)
         .eq('project_id', projectId)
         .eq('status', 'pending_approval');
@@ -351,9 +528,11 @@ export class EconomyService {
 
     await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
 
-    const { error } = await supabase
+    // Use service client so RLS on payout_lines does not block the update (access already verified)
+    const service = this.supabaseService.getServiceClient();
+    const { error } = await service
       .from('payout_lines')
-      .update({ status: 'denied', updated_at: new Date().toISOString() })
+      .update({ status: 'denied' })
       .in('id', payoutLineIds)
       .eq('project_id', projectId)
       .in('status', ['pending_approval', 'approved_unpaid']);
@@ -365,6 +544,35 @@ export class EconomyService {
     return { success: true };
   }
 
+  async deletePayoutLines(
+    projectId: string,
+    userId: string,
+    payoutLineIds: string[],
+    accessToken?: string,
+  ) {
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+
+    await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
+
+    if (!payoutLineIds?.length) {
+      return { success: true };
+    }
+
+    const service = this.supabaseService.getServiceClient();
+    const { error } = await service
+      .from('payout_lines')
+      .delete()
+      .in('id', payoutLineIds)
+      .eq('project_id', projectId);
+
+    if (error) {
+      throw new Error(`Failed to delete payout lines: ${error.message}`);
+    }
+
+    return { success: true };
+  }
 
   async executePayoutLines(
     projectId: string,
@@ -378,20 +586,366 @@ export class EconomyService {
 
     await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
 
-    const { error } = await supabase
+    if (!payoutLineIds?.length) {
+      throw new BadRequestException('No payout lines selected');
+    }
+
+    const service = this.supabaseService.getServiceClient();
+    const { data: lines, error: fetchError } = await service
       .from('payout_lines')
-      .update({ status: 'paid', paid_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+      .select('id, amount, currency, freelancer_email, freelancer_name')
       .in('id', payoutLineIds)
       .eq('project_id', projectId)
       .eq('status', 'approved_unpaid');
 
-    if (error) {
-      throw new Error(`Failed to execute payouts: ${error.message}`);
+    if (fetchError) {
+      throw new InternalServerErrorException(`Failed to load payout lines: ${fetchError.message}`);
+    }
+
+    if (!lines?.length || lines.length !== payoutLineIds.length) {
+      throw new BadRequestException(
+        'One or more payout lines were not found or are not in approved_unpaid status',
+      );
+    }
+
+    const missingEmail = lines.find((l: { freelancer_email?: string | null }) => !l.freelancer_email?.trim());
+    if (missingEmail) {
+      throw new BadRequestException(
+        `Payout line ${missingEmail.id} is missing freelancer email. Add email before paying.`,
+      );
+    }
+
+    const linkResults: { lineId: string; dotsPayoutLinkId: string }[] = [];
+
+    for (const line of lines) {
+      const amountCents = Math.round(Number(line.amount) * 100);
+      if (amountCents <= 0) {
+        throw new BadRequestException(`Payout line ${line.id} has invalid amount`);
+      }
+      const result = await this.dotsService.createPayoutLink({
+        amountCents,
+        currency: line.currency ?? 'USD',
+        recipientEmail: line.freelancer_email.trim(),
+        recipientFirstName: line.freelancer_name ?? undefined,
+        externalId: line.id,
+      });
+      linkResults.push({ lineId: line.id, dotsPayoutLinkId: result.id });
+    }
+
+    // Mark as link_sent (pending claim); only move to paid when Dots webhook reports "claimed"
+    const { error: updateError } = await service
+      .from('payout_lines')
+      .update({ status: 'link_sent' })
+      .in('id', payoutLineIds)
+      .eq('project_id', projectId)
+      .eq('status', 'approved_unpaid');
+
+    if (updateError) {
+      throw new Error(`Failed to mark payouts as link_sent: ${updateError.message}`);
+    }
+
+    for (const { lineId, dotsPayoutLinkId } of linkResults) {
+      const { error: linkUpdateError } = await service
+        .from('payout_lines')
+        .update({ dots_payout_link_id: dotsPayoutLinkId })
+        .eq('id', lineId)
+        .eq('project_id', projectId);
+      if (linkUpdateError) {
+        // Column may not exist if migration not run; non-fatal
+        // eslint-disable-next-line no-console
+        console.warn(`Could not set dots_payout_link_id for ${lineId}:`, linkUpdateError.message);
+      }
     }
 
     return { success: true };
   }
 
+  /**
+   * Sync link_sent payout lines with Dots API. For each row with dots_payout_link_id,
+   * fetch status from Dots; if claimed/completed → paid; if canceled/expired → denied.
+   */
+  async syncLinkSentPayoutsFromDots(projectId: string): Promise<{ synced: number }> {
+    const service = this.supabaseService.getServiceClient();
+    const { data: rows, error } = await service
+      .from('payout_lines')
+      .select('id, dots_payout_link_id')
+      .eq('project_id', projectId)
+      .eq('status', 'link_sent')
+      .not('dots_payout_link_id', 'is', null);
+
+    if (error || !rows?.length) return { synced: 0 };
+
+    const COMPLETED_STATUSES = ['claimed', 'completed'];
+    const CANCELED_STATUSES = ['canceled', 'cancelled', 'expired'];
+    let synced = 0;
+
+    for (const row of rows) {
+      const linkId = (row as { dots_payout_link_id?: string }).dots_payout_link_id;
+      if (!linkId) continue;
+      try {
+        const { status } = await this.dotsService.getPayoutLink(linkId);
+        const statusLower = status?.toLowerCase();
+        if (statusLower && COMPLETED_STATUSES.includes(statusLower)) {
+          const result = await this.markPayoutLinesAsPaidByDotsLinkId(linkId);
+          synced += result.updated;
+        } else if (statusLower && CANCELED_STATUSES.includes(statusLower)) {
+          await this.markPayoutLinesAsDeniedByDotsLinkId(
+            linkId,
+            'Payout link canceled or expired in Dots.',
+          );
+        }
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.warn(`Sync payout link ${linkId} failed:`, e instanceof Error ? e.message : e);
+      }
+    }
+    return { synced };
+  }
+
+  /**
+   * Mark payout lines as paid when Dots reports the payout link was claimed.
+   * Called from Dots webhook (e.g. payout_link.claimed) or manual sync.
+   */
+  async markPayoutLinesAsPaidByDotsLinkId(dotsPayoutLinkId: string): Promise<{ updated: number }> {
+    if (!dotsPayoutLinkId?.trim()) {
+      return { updated: 0 };
+    }
+    const service = this.supabaseService.getServiceClient();
+    const paidAt = new Date().toISOString();
+    const { data, error } = await service
+      .from('payout_lines')
+      .update({ status: 'paid', paid_at: paidAt })
+      .eq('dots_payout_link_id', dotsPayoutLinkId.trim())
+      .eq('status', 'link_sent')
+      .select('id');
+
+    if (error) {
+      throw new InternalServerErrorException(
+        `Failed to mark payouts as paid: ${error.message}`,
+      );
+    }
+    return { updated: data?.length ?? 0 };
+  }
+
+  /**
+   * Mark payout lines as denied when Dots reports the payout link was canceled or expired.
+   * Called from syncLinkSentPayoutsFromDots when Dots status is canceled/expired.
+   */
+  async markPayoutLinesAsDeniedByDotsLinkId(
+    dotsPayoutLinkId: string,
+    reason: string,
+  ): Promise<{ updated: number }> {
+    if (!dotsPayoutLinkId?.trim()) {
+      return { updated: 0 };
+    }
+    const service = this.supabaseService.getServiceClient();
+    const { data, error } = await service
+      .from('payout_lines')
+      .update({ status: 'denied', denial_reason: reason })
+      .eq('dots_payout_link_id', dotsPayoutLinkId.trim())
+      .eq('status', 'link_sent')
+      .select('id');
+
+    if (error) {
+      throw new InternalServerErrorException(
+        `Failed to mark payouts as denied: ${error.message}`,
+      );
+    }
+    return { updated: data?.length ?? 0 };
+  }
+
+  /**
+   * Build human-readable schedule label for a recurring rule (matches frontend getScheduleDescription).
+   */
+  private getScheduleLabel(rule: any): string {
+    const interval = rule.repeatEvery ?? 1;
+    const unit = rule.repeatUnit ?? 'month';
+    const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const ordinal = (n: number) => {
+      const s = ['th', 'st', 'nd', 'rd'];
+      const v = n % 100;
+      return n + (s[(v - 20) % 10] || s[v] || s[0]);
+    };
+    if (unit === 'day') return interval === 1 ? 'Daily' : `Every ${interval} days`;
+    if (unit === 'year') return interval === 1 ? 'Annually' : `Every ${interval} years`;
+    if (unit === 'week' || rule.schedule === 'custom_weekdays' || rule.schedule === 'weekly' || rule.schedule === 'biweekly') {
+      const prefix = interval === 1 ? 'Every week' : interval === 2 ? 'Every 2 weeks' : `Every ${interval} weeks`;
+      return rule.weekdays?.length ? `${prefix} on ${rule.weekdays.map((d: number) => WEEKDAY_LABELS[d]).join(', ')}` : prefix;
+    }
+    if (unit === 'month' || rule.schedule === 'custom_month_days' || rule.schedule === 'monthly' || rule.schedule === 'semi_monthly') {
+      const prefix = interval === 1 ? 'Monthly' : `Every ${interval} months`;
+      if (rule.monthMode === 'nth_weekday' && rule.nthWeekday) {
+        const nthLabels = ['', 'first', 'second', 'third', 'fourth', 'fifth'];
+        const n = rule.nthWeekday.n;
+        const w = rule.nthWeekday.weekday;
+        const nth = nthLabels[n] || ordinal(n);
+        const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+        return `${prefix} on the ${nth} ${days[w]}`;
+      }
+      return rule.monthDays?.length ? `${prefix} on the ${rule.monthDays.map((d: number) => ordinal(d)).join(', ')}` : prefix;
+    }
+    return 'Recurring';
+  }
+
+  /**
+   * Get effective frequency from a payout_config rule (from Team > Payout tab).
+   */
+  private getRecurringFrequency(rule: any): 'weekly' | 'biweekly' | 'monthly' {
+    if (rule.frequency === 'weekly' || rule.frequency === 'biweekly' || rule.frequency === 'monthly') {
+      return rule.frequency;
+    }
+    const schedule = rule.schedule;
+    const repeatUnit = rule.repeatUnit;
+    if (schedule === 'biweekly' || (repeatUnit === 'week' && (rule.repeatEvery === 2))) return 'biweekly';
+    if (schedule === 'monthly' || schedule === 'semi_monthly' || schedule === 'custom_month_days' || repeatUnit === 'month') return 'monthly';
+    return 'weekly';
+  }
+
+  /**
+   * Parse YYYY-MM-DD (or ISO string) to UTC midnight so "2026-02-12" is that calendar day everywhere.
+   */
+  private parseUTCDate(dateStr: string): Date {
+    const s = String(dateStr).trim();
+    const dateOnly = s.slice(0, 10);
+    const parts = dateOnly.split('-').map(Number);
+    if (parts.length >= 3 && !Number.isNaN(parts[0]) && !Number.isNaN(parts[1]) && !Number.isNaN(parts[2])) {
+      return new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0));
+    }
+    return new Date(dateStr);
+  }
+
+  /**
+   * Compute the next payout date for a recurring rule. Uses rule.next_payment_date if set,
+   * otherwise derives from rule.startDate (or rule.start_date) + schedule/weekdays so the first payout can be due today.
+   */
+  private getNextPayoutDateForRule(rule: any): Date {
+    if (rule.next_payment_date) {
+      const d = new Date(rule.next_payment_date);
+      d.setUTCHours(0, 0, 0, 0);
+      return d;
+    }
+    const startRaw = rule.startDate ?? rule.start_date;
+    const start = startRaw ? this.parseUTCDate(startRaw) : new Date();
+    const schedule = rule.schedule;
+    const weekdays = rule.weekdays && rule.weekdays.length ? rule.weekdays : [start.getUTCDay()];
+    if (schedule === 'weekly' || schedule === 'custom_weekdays' || rule.repeatUnit === 'week' || rule.frequency === 'weekly') {
+      let d = new Date(start);
+      while (!weekdays.includes(d.getUTCDay())) {
+        d.setUTCDate(d.getUTCDate() + 1);
+      }
+      d.setUTCHours(0, 0, 0, 0);
+      return d;
+    }
+    if (schedule === 'biweekly') {
+      let d = new Date(start);
+      while (!weekdays.includes(d.getUTCDay())) d.setUTCDate(d.getUTCDate() + 1);
+      d.setUTCHours(0, 0, 0, 0);
+      return d;
+    }
+    const out = new Date(start);
+    out.setUTCHours(0, 0, 0, 0);
+    return out;
+  }
+
+  /** Normalize to start of day for date-only comparison. */
+  private startOfDay(d: Date): Date {
+    const out = new Date(d);
+    out.setHours(0, 0, 0, 0);
+    return out;
+  }
+
+  /** Return YYYY-MM-DD in UTC for reliable date-only comparison across timezones. */
+  private toUTCDateString(d: Date): string {
+    const y = d.getUTCFullYear();
+    const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  /**
+   * Add period length to a payout date (period end for next calculation).
+   */
+  private addPeriodToDate(date: Date, frequency: 'weekly' | 'biweekly' | 'monthly'): Date {
+    const next = new Date(date);
+    switch (frequency) {
+      case 'weekly':
+        next.setDate(next.getDate() + 7);
+        break;
+      case 'biweekly':
+        next.setDate(next.getDate() + 14);
+        break;
+      case 'monthly':
+        next.setMonth(next.getMonth() + 1);
+        break;
+    }
+    return next;
+  }
+
+  /**
+   * Load recurring rules from payout_config (saved by Team Members > Payout tab).
+   * Returns list of { memberId, rule, frequency } for each recurring rule.
+   * Uses service client so we can read configs regardless of RLS.
+   */
+  private async getRecurringRulesFromPayoutConfig(_supabase: any, projectId: string): Promise<Array<{ memberId: string; rule: any; frequency: 'weekly' | 'biweekly' | 'monthly' }>> {
+    const service = this.supabaseService.getServiceClient();
+    const { data: rows, error } = await service
+      .from('payout_config')
+      .select('member_id, config, configs')
+      .eq('project_id', projectId);
+
+    if (error || !rows?.length) return [];
+
+    const out: Array<{ memberId: string; rule: any; frequency: 'weekly' | 'biweekly' | 'monthly' }> = [];
+    for (const row of rows) {
+      let configs = row.configs;
+      if (typeof configs === 'string') {
+        try {
+          configs = JSON.parse(configs);
+        } catch {
+          configs = [];
+        }
+      }
+      configs = Array.isArray(configs) ? configs : [];
+      // Fallback: if only primary config is set (no configs array), treat it as one recurring rule
+      const primary = row.config;
+      if (configs.length === 0 && primary && typeof primary === 'object' && primary.type === 'recurring' && primary.amount > 0) {
+        const rule = {
+          ...primary,
+          startDate: primary.startDate ?? primary.start_date ?? new Date().toISOString().slice(0, 10),
+          weekdays: primary.weekdays ?? [new Date().getUTCDay()],
+          schedule: primary.schedule ?? 'weekly',
+        };
+        configs = [rule];
+      }
+      for (const r of configs) {
+        if (r.type !== 'recurring' || !r.amount || r.amount <= 0) continue;
+        const frequency = this.getRecurringFrequency(r);
+        out.push({ memberId: row.member_id, rule: r, frequency });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Map freelancer user_id -> recurring rule for backfilling schedule_label/start_date on payout lines.
+   */
+  private async getRecurringRuleByFreelancerUserId(projectId: string): Promise<Map<string, any>> {
+    const recurring = await this.getRecurringRulesFromPayoutConfig(null as any, projectId);
+    if (recurring.length === 0) return new Map();
+    const service = this.supabaseService.getServiceClient();
+    const memberIds = [...new Set(recurring.map((r) => r.memberId))];
+    const { data: members } = await service
+      .from('project_members')
+      .select('id, user_id')
+      .in('id', memberIds);
+    const memberIdToUserId = new Map((members || []).map((m: any) => [m.id, m.user_id]));
+    const map = new Map<string, any>();
+    for (const { memberId, rule } of recurring) {
+      const uid = memberIdToUserId.get(memberId);
+      if (uid && !map.has(uid)) map.set(uid, rule);
+    }
+    return map;
+  }
 
   async getGenerateRecurring(
     projectId: string,
@@ -406,21 +960,10 @@ export class EconomyService {
 
       await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
 
-      const { data: configs, error: configError } = await supabase
-        .from('member_payout_configs')
-        .select('*')
-        .eq('project_id', projectId)
-        .eq('payout_type', 'recurring');
+      const recurring = await this.getRecurringRulesFromPayoutConfig(supabase, projectId);
+      if (recurring.length === 0) return { upcoming: [] };
 
-      if (configError) {
-        return { upcoming: [] };
-      }
-
-      if (!configs || configs.length === 0) {
-        return { upcoming: [] };
-      }
-
-      const memberIds = configs.map((c: any) => c.member_id);
+      const memberIds = [...new Set(recurring.map((r) => r.memberId))];
       const { data: members } = await supabase
         .from('project_members')
         .select('id, user_id, joined_at')
@@ -441,82 +984,49 @@ export class EconomyService {
       const cutoff = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
       const upcoming: any[] = [];
 
-      configs.forEach((config: any) => {
-        if (!config.frequency || config.amount <= 0) return;
-
-        const member = memberMap.get(config.member_id);
+      for (const { memberId, rule, frequency } of recurring) {
+        const member = memberMap.get(memberId);
         const user = member ? userMap.get(member.user_id) : null;
+        if (!user) continue;
 
-        if (!user) return;
+        const nextDate = this.getNextPayoutDateForRule(rule);
+        if (nextDate > cutoff) continue;
 
-        let nextDate = new Date(now);
-        if (config.next_payment_date) {
-          nextDate = new Date(config.next_payment_date);
-        } else {
-          switch (config.frequency) {
-            case 'weekly':
-              nextDate.setDate(nextDate.getDate() + 7);
-              break;
-            case 'biweekly':
-              nextDate.setDate(nextDate.getDate() + 14);
-              break;
-            case 'monthly':
-              nextDate.setMonth(nextDate.getMonth() + 1);
-              break;
-          }
-        }
+        const periodStart = new Date(nextDate);
+        const periodEnd = this.addPeriodToDate(periodStart, frequency);
 
-        if (nextDate <= cutoff) {
-          const periodStart = new Date(nextDate);
-          const periodEnd = new Date(nextDate);
-
-          switch (config.frequency) {
-            case 'weekly':
-              periodEnd.setDate(periodEnd.getDate() + 7);
-              break;
-            case 'biweekly':
-              periodEnd.setDate(periodEnd.getDate() + 14);
-              break;
-            case 'monthly':
-              periodEnd.setMonth(periodEnd.getMonth() + 1);
-              break;
-          }
-
-          let estimatedAmount = config.amount;
-          let isProrated = false;
-
-          if (member?.joined_at) {
-            const joinedAt = new Date(member.joined_at);
-            if (joinedAt > periodStart) {
-              const daysInPeriod = (periodEnd.getTime() - periodStart.getTime()) / (1000 * 60 * 60 * 24);
-              const daysWorked = (periodEnd.getTime() - joinedAt.getTime()) / (1000 * 60 * 60 * 24);
-              if (daysWorked > 0 && daysInPeriod > 0) {
-                estimatedAmount = config.amount * (daysWorked / daysInPeriod);
-                isProrated = true;
-              }
+        let estimatedAmount = Number(rule.amount);
+        let isProrated = false;
+        if (member?.joined_at) {
+          const joinedAt = new Date(member.joined_at);
+          if (joinedAt > periodStart) {
+            const daysInPeriod = (periodEnd.getTime() - periodStart.getTime()) / (1000 * 60 * 60 * 24);
+            const daysWorked = (periodEnd.getTime() - joinedAt.getTime()) / (1000 * 60 * 60 * 24);
+            if (daysWorked > 0 && daysInPeriod > 0) {
+              estimatedAmount = rule.amount * (daysWorked / daysInPeriod);
+              isProrated = true;
             }
           }
-
-          upcoming.push({
-            memberId: config.member_id,
-            userId: member?.user_id,
-            userName: user.full_name,
-            userEmail: user.email,
-            userAvatar: user.avatar_url,
-            nextPayout: {
-              date: nextDate.toISOString(),
-              periodStart: periodStart.toISOString(),
-              periodEnd: periodEnd.toISOString(),
-            },
-            estimatedAmount,
-            isProrated,
-            frequency: config.frequency,
-          });
         }
-      });
+
+        upcoming.push({
+          memberId,
+          userId: member?.user_id,
+          userName: user.full_name,
+          userEmail: user.email,
+          userAvatar: user.avatar_url,
+          nextPayout: {
+            date: nextDate.toISOString(),
+            periodStart: periodStart.toISOString(),
+            periodEnd: periodEnd.toISOString(),
+          },
+          estimatedAmount,
+          isProrated,
+          frequency,
+        });
+      }
 
       upcoming.sort((a, b) => new Date(a.nextPayout.date).getTime() - new Date(b.nextPayout.date).getTime());
-
       return { upcoming };
     } catch {
       return { upcoming: [] };
@@ -535,29 +1045,26 @@ export class EconomyService {
 
     await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
 
-    const { data: configs, error: configError } = await supabase
-      .from('member_payout_configs')
-      .select('*')
-      .eq('project_id', projectId)
-      .eq('payout_type', 'recurring');
+    const service = this.supabaseService.getServiceClient();
+    const { data: payoutConfigRows, error: configError } = await service
+      .from('payout_config')
+      .select('id, member_id, config, configs')
+      .eq('project_id', projectId);
 
-    if (configError) {
-      throw new Error(`Failed to fetch payout configs: ${configError.message}`);
+    if (configError || !payoutConfigRows?.length) {
+      return { generated: 0, message: configError ? `Config fetch: ${configError.message}` : 'No recurring configs found' };
     }
 
-    if (!configs || configs.length === 0) {
-      return { generated: 0, message: 'No recurring configs found' };
-    }
-
-    const memberIds = configs.map((c: any) => c.member_id);
-    const { data: members } = await supabase
+    const memberIds = [...new Set(payoutConfigRows.map((r: any) => r.member_id))];
+    // Use service client so RLS does not block member/user lookup (access already verified above)
+    const { data: members } = await service
       .from('project_members')
       .select('id, user_id, joined_at')
       .in('id', memberIds);
 
     const userIds = members?.map((m: any) => m.user_id).filter(Boolean) || [];
     const { data: users } = userIds.length > 0
-      ? await supabase
+      ? await service
         .from('users')
         .select('id, email, full_name')
         .in('id', userIds)
@@ -569,109 +1076,116 @@ export class EconomyService {
     const now = new Date();
     let generated = 0;
 
-    for (const config of configs) {
-      if (!config.frequency || config.amount <= 0) continue;
-
-      const member = memberMap.get(config.member_id);
-      const user = member ? userMap.get(member.user_id) : null;
-      if (!user) continue;
-
-      let nextDate = config.next_payment_date ? new Date(config.next_payment_date) : null;
-      if (!nextDate) {
-        nextDate = new Date(now);
-        switch (config.frequency) {
-          case 'weekly':
-            nextDate.setDate(nextDate.getDate() + 7);
-            break;
-          case 'biweekly':
-            nextDate.setDate(nextDate.getDate() + 14);
-            break;
-          case 'monthly':
-            nextDate.setMonth(nextDate.getMonth() + 1);
-            break;
+    for (const row of payoutConfigRows) {
+      let configs = row.configs;
+      if (typeof configs === 'string') {
+        try {
+          configs = JSON.parse(configs);
+        } catch {
+          configs = [];
         }
       }
-
-      if (nextDate > now) continue;
-
-      const periodStart = new Date(nextDate);
-      const periodEnd = new Date(nextDate);
-      switch (config.frequency) {
-        case 'weekly':
-          periodEnd.setDate(periodEnd.getDate() + 7);
-          break;
-        case 'biweekly':
-          periodEnd.setDate(periodEnd.getDate() + 14);
-          break;
-        case 'monthly':
-          periodEnd.setMonth(periodEnd.getMonth() + 1);
-          break;
+      configs = Array.isArray(configs) ? configs : [];
+      const primary = row.config;
+      if (configs.length === 0 && primary && typeof primary === 'object' && primary.type === 'recurring' && primary.amount > 0) {
+        configs = [{
+          ...primary,
+          startDate: primary.startDate ?? primary.start_date ?? new Date().toISOString().slice(0, 10),
+          weekdays: primary.weekdays ?? [new Date().getUTCDay()],
+          schedule: primary.schedule ?? 'weekly',
+        }];
       }
+      const newConfigs: any[] = [];
 
-      let amount = config.amount;
-      const metadata: any = {
-        payout_type: 'recurring',
-        period_start: periodStart.toISOString(),
-        period_end: periodEnd.toISOString(),
-        frequency: config.frequency,
-        base_amount: config.amount,
-      };
+      for (const rule of configs) {
+        if (rule.type !== 'recurring' || !rule.amount || rule.amount <= 0) {
+          newConfigs.push(rule);
+          continue;
+        }
 
-      if (member?.joined_at) {
-        const joinedAt = new Date(member.joined_at);
-        if (joinedAt > periodStart) {
-          const daysInPeriod = (periodEnd.getTime() - periodStart.getTime()) / (1000 * 60 * 60 * 24);
-          const daysWorked = (periodEnd.getTime() - joinedAt.getTime()) / (1000 * 60 * 60 * 24);
-          if (daysWorked > 0 && daysInPeriod > 0) {
-            amount = config.amount * (daysWorked / daysInPeriod);
-            metadata.is_prorated = true;
-            metadata.proration_factor = daysWorked / daysInPeriod;
-            metadata.days_worked = daysWorked;
-            metadata.days_in_period = daysInPeriod;
+        const frequency = this.getRecurringFrequency(rule);
+        const nextDate = this.getNextPayoutDateForRule(rule);
+        // Consider due if payout date is today or in the past (use UTC date to avoid timezone issues)
+        const nextDateStr = this.toUTCDateString(nextDate);
+        const todayStr = this.toUTCDateString(now);
+        if (nextDateStr > todayStr) {
+          newConfigs.push(rule);
+          continue;
+        }
+
+        const member = memberMap.get(row.member_id);
+        const user = member ? userMap.get(member.user_id) : null;
+        if (!user) {
+          newConfigs.push(rule);
+          continue;
+        }
+
+        const periodStart = new Date(nextDate);
+        const periodEnd = this.addPeriodToDate(periodStart, frequency);
+
+        let amount = Number(rule.amount);
+        const startDateStr = rule.startDate ?? rule.start_date ?? this.toUTCDateString(periodStart);
+        const metadata: any = {
+          payout_type: 'recurring',
+          period_start: periodStart.toISOString(),
+          period_end: periodEnd.toISOString(),
+          frequency,
+          base_amount: rule.amount,
+          schedule_label: this.getScheduleLabel(rule),
+          start_date: typeof startDateStr === 'string' ? startDateStr.slice(0, 10) : this.toUTCDateString(periodStart),
+        };
+
+        if (member?.joined_at) {
+          const joinedAt = new Date(member.joined_at);
+          if (joinedAt > periodStart) {
+            const daysInPeriod = (periodEnd.getTime() - periodStart.getTime()) / (1000 * 60 * 60 * 24);
+            const daysWorked = (periodEnd.getTime() - joinedAt.getTime()) / (1000 * 60 * 60 * 24);
+            if (daysWorked > 0 && daysInPeriod > 0) {
+              amount = rule.amount * (daysWorked / daysInPeriod);
+              metadata.is_prorated = true;
+              metadata.proration_factor = daysWorked / daysInPeriod;
+              metadata.days_worked = daysWorked;
+              metadata.days_in_period = daysInPeriod;
+            }
           }
         }
-      }
 
-      const { error: insertError } = await supabase
-        .from('payout_lines')
-        .insert({
-          project_id: projectId,
-          video_id: null,
-          contributor_id: null,
-          freelancer_user_id: member.user_id,
-          video_title: null,
-          freelancer_email: user.email,
-          freelancer_name: user.full_name,
-          amount,
-          currency: config.currency || 'USD',
-          rate_source: 'profile',
-          payment_profile_id: null,
-          status: 'pending_approval',
-          needs_rate: false,
-          metadata,
-          created_at: new Date().toISOString(),
-        });
+        const { error: insertError } = await service
+          .from('payout_lines')
+          .insert({
+            project_id: projectId,
+            video_id: null,
+            contributor_id: null,
+            freelancer_user_id: member.user_id,
+            video_title: null,
+            freelancer_email: user.email,
+            freelancer_name: user.full_name,
+            amount,
+            currency: rule.currency || 'USD',
+            rate_source: 'profile',
+            payment_profile_id: null,
+            status: 'pending_approval',
+            needs_rate: false,
+            metadata,
+            created_at: new Date().toISOString(),
+          });
 
-      if (!insertError) {
-        generated++;
-
-        let newNextDate = new Date(periodEnd);
-        switch (config.frequency) {
-          case 'weekly':
-            newNextDate.setDate(newNextDate.getDate() + 7);
-            break;
-          case 'biweekly':
-            newNextDate.setDate(newNextDate.getDate() + 14);
-            break;
-          case 'monthly':
-            newNextDate.setMonth(newNextDate.getMonth() + 1);
-            break;
+        if (insertError) {
+          newConfigs.push(rule);
+          continue;
         }
 
-        await supabase
-          .from('member_payout_configs')
-          .update({ next_payment_date: newNextDate.toISOString() })
-          .eq('id', config.id);
+        generated++;
+        const newNextDate = this.addPeriodToDate(periodStart, frequency);
+        newConfigs.push({ ...rule, next_payment_date: newNextDate.toISOString() });
+      }
+
+      const configsChanged = configs.some((c: any, i: number) => newConfigs[i]?.next_payment_date !== c?.next_payment_date);
+      if (configsChanged) {
+        await service
+          .from('payout_config')
+          .update({ configs: newConfigs, updated_at: new Date().toISOString() })
+          .eq('id', row.id);
       }
     }
 

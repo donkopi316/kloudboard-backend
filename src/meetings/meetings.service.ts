@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
 import { GoogleCalendarService } from './google-calendar.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { CreateMeetingDto } from './dto/create-meeting.dto';
 import { UpdateMeetingDto } from './dto/update-meeting.dto';
 
@@ -16,6 +17,7 @@ export class MeetingsService {
   constructor(
     private supabaseService: SupabaseService,
     private googleCalendarService: GoogleCalendarService,
+    private notificationsService: NotificationsService,
   ) {}
 
 
@@ -184,6 +186,40 @@ export class MeetingsService {
 
     if (error) {
       throw new Error(`Failed to create meeting: ${error.message}${error.details ? ` (${JSON.stringify(error.details)})` : ''}`);
+    }
+
+    const meeting = data?.[0] as { id?: string; title?: string; meet_link?: string } | undefined;
+    const meetingTitle = (meeting?.title && String(meeting.title).trim()) || 'a meeting';
+
+    // Create in-app notifications for attendees (when added to meetings or events)
+    if (attendeeList.length > 0 && meeting?.id) {
+      try {
+        const emails = attendeeList.map((a) => a.email);
+        const { data: users } = await supabase
+          .from('users')
+          .select('id')
+          .in('email', emails);
+
+        const attendeeUserIds = (users ?? []).map((u) => u.id).filter((id) => id && id !== userId);
+
+        for (const attendeeUserId of attendeeUserIds) {
+          await this.notificationsService.createNotification({
+            userId: attendeeUserId,
+            type: 'meeting_invitation',
+            title: `Meeting invitation: ${meetingTitle}`,
+            message: `You were added to "${meetingTitle}"`,
+            link: meetLink ? `/dashboard/calendar?project=${projectId}` : undefined,
+            metadata: { meetingId: meeting.id, projectId },
+          });
+        }
+        if (attendeeUserIds.length > 0) {
+          this.logger.log(`[createMeeting] Sent ${attendeeUserIds.length} meeting invitation notification(s)`);
+        }
+      } catch (err) {
+        this.logger.warn(
+          `[createMeeting] Failed to create meeting notifications: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
 
     return { success: true, data: data?.[0] };

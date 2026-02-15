@@ -7,6 +7,45 @@ import { UpdateNotificationPreferencesDto } from './dto/update-notification-pref
 export class NotificationsService {
   constructor(private supabaseService: SupabaseService) { }
 
+  /**
+   * Create a notification for a user. Uses service client so it can create for any user.
+   * Does not throw; returns null on failure so callers (e.g. add assignee) still succeed.
+   */
+  async createNotification(params: {
+    userId: string;
+    type: string;
+    title: string;
+    message: string;
+    link?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<{ id: string } | null> {
+    try {
+      const supabase = this.supabaseService.getServiceClient();
+      const { data, error } = await supabase
+        .from('notifications')
+        .insert({
+          user_id: params.userId,
+          type: params.type,
+          title: params.title,
+          message: params.message,
+          link: params.link ?? null,
+          read: false,
+          email_sent: false,
+          metadata: params.metadata ?? {},
+        })
+        .select('id')
+        .single();
+
+      if (error) {
+        console.warn('[Notifications] createNotification failed:', error.message);
+        return null;
+      }
+      return data;
+    } catch (err) {
+      console.warn('[Notifications] createNotification error:', err);
+      return null;
+    }
+  }
 
   async getNotifications(
     userId: string,
@@ -121,6 +160,40 @@ export class NotificationsService {
     }
   }
 
+
+  /**
+   * Get notification_preferences for multiple users (e.g. for deadline reminders).
+   * Returns a Map of userId -> true if notif_deadline_reminders is enabled, false otherwise.
+   * Uses service client; missing users default to true (opt-in to reminders).
+   */
+  async getPreferencesBatchDeadlineReminders(userIds: string[]): Promise<Map<string, boolean>> {
+    const result = new Map<string, boolean>();
+    const unique = [...new Set(userIds)].filter(Boolean);
+    if (unique.length === 0) return result;
+    try {
+      const supabase = this.supabaseService.getServiceClient();
+      const { data: rows, error } = await supabase
+        .from('notification_preferences')
+        .select('user_id, notif_deadline_reminders')
+        .in('user_id', unique);
+      if (error) {
+        console.warn('[Notifications] getPreferencesBatchDeadlineReminders failed:', error.message);
+        unique.forEach((id) => result.set(id, true));
+        return result;
+      }
+      for (const row of rows || []) {
+        result.set(row.user_id, row.notif_deadline_reminders !== false);
+      }
+      for (const id of unique) {
+        if (!result.has(id)) result.set(id, true);
+      }
+      return result;
+    } catch (err) {
+      console.warn('[Notifications] getPreferencesBatchDeadlineReminders error:', err);
+      unique.forEach((id) => result.set(id, true));
+      return result;
+    }
+  }
 
   async getPreferences(userId: string, accessToken?: string, bypassRLS: boolean = false) {
     const getDefaultPreferences = () => ({
