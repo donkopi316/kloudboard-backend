@@ -18,7 +18,7 @@ export class MeetingsService {
     private supabaseService: SupabaseService,
     private googleCalendarService: GoogleCalendarService,
     private notificationsService: NotificationsService,
-  ) {}
+  ) { }
 
 
   async getMeetings(projectId: string, userId: string, accessToken?: string) {

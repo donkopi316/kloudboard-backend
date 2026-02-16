@@ -1,12 +1,14 @@
 import { Injectable, NotFoundException, InternalServerErrorException, ForbiddenException, BadRequestException } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
 import { DotsService } from '../dots/dots.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 @Injectable()
 export class EconomyService {
   constructor(
     private supabaseService: SupabaseService,
     private dotsService: DotsService,
+    private notificationsService: NotificationsService,
   ) { }
 
 
@@ -644,6 +646,18 @@ export class EconomyService {
       throw new Error(`Failed to mark payouts as link_sent: ${updateError.message}`);
     }
 
+    // Store who initiated the payout so we can notify them when payment is completed (column may not exist before migration)
+    const { error: initiatorError } = await service
+      .from('payout_lines')
+      .update({ initiated_by_user_id: userId })
+      .in('id', payoutLineIds)
+      .eq('project_id', projectId)
+      .eq('status', 'link_sent');
+    if (initiatorError) {
+      // eslint-disable-next-line no-console
+      console.warn('Could not set initiated_by_user_id on payout lines (migration may be pending):', initiatorError.message);
+    }
+
     for (const { lineId, dotsPayoutLinkId } of linkResults) {
       const { error: linkUpdateError } = await service
         .from('payout_lines')
@@ -705,17 +719,31 @@ export class EconomyService {
   /**
    * Mark payout lines as paid when Dots reports the payout link was claimed.
    * Called from Dots webhook (e.g. payout_link.claimed) or manual sync.
+   * Creates a payment_sent notification for the project owner so it appears in Inbox when Payment Confirmations is enabled.
    */
   async markPayoutLinesAsPaidByDotsLinkId(dotsPayoutLinkId: string): Promise<{ updated: number }> {
     if (!dotsPayoutLinkId?.trim()) {
       return { updated: 0 };
     }
     const service = this.supabaseService.getServiceClient();
+    const linkId = dotsPayoutLinkId.trim();
+
+    // Fetch line details before update so we can notify the user who made the payment (or project owner)
+    const { data: linesBefore, error: fetchErr } = await service
+      .from('payout_lines')
+      .select('id, project_id, freelancer_name, amount, initiated_by_user_id')
+      .eq('dots_payout_link_id', linkId)
+      .eq('status', 'link_sent');
+
+    if (fetchErr || !linesBefore?.length) {
+      return { updated: 0 };
+    }
+
     const paidAt = new Date().toISOString();
-    const { data, error } = await service
+    const { data: updatedRows, error } = await service
       .from('payout_lines')
       .update({ status: 'paid', paid_at: paidAt })
-      .eq('dots_payout_link_id', dotsPayoutLinkId.trim())
+      .eq('dots_payout_link_id', linkId)
       .eq('status', 'link_sent')
       .select('id');
 
@@ -724,7 +752,43 @@ export class EconomyService {
         `Failed to mark payouts as paid: ${error.message}`,
       );
     }
-    return { updated: data?.length ?? 0 };
+
+    const updated = updatedRows?.length ?? 0;
+    if (updated === 0) return { updated: 0 };
+
+    // Notify the account that made the payment (initiated_by_user_id) or project owner so it appears in Inbox when "Payment Confirmations" is enabled
+    const projectIds = [...new Set((linesBefore as { project_id: string }[]).map((l) => l.project_id))];
+    const { data: projects } = await service
+      .from('projects')
+      .select('id, user_id')
+      .in('id', projectIds);
+    const ownerByProject = new Map(
+      (projects || []).map((p: { id: string; user_id: string }) => [p.id, p.user_id]),
+    );
+
+    const formatAmount = (amount: number) =>
+      new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(Number(amount));
+
+    for (const line of linesBefore as { id: string; project_id: string; freelancer_name?: string | null; amount?: number; initiated_by_user_id?: string | null }[]) {
+      const notifyUserId = line.initiated_by_user_id ?? ownerByProject.get(line.project_id);
+      if (!notifyUserId) continue;
+      const name = line.freelancer_name?.trim() || 'Recipient';
+      const amountStr = formatAmount(line.amount ?? 0);
+      this.notificationsService
+        .createNotification({
+          userId: notifyUserId,
+          type: 'payment_sent',
+          title: 'Payment completed',
+          message: `Payment of ${amountStr} to ${name} has been completed.`,
+          link: '/dashboard/economy',
+          metadata: { payout_line_id: line.id },
+        })
+        .catch((err) =>
+          console.warn('[Economy] Failed to create payment confirmation notification:', err),
+        );
+    }
+
+    return { updated };
   }
 
   /**
