@@ -444,11 +444,31 @@ export class SocialStatsService {
 
   /**
    * Disconnect a platform: delete the row from social_connections for this user+platform.
+   * For Google (Calendar), also clear users.google_refresh_token since that is where the token is stored.
    * social_channel_stats rows are removed by FK ON DELETE CASCADE.
    */
   async disconnect(userId: string, platform: string): Promise<{ deleted: boolean }> {
     const p = platform.toLowerCase();
     const supabase = this.supabase.getServiceClient();
+
+    // Google Calendar stores the token in users.google_refresh_token, not social_connections.
+    if (p === 'google') {
+      const { error: updateError } = await supabase
+        .from('users')
+        .update({ google_refresh_token: null })
+        .eq('id', userId);
+
+      if (updateError) {
+        this.logger.warn(`[disconnect] Failed to clear google_refresh_token for user ${userId}:`, updateError.message);
+        throw new HttpException(
+          { error: 'disconnect_failed', message: updateError.message },
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
+      this.logger.log(`[disconnect] Cleared Google Calendar connection for user ${userId}`);
+      return { deleted: true };
+    }
+
     const { data, error } = await supabase
       .from('social_connections')
       .delete()

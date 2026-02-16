@@ -61,7 +61,6 @@ export class MeetingsController {
     @Request() req: any,
     @Body() createMeetingDto: CreateMeetingDto,
   ) {
-    console.log('projectId :>> ', projectId);
     if (!projectId) {
       throw new HttpException(
         'projectId query parameter is required',
@@ -76,12 +75,28 @@ export class MeetingsController {
         createMeetingDto,
       );
     } catch (error) {
-      const message = error instanceof Error ? error.message : '';
+      const message = error instanceof Error ? error.message : String(error);
+      const cause = (error as any)?.cause;
+      const causeMessage = cause instanceof Error ? cause.message : String(cause ?? '');
+      const isNetworkError =
+        message.includes('EAI_AGAIN') ||
+        message.includes('getaddrinfo') ||
+        message.includes('fetch failed') ||
+        causeMessage.includes('EAI_AGAIN') ||
+        cause?.code === 'EAI_AGAIN' ||
+        cause?.code === 'ENOTFOUND';
+
       if (message.toLowerCase().includes('not found')) {
         throw new HttpException(message, HttpStatus.NOT_FOUND);
       }
       if (message.includes('not have access')) {
         throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      if (isNetworkError) {
+        throw new HttpException(
+          'Database is temporarily unreachable. Please check your connection and try again.',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
       }
       throw new HttpException(
         message || 'Failed to create meeting',

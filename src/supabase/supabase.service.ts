@@ -15,7 +15,23 @@ const supabaseAgent = new Agent({
   bodyTimeout: REQUEST_TIMEOUT_MS,
 }) as unknown as Dispatcher;
 
-async function fetchWithTimeout(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+function isTransientDnsError(error: any): boolean {
+  const code = error?.cause?.code ?? error?.code;
+  const syscall = error?.cause?.syscall ?? error?.syscall;
+  const msg = (error?.message ?? error?.cause?.message ?? '').toString();
+  return (
+    code === 'EAI_AGAIN' ||
+    code === 'ENOTFOUND' ||
+    syscall === 'getaddrinfo' ||
+    msg.includes('EAI_AGAIN') ||
+    msg.includes('getaddrinfo')
+  );
+}
+
+const DNS_RETRY_DELAY_MS = 2000;
+const DNS_RETRY_ATTEMPTS = 2;
+
+async function fetchWithTimeout(input: string | URL | Request, init?: RequestInit, attempt = 1): Promise<Response> {
   const controller = new AbortController();
 
   const timeout = setTimeout(() => {
@@ -51,6 +67,11 @@ async function fetchWithTimeout(input: string | URL | Request, init?: RequestIni
       (timeoutError as any).code = 'TIMEOUT';
       (timeoutError as any).cause = error.cause || error;
       throw timeoutError;
+    }
+
+    if (isTransientDnsError(error) && attempt < DNS_RETRY_ATTEMPTS) {
+      await new Promise((r) => setTimeout(r, DNS_RETRY_DELAY_MS));
+      return fetchWithTimeout(input, init, attempt + 1);
     }
 
     if (error.cause?.code === 'EAI_AGAIN' || error.cause?.code === 'ENOTFOUND' || error.cause?.syscall === 'getaddrinfo') {

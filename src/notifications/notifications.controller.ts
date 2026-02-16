@@ -14,6 +14,7 @@ import {
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { NotificationsService } from './notifications.service';
 import { UpdateNotificationPreferencesDto } from './dto/update-notification-preferences.dto';
+import { CreateNotificationSelfDto } from './dto/create-notification-self.dto';
 
 @Controller('api/notifications')
 @UseGuards(SupabaseAuthGuard)
@@ -41,6 +42,34 @@ export class NotificationsController {
       const message = error instanceof Error ? error.message : '';
       throw new HttpException(
         message || 'Failed to fetch notifications',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Post('self')
+  async createForSelf(@Request() req: any, @Body() dto: CreateNotificationSelfDto) {
+    if (!req.user?.userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+    try {
+      const result = await this.notificationsService.createNotification({
+        userId: req.user.userId,
+        type: dto.type,
+        title: dto.title,
+        message: dto.message,
+        link: dto.link ?? undefined,
+        metadata: dto.metadata && typeof dto.metadata === 'object' ? dto.metadata : undefined,
+      });
+      if (!result) {
+        return { id: null, created: false };
+      }
+      return { id: result.id, created: true };
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      const message = error instanceof Error ? error.message : '';
+      throw new HttpException(
+        message || 'Failed to create notification',
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
