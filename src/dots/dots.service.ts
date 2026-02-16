@@ -47,6 +47,12 @@ export class DotsService {
   async createPayoutLink(
     params: CreatePayoutLinkParams,
   ): Promise<CreatePayoutLinkResult> {
+    // eslint-disable-next-line no-console
+    console.log('DOTS_CLIENT_ID:', this.clientId);
+    // eslint-disable-next-line no-console
+    console.log('DOTS_API_KEY:', this.apiKey);
+    // eslint-disable-next-line no-console
+    console.log('DOTS_API_BASE_URL:', this.baseUrl);
     if (!this.authHeader) {
       throw new Error(
         'Dots is not configured: set DOTS_CLIENT_ID and DOTS_API_KEY in .env',
