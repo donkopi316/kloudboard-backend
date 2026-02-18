@@ -1,5 +1,6 @@
 import { Module } from "@nestjs/common";
 import { ConfigModule } from "@nestjs/config";
+import { resolve } from "path";
 import { ScheduleModule } from "@nestjs/schedule";
 import { TestController } from "./test.controller";
 import { AuthModule } from "./auth/auth.module";
@@ -32,7 +33,12 @@ import { ParseTransactionModule } from "./parse-transaction/parse-transaction.mo
     ScheduleModule.forRoot(),
     ConfigModule.forRoot({
       isGlobal: true,
-      envFilePath: [".env.local", ".env"],
+      envFilePath: [
+        ".env.local",
+        ".env",
+        resolve(process.cwd(), "..", "kloudboard-frontend", ".env.local"),
+        resolve(process.cwd(), "kloudboard-frontend", ".env.local"),
+      ],
     }),
     SupabaseModule,
     StorageModule,

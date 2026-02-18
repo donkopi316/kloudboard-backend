@@ -10,6 +10,35 @@ export class InvitationsService {
   constructor(private supabaseService: SupabaseService) { }
 
 
+  /**
+   * Public: get minimal invitation info by token (no auth).
+   * Returns project name, role, status, expiresAt for the invite page.
+   */
+  async getInvitationByToken(token: string) {
+    const supabase = this.supabaseService.getServiceClient();
+    const { data: invitation, error: invError } = await supabase
+      .from('project_invitations')
+      .select('status, expires_at, role, role_tier, project:projects(id, name)')
+      .eq('token', token)
+      .maybeSingle();
+
+    if (invError || !invitation) {
+      throw new NotFoundException('Invitation not found');
+    }
+
+    const projectName = (invitation.project as { name?: string } | null)?.name ?? null;
+    const role = invitation.role ?? null;
+    const roleTier = invitation.role_tier ?? null;
+    const status = invitation.status;
+    const expiresAt = invitation.expires_at ?? null;
+
+    if (status === 'pending' && expiresAt && new Date(expiresAt) < new Date()) {
+      throw new BadRequestException('Invitation has expired');
+    }
+
+    return { projectName, inviterName: 'A team member', role, roleTier, status, expiresAt };
+  }
+
   async getPendingInvitations(userId: string) {
     const supabase = this.supabaseService.getClient();
 
@@ -36,14 +65,43 @@ export class InvitationsService {
   async acceptInvitation(invitationToken: string, userId: string) {
     const supabase = this.supabaseService.getServiceClient();
 
-    const { data: invitation, error: invError } = await supabase
+    let { data: invitation, error: invError } = await supabase
       .from('project_invitations')
       .select('*')
       .eq('token', invitationToken)
       .eq('status', 'pending')
       .maybeSingle();
 
-    if (invError || !invitation) {
+    if (invError) {
+      throw new NotFoundException('Invitation not found');
+    }
+
+    if (!invitation) {
+      const { data: anyStatus } = await supabase
+        .from('project_invitations')
+        .select('*')
+        .eq('token', invitationToken)
+        .maybeSingle();
+      if (anyStatus?.status === 'accepted') {
+        const { data: project } = await supabase
+          .from('projects')
+          .select('id, name')
+          .eq('id', anyStatus.project_id)
+          .maybeSingle();
+        const { data: member } = await supabase
+          .from('project_members')
+          .select('id')
+          .eq('project_id', anyStatus.project_id)
+          .eq('user_id', userId)
+          .maybeSingle();
+        if (member) {
+          return { success: true, project: project ? { id: project.id, name: project.name } : undefined };
+        }
+        throw new BadRequestException('This invitation was already accepted by another account.');
+      }
+      if (anyStatus?.status === 'declined') {
+        throw new BadRequestException('This invitation was declined.');
+      }
       throw new NotFoundException('Invitation not found');
     }
 

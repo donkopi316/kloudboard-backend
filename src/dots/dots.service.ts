@@ -3,6 +3,77 @@ import { ConfigService } from '@nestjs/config';
 
 const DEFAULT_API_BASE_URL = 'https://api.dots.dev/api/v2';
 
+/** Dots API expects country_code as 1–3 digit string (E.164 dial code). Map ISO alpha-2 to dial code. */
+const ALPHA2_TO_DIAL_CODE: Record<string, string> = {
+  US: '1', CA: '1', PR: '1', GB: '44', UK: '44', DE: '49', FR: '33', IN: '91',
+  AU: '61', JP: '81', CN: '86', BR: '55', MX: '52', ES: '34', IT: '39', NL: '31',
+  PL: '48', SE: '46', BE: '32', AT: '43', CH: '41', IE: '353', NZ: '64',
+  SG: '65', HK: '852', KR: '82', ZA: '27', NG: '234', EG: '20', KE: '254',
+  AE: '971', SA: '966', IL: '972', TR: '90', RU: '7', PH: '63', ID: '62',
+  MY: '60', TH: '66', VN: '84', PK: '92', BD: '880', AR: '54', CL: '56',
+  CO: '57', PE: '51', VE: '58', GR: '30', PT: '351', RO: '40', CZ: '420',
+  HU: '36', FI: '358', NO: '47', DK: '45', LU: '352', EE: '372',
+  LV: '371', LT: '370', SK: '421', SI: '386', HR: '385', BG: '359', UA: '380',
+};
+
+/** Normalize date to YYYY-MM-DD (ISO 8601) for Dots API. Expects 'date' type. */
+function normalizeDateToISO(value: string | undefined): string | undefined {
+  const s = value?.trim();
+  if (!s) return undefined;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const slash = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (slash) {
+    const [, a, b, y] = slash;
+    const m = a!.padStart(2, '0');
+    const d = b!.padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  const dash = s.match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/);
+  if (dash) {
+    const [, a, b, y] = dash;
+    const m = a!.padStart(2, '0');
+    const d = b!.padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  return undefined;
+}
+
+function toDotsCountryCode(value: string | undefined): string | undefined {
+  if (!value?.trim()) return undefined;
+  const trimmed = value.trim();
+  if (/^[0-9]{1,3}$/.test(trimmed)) return trimmed;
+  const upper = trimmed.toUpperCase();
+  if (upper.length === 2 && ALPHA2_TO_DIAL_CODE[upper])
+    return ALPHA2_TO_DIAL_CODE[upper];
+  return undefined;
+}
+
+/** ABA routing number checksum validation (Mod 10). Weights: 3,7,1,3,7,1,3,7,1. */
+function isValidUsRoutingNumber(value: string): boolean {
+  const digits = value.replace(/\D/g, '');
+  if (digits.length !== 9) return false;
+  const weights = [3, 7, 1, 3, 7, 1, 3, 7, 1];
+  const sum = digits
+    .split('')
+    .reduce((acc, d, i) => acc + parseInt(d, 10) * weights[i], 0);
+  return sum % 10 === 0;
+}
+
+/** Map US state name to 2-letter code for Dots compliance (many APIs expect CA not California). */
+const US_STATE_TO_CODE: Record<string, string> = {
+  Alabama: 'AL', Alaska: 'AK', Arizona: 'AZ', Arkansas: 'AR', California: 'CA',
+  Colorado: 'CO', Connecticut: 'CT', Delaware: 'DE', Florida: 'FL', Georgia: 'GA',
+  Hawaii: 'HI', Idaho: 'ID', Illinois: 'IL', Indiana: 'IN', Iowa: 'IA',
+  Kansas: 'KS', Kentucky: 'KY', Louisiana: 'LA', Maine: 'ME', Maryland: 'MD',
+  Massachusetts: 'MA', Michigan: 'MI', Minnesota: 'MN', Mississippi: 'MS', Missouri: 'MO',
+  Montana: 'MT', Nebraska: 'NE', Nevada: 'NV', 'New Hampshire': 'NH', 'New Jersey': 'NJ',
+  'New Mexico': 'NM', 'New York': 'NY', 'North Carolina': 'NC', 'North Dakota': 'ND',
+  Ohio: 'OH', Oklahoma: 'OK', Oregon: 'OR', Pennsylvania: 'PA', 'Rhode Island': 'RI',
+  'South Carolina': 'SC', 'South Dakota': 'SD', Tennessee: 'TN', Texas: 'TX',
+  Utah: 'UT', Vermont: 'VT', Virginia: 'VA', Washington: 'WA', 'West Virginia': 'WV',
+  Wisconsin: 'WI', Wyoming: 'WY', 'District of Columbia': 'DC', DC: 'DC',
+};
+
 export interface CreatePayoutLinkParams {
   amountCents: number;
   currency: string;
@@ -15,6 +86,82 @@ export interface CreatePayoutLinkParams {
 export interface CreatePayoutLinkResult {
   id: string;
   url?: string;
+}
+
+/** Params for creating a Dots flow (onboard + compliance + manage-payouts). */
+export interface CreateFlowParams {
+  /** Our user id; stored in metadata so webhook can set bank_details_completed_at. */
+  userId: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  /** Optional; if provided, append redirect step so user returns here after flow. */
+  redirectUrl?: string;
+}
+
+export interface CreateFlowResult {
+  flowId: string;
+  url: string;
+}
+
+/** Params for white-label create recipient (Dots user). See https://docs.dots.dev/apireference/users/create-a-user */
+export interface CreateRecipientUserParams {
+  firstName: string;
+  lastName: string;
+  email: string;
+  phoneNumber?: string;
+  countryCode?: string;
+  externalId?: string;
+}
+
+/** Compliance payload for US (W-9). Shape per Dots Submit Compliance API. */
+export interface DotsComplianceW9 {
+  type: 'w9';
+  taxId?: string; // SSN or EIN
+  name: string;
+  addressLine1?: string;
+  addressLine2?: string;
+  city?: string;
+  state?: string;
+  postalCode?: string;
+  country: string;
+  taxClassification?: string;
+}
+
+/** Compliance payload for non-US (W-8BEN). Shape per Dots Submit Compliance API. */
+export interface DotsComplianceW8BEN {
+  type: 'w8ben';
+  countryOfCitizenship: string;
+  name?: string;
+  signature?: string;
+  addressLine1?: string;
+  city?: string;
+  postalCode?: string;
+  country?: string;
+  permanentResidenceAddress?: Record<string, string>;
+  taxId?: string;
+  dateOfBirth?: string;
+}
+
+export type DotsCompliancePayload = DotsComplianceW9 | DotsComplianceW8BEN;
+
+/** Bank account payload for Add Payout Method. See https://docs.dots.dev/apireference/users/add-a-payout-method */
+export interface DotsPayoutMethodParams {
+  routingNumber: string;
+  accountNumber: string;
+  accountType: 'checking' | 'savings';
+  accountHolderName: string;
+  countryCode?: string;
+}
+
+/** Address for Add User Address. See https://docs.dots.dev/apireference/users/add-user-address */
+export interface DotsUserAddressParams {
+  line1: string;
+  line2?: string;
+  city: string;
+  state: string;
+  postalCode: string;
+  country: string;
 }
 
 @Injectable()
@@ -137,5 +284,603 @@ export class DotsService {
     }
     const data = (await response.json()) as { id?: string; status?: string; url?: string };
     return { id: data?.id ?? payoutLinkId, status: data?.status, url: data?.url };
+  }
+
+  /**
+   * Create a Dots flow for recipient onboarding: onboard + compliance + manage-payouts.
+   * If no Dots user exists, the onboard step creates one. Returns the URL to open (iframe or redirect).
+   * See https://docs.dots.dev/apireference/flows/create-a-flow
+   */
+  async createFlow(params: CreateFlowParams): Promise<CreateFlowResult> {
+    if (!this.authHeader) {
+      throw new Error(
+        'Dots is not configured: set DOTS_CLIENT_ID and DOTS_API_KEY in .env',
+      );
+    }
+
+    const steps: (string | Record<string, unknown>)[] = [
+      'onboard',
+      'compliance',
+      'manage-payouts',
+    ];
+    if (params.redirectUrl?.trim()) {
+      steps.push({ name: 'redirect', redirect_url: params.redirectUrl.trim() });
+    }
+
+    const body: Record<string, unknown> = {
+      steps,
+      metadata: { kloud_user_id: params.userId },
+    };
+
+    const url = `${this.baseUrl.replace(/\/$/, '')}/flows`;
+    const controller = new AbortController();
+    const timeoutMs = 15000;
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: this.authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (fetchErr: unknown) {
+      clearTimeout(timeoutId);
+      const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+      if (msg.includes('abort')) {
+        throw new Error(`Dots API request timed out after ${timeoutMs / 1000}s. Check DOTS_API_BASE_URL and network.`);
+      }
+      throw fetchErr;
+    }
+    clearTimeout(timeoutId);
+
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      throw new Error(`Dots create flow failed (${response.status}): ${message}`);
+    }
+
+    const data = (await response.json()) as Record<string, unknown>;
+    const flowId = typeof data?.id === 'string' ? data.id : undefined;
+    const flowUrl =
+      typeof data?.url === 'string'
+        ? data.url
+        : typeof (data as any)?.session_url === 'string'
+          ? (data as any).session_url
+          : typeof (data as any)?.embed_url === 'string'
+            ? (data as any).embed_url
+            : typeof (data as any)?.link === 'string'
+              ? (data as any).link
+              : undefined;
+
+    if (!flowId || !flowUrl) {
+      throw new Error(
+        'Dots API returned no flow id or url: ' + JSON.stringify(data),
+      );
+    }
+    return { flowId, url: flowUrl };
+  }
+
+  /**
+   * Create a compliance + manage-payouts flow for an existing Dots user.
+   * Use for non-US users to complete tax form and bank via Dots' hosted flow,
+   * avoiding white-label API validation issues (e.g. DOB vs tax ID).
+   * See https://docs.dots.dev/apireference/flows/create-a-flow
+   */
+  async createComplianceAndPayoutsFlow(params: {
+    dotsUserId: string;
+    kloudUserId: string;
+    redirectUrl?: string;
+  }): Promise<CreateFlowResult> {
+    if (!this.authHeader || !params.dotsUserId?.trim()) {
+      throw new Error('Dots not configured or missing dots user id');
+    }
+    const steps: (string | Record<string, unknown>)[] = ['compliance', 'manage-payouts'];
+    if (params.redirectUrl?.trim()) {
+      steps.push({ name: 'redirect', redirect_url: params.redirectUrl.trim() });
+    }
+    const body: Record<string, unknown> = {
+      steps,
+      user_id: params.dotsUserId.trim(),
+      metadata: { kloud_user_id: params.kloudUserId },
+    };
+    const url = `${this.baseUrl.replace(/\/$/, '')}/flows`;
+    const controller = new AbortController();
+    const timeoutMs = 15000;
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: this.authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (fetchErr: unknown) {
+      clearTimeout(timeoutId);
+      const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+      if (msg.includes('abort')) {
+        throw new Error(`Dots API request timed out after ${timeoutMs / 1000}s.`);
+      }
+      throw fetchErr;
+    }
+    clearTimeout(timeoutId);
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      throw new Error(`Dots create flow failed (${response.status}): ${message}`);
+    }
+    const data = (await response.json()) as Record<string, unknown>;
+    const flowId = typeof data?.id === 'string' ? data.id : undefined;
+    const flowUrl =
+      typeof data?.url === 'string'
+        ? data.url
+        : typeof (data as any)?.session_url === 'string'
+          ? (data as any).session_url
+          : typeof (data as any)?.embed_url === 'string'
+            ? (data as any).embed_url
+            : typeof (data as any)?.link === 'string'
+              ? (data as any).link
+              : undefined;
+    if (!flowId || !flowUrl) {
+      throw new Error('Dots returned no flow id or url: ' + JSON.stringify(data));
+    }
+    return { flowId, url: flowUrl };
+  }
+
+  /**
+   * Create a manage-payouts-only flow for an existing Dots user.
+   * Use this when the user's country does not support ACH (e.g. Canada).
+   * Dots will show country-appropriate payout options (Local Bank Transfer, Wire, PayPal, etc.).
+   * See https://docs.dots.dev/apireference/flows/create-a-flow
+   */
+  async createManagePayoutsFlow(params: {
+    dotsUserId: string;
+    kloudUserId: string;
+    redirectUrl?: string;
+  }): Promise<CreateFlowResult> {
+    if (!this.authHeader || !params.dotsUserId?.trim()) {
+      throw new Error(
+        'Dots not configured or missing dots user id',
+      );
+    }
+    const steps: (string | Record<string, unknown>)[] = ['manage-payouts'];
+    if (params.redirectUrl?.trim()) {
+      steps.push({ name: 'redirect', redirect_url: params.redirectUrl.trim() });
+    }
+    const body: Record<string, unknown> = {
+      steps,
+      user_id: params.dotsUserId.trim(),
+      metadata: { kloud_user_id: params.kloudUserId },
+    };
+    const url = `${this.baseUrl.replace(/\/$/, '')}/flows`;
+    const controller = new AbortController();
+    const timeoutMs = 15000;
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: this.authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (fetchErr: unknown) {
+      clearTimeout(timeoutId);
+      const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+      if (msg.includes('abort')) {
+        throw new Error(`Dots API request timed out after ${timeoutMs / 1000}s.`);
+      }
+      throw fetchErr;
+    }
+    clearTimeout(timeoutId);
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      throw new Error(`Dots create flow failed (${response.status}): ${message}`);
+    }
+    const data = (await response.json()) as Record<string, unknown>;
+    const flowId = typeof data?.id === 'string' ? data.id : undefined;
+    const flowUrl =
+      typeof data?.url === 'string'
+        ? data.url
+        : typeof (data as any)?.session_url === 'string'
+          ? (data as any).session_url
+          : typeof (data as any)?.embed_url === 'string'
+            ? (data as any).embed_url
+            : typeof (data as any)?.link === 'string'
+              ? (data as any).link
+              : undefined;
+    if (!flowId || !flowUrl) {
+      throw new Error('Dots returned no flow id or url: ' + JSON.stringify(data));
+    }
+    return { flowId, url: flowUrl };
+  }
+
+  /**
+   * White-label: Create a recipient user in Dots. Returns Dots user id.
+   * See https://docs.dots.dev/apireference/users/create-a-user
+   */
+  async createRecipientUser(params: CreateRecipientUserParams): Promise<string> {
+    if (!this.authHeader) {
+      throw new Error(
+        'Dots is not configured: set DOTS_CLIENT_ID and DOTS_API_KEY in .env',
+      );
+    }
+    const body: Record<string, unknown> = {
+      first_name: params.firstName.trim(),
+      last_name: params.lastName.trim(),
+      email: params.email.trim(),
+    };
+    const digitsOnly = params.phoneNumber?.replace(/\D/g, '').slice(0, 20);
+    if (digitsOnly) {
+      body.phone_number = digitsOnly;
+    }
+    const dotsCountryCode = toDotsCountryCode(params.countryCode);
+    if (dotsCountryCode) {
+      body.country_code = dotsCountryCode;
+    }
+    if (params.externalId?.trim()) {
+      body.external_id = params.externalId.trim();
+    }
+    const url = `${this.baseUrl.replace(/\/$/, '')}/users`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: this.authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      throw new Error(`Dots create user failed (${response.status}): ${message}`);
+    }
+    const data = (await response.json()) as { id?: string };
+    const dotsUserId = typeof data?.id === 'string' ? data.id : undefined;
+    if (!dotsUserId) {
+      throw new Error('Dots API returned no user id: ' + JSON.stringify(data));
+    }
+    return dotsUserId;
+  }
+
+  /**
+   * White-label: Request a verification code sent via SMS to the user's phone.
+   * Must be called before submitCompliance; Dots returns 403 "User is unverified" until verified.
+   * See https://docs.dots.dev/apireference/users/send-verification-token
+   */
+  async sendVerificationToken(dotsUserId: string): Promise<void> {
+    if (!this.authHeader || !dotsUserId?.trim()) {
+      throw new Error('Dots not configured or missing user id');
+    }
+    const url = `${this.baseUrl.replace(/\/$/, '')}/users/${encodeURIComponent(dotsUserId.trim())}/send-verification-token`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: this.authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      // Normalize Dots daily rate-limit error for a clearer user-facing message
+      if (
+        response.status === 400 &&
+        /maximum number of messages|daily limit|rate limit/i.test(message)
+      ) {
+        throw new Error(
+          "You've reached the daily limit for verification codes. Please try again tomorrow.",
+        );
+      }
+      throw new Error(`Dots send verification token failed (${response.status}): ${message}`);
+    }
+  }
+
+  /**
+   * White-label: Verify the user with the code they received via SMS.
+   * See https://docs.dots.dev/apireference/users/verify-a-user
+   */
+  async verifyUser(dotsUserId: string, code: string): Promise<void> {
+    if (!this.authHeader || !dotsUserId?.trim()) {
+      throw new Error('Dots not configured or missing user id');
+    }
+    const url = `${this.baseUrl.replace(/\/$/, '')}/users/${encodeURIComponent(dotsUserId.trim())}/verify`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: this.authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ token: code.trim() }),
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      throw new Error(`Dots verify user failed (${response.status}): ${message}`);
+    }
+  }
+
+  /**
+   * White-label: Submit compliance (W-9 or W-8BEN) for a Dots user.
+   * See https://docs.dots.dev/apireference/users/submit-compliance-information
+   */
+  async submitCompliance(
+    dotsUserId: string,
+    payload: DotsCompliancePayload,
+    userEmail?: string,
+  ): Promise<void> {
+    if (!this.authHeader || !dotsUserId?.trim()) {
+      throw new Error('Dots not configured or missing user id');
+    }
+    const url = `${this.baseUrl.replace(/\/$/, '')}/users/${encodeURIComponent(dotsUserId.trim())}/compliance`;
+    let body: Record<string, unknown>;
+    if (payload.type === 'w9') {
+      // Dots expects { type: 'w9', w9: { name, tin, country, address, ... } }; tin and address are required.
+      const stateRaw = payload.state?.trim();
+      const country = payload.country?.trim()?.toUpperCase();
+      const state =
+        country === 'US' && stateRaw && stateRaw.length > 2
+          ? US_STATE_TO_CODE[stateRaw] ?? stateRaw
+          : stateRaw;
+      const w9Payload: Record<string, unknown> = {};
+      if (payload.name?.trim()) w9Payload.name = payload.name.trim();
+      const tinDigits = payload.taxId?.trim().replace(/\D/g, '') ?? '';
+      if (tinDigits.length === 9) w9Payload.tin = tinDigits;
+      if (payload.country?.trim()) w9Payload.country = payload.country.trim();
+      if (payload.taxClassification?.trim()) w9Payload.tax_classification = payload.taxClassification.trim();
+      w9Payload.address = {
+        ...(payload.addressLine1?.trim() && { line_1: payload.addressLine1.trim() }),
+        ...(payload.addressLine2?.trim() && { line_2: payload.addressLine2.trim() }),
+        ...(payload.city?.trim() && { city: payload.city.trim() }),
+        ...(state && { state }),
+        ...(payload.postalCode?.trim() && { postcode: payload.postalCode.trim() }),
+        ...(payload.country?.trim() && { country: payload.country.trim() }),
+      };
+      body = { type: 'w9', w9: w9Payload };
+    } else {
+      // Dots expects { type: 'w8ben', w8ben: { citizenship_country, name, address, ... } }; address is required.
+      const w8benPayload: Record<string, unknown> = {};
+      if (payload.countryOfCitizenship?.trim()) w8benPayload.citizenship_country = payload.countryOfCitizenship.trim();
+      if (payload.name?.trim()) w8benPayload.name = payload.name.trim();
+      if (payload.signature?.trim()) {
+        w8benPayload.signature = {
+          name: payload.signature.trim(),
+          consent: true,
+          ...(userEmail && { email: userEmail }),
+        };
+      }
+      if (payload.taxId?.trim()) {
+        const taxId = payload.taxId.trim().replace(/[\s\-]/g, '');
+        if (taxId) {
+          w8benPayload.foreign_tax_id = taxId;
+          w8benPayload.tax_id = taxId;
+        }
+      }
+      const dob = normalizeDateToISO(payload.dateOfBirth);
+      if (dob) w8benPayload.date_of_birth = dob;
+      if (payload.permanentResidenceAddress != null && Object.keys(payload.permanentResidenceAddress).length > 0) {
+        w8benPayload.address = payload.permanentResidenceAddress;
+      } else {
+        const address: Record<string, string> = {
+          ...(payload.addressLine1?.trim() && { line_1: payload.addressLine1.trim() }),
+          ...(payload.city?.trim() && { city: payload.city.trim() }),
+          ...(payload.postalCode?.trim() && { postcode: payload.postalCode.trim() }),
+          ...((payload.country?.trim() || payload.countryOfCitizenship?.trim()) && {
+            country: (payload.country || payload.countryOfCitizenship || '').trim(),
+          }),
+        };
+        w8benPayload.address = address;
+      }
+      body = { type: 'w8ben', w8ben: w8benPayload };
+    }
+    const response = await fetch(url, {
+      method: 'PUT',
+      headers: {
+        Authorization: this.authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      if (/date of birth does not match/i.test(message)) {
+        message +=
+          ' The date of birth must match the one on file with your tax authority for this tax ID. Use real matching data.';
+      }
+      throw new Error(
+        `Dots submit compliance failed (${response.status}): ${message}`,
+      );
+    }
+  }
+
+  /**
+   * White-label: Add address for a Dots user (e.g. after W-9 compliance).
+   * See https://docs.dots.dev/apireference/users/add-user-address
+   */
+  async addUserAddress(
+    dotsUserId: string,
+    params: DotsUserAddressParams,
+  ): Promise<void> {
+    if (!this.authHeader || !dotsUserId?.trim()) {
+      throw new Error('Dots not configured or missing user id');
+    }
+    const url = `${this.baseUrl.replace(/\/$/, '')}/users/${encodeURIComponent(dotsUserId.trim())}/address`;
+    const country = params.country?.trim()?.toUpperCase();
+    const stateRaw = params.state?.trim();
+    const state =
+      country === 'US' && stateRaw && stateRaw.length > 2
+        ? US_STATE_TO_CODE[stateRaw] ?? stateRaw
+        : stateRaw;
+    const body = {
+      line_1: params.line1.trim(),
+      ...(params.line2?.trim() && { line_2: params.line2.trim() }),
+      city: params.city.trim(),
+      state: state ?? stateRaw,
+      postal_code: params.postalCode.trim(),
+      country: params.country.trim(),
+    };
+    const response = await fetch(url, {
+      method: 'PUT',
+      headers: {
+        Authorization: this.authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      throw new Error(
+        `Dots add user address failed (${response.status}): ${message}`,
+      );
+    }
+  }
+
+  /**
+   * White-label: Add a bank payout method for a Dots user.
+   * See https://docs.dots.dev/apireference/users/add-a-payout-method
+   */
+  async addPayoutMethod(
+    dotsUserId: string,
+    params: DotsPayoutMethodParams,
+  ): Promise<void> {
+    if (!this.authHeader || !dotsUserId?.trim()) {
+      throw new Error('Dots not configured or missing user id');
+    }
+    const isoCountry = (params.countryCode?.trim() ?? 'US').toUpperCase();
+    const countryCode = toDotsCountryCode(params.countryCode?.trim()) ?? params.countryCode?.trim() ?? '1';
+    let routingNumber = params.routingNumber.trim().replace(/\D/g, '');
+
+    if (isoCountry === 'CA' && routingNumber.length === 8) {
+      routingNumber = '0' + routingNumber;
+    }
+
+    if (routingNumber.length > 0 && routingNumber.length !== 9) {
+      throw new Error(
+        isoCountry === 'CA'
+          ? 'Invalid routing number. Canadian routing numbers are 8 digits (transit + institution).'
+          : 'Invalid routing number. US routing numbers must be exactly 9 digits.',
+      );
+    }
+
+    if (isoCountry === 'US' && routingNumber.length === 9 && !isValidUsRoutingNumber(routingNumber)) {
+      throw new Error(
+        'Invalid routing number. The routing number failed validation. Use a valid 9-digit US routing number.',
+      );
+    }
+
+    const url = `${this.baseUrl.replace(/\/$/, '')}/users/${encodeURIComponent(dotsUserId.trim())}/payout-methods`;
+    const body = {
+      platform: 'ach',
+      routing_number: routingNumber,
+      account_number: params.accountNumber.trim().replace(/\D/g, ''),
+      account_type: params.accountType,
+      account_holder_name: params.accountHolderName.trim(),
+      country_code: countryCode,
+      currency: 'usd',
+    };
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'PUT',
+        headers: {
+          Authorization: this.authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+    } catch (fetchErr) {
+      const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+      const isNetworkError =
+        msg === 'fetch failed' ||
+        /ECONNREFUSED|ETIMEDOUT|ENOTFOUND|network|socket/i.test(msg);
+      throw new Error(
+        isNetworkError
+          ? 'Unable to reach the payment provider. Please try again later or contact support.'
+          : `Payment provider request failed: ${msg}`,
+      );
+    }
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      if (response.status === 422 && /invalid bank account/i.test(message)) {
+        const isSandbox = this.baseUrl.includes('senddotssandbox');
+        message =
+          'Invalid bank account info. Use a valid 9-digit US routing number (must pass checksum validation) and account number. ' +
+          (isSandbox
+            ? 'In sandbox, connect a real bank account via Plaid or use credentials from the Dots dashboard.'
+            : 'Test routing numbers are not accepted in production. Use real bank details or switch to sandbox (DOTS_API_BASE_URL) for testing.');
+      }
+      throw new Error(
+        `Dots add payout method failed (${response.status}): ${message}`,
+      );
+    }
   }
 }

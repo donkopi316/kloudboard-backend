@@ -10,6 +10,7 @@ import { Request } from 'express';
 import { ConfigService } from '@nestjs/config';
 import { Webhook } from 'svix';
 import { EconomyService } from './economy.service';
+import { SupabaseService } from '../supabase/supabase.service';
 
 /**
  * Webhook endpoint for Dots.dev payout link events (delivered via Svix).
@@ -25,7 +26,8 @@ export class EconomyDotsWebhookController {
   constructor(
     private readonly economyService: EconomyService,
     private readonly configService: ConfigService,
-  ) { }
+    private readonly supabaseService: SupabaseService,
+  ) {}
 
   @Post('payout-link-claimed')
   async payoutLinkClaimed(@Req() req: RawBodyRequest<Request>) {
@@ -96,6 +98,98 @@ export class EconomyDotsWebhookController {
         error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
       throw new HttpException(message, status);
     }
+  }
+
+  /**
+   * Webhook for Dots flow completion (e.g. onboard + compliance + manage-payouts).
+   * Configure in Dots Dashboard to point to: {BASE_URL}/api/webhooks/dots/flow-completed
+   * Payload should include metadata.kloud_user_id (our user id) so we can set bank_details_completed_at.
+   */
+  @Post('flow-completed')
+  async flowCompleted(@Req() req: RawBodyRequest<Request>) {
+    const rawBody = req.rawBody;
+    const bodyStr =
+      rawBody instanceof Buffer ? rawBody.toString('utf8') : typeof rawBody === 'string' ? rawBody : null;
+
+    if (!bodyStr || bodyStr.length === 0) {
+      throw new HttpException('Missing request body', HttpStatus.BAD_REQUEST);
+    }
+
+    const webhookSecret = this.configService.get<string>('DOTS_WEBHOOK_SECRET')?.trim();
+    let body: Record<string, unknown>;
+
+    if (webhookSecret) {
+      const headers: Record<string, string> = {
+        'svix-id': req.headers['svix-id'] as string,
+        'svix-timestamp': req.headers['svix-timestamp'] as string,
+        'svix-signature': req.headers['svix-signature'] as string,
+      };
+      if (!headers['svix-id'] || !headers['svix-timestamp'] || !headers['svix-signature']) {
+        throw new HttpException(
+          'Missing Svix headers (svix-id, svix-timestamp, svix-signature)',
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+      try {
+        const wh = new Webhook(webhookSecret);
+        body = wh.verify(bodyStr, headers) as Record<string, unknown>;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Invalid webhook signature';
+        throw new HttpException(message, HttpStatus.UNAUTHORIZED);
+      }
+    } else {
+      try {
+        body = JSON.parse(bodyStr) as Record<string, unknown>;
+      } catch {
+        throw new HttpException('Invalid JSON body', HttpStatus.BAD_REQUEST);
+      }
+    }
+
+    const kloudUserId = this.extractKloudUserId(body);
+    if (!kloudUserId) {
+      const structure = this.describeStructure(body);
+      console.warn('[Dots webhook flow-completed] Could not extract kloud_user_id. Body structure:', structure);
+      throw new HttpException(
+        'Missing metadata.kloud_user_id (our user id) in webhook payload',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const dotsUserId = this.extractDotsUserId(body);
+    const supabase = this.supabaseService.getServiceClient();
+    const { error } = await supabase
+      .from('users')
+      .update({
+        bank_details_completed_at: new Date().toISOString(),
+        ...(dotsUserId ? { dots_user_id: dotsUserId } : {}),
+      })
+      .eq('id', kloudUserId);
+
+    if (error) {
+      console.error('[Dots webhook flow-completed] Update users error:', error);
+      throw new HttpException('Failed to update user', HttpStatus.INTERNAL_SERVER_ERROR);
+    }
+    return { ok: true };
+  }
+
+  private extractKloudUserId(body: Record<string, unknown>): string | null {
+    const fromMeta = (m: unknown): string | null => {
+      if (m && typeof m === 'object' && typeof (m as Record<string, unknown>).kloud_user_id === 'string') {
+        const id = (m as Record<string, unknown>).kloud_user_id as string;
+        return id.trim() || null;
+      }
+      return null;
+    };
+    const data = body?.data as Record<string, unknown> | undefined;
+    const obj = data?.object as Record<string, unknown> | undefined;
+    return fromMeta(body?.metadata) ?? fromMeta(data?.metadata) ?? fromMeta(obj?.metadata) ?? null;
+  }
+
+  private extractDotsUserId(body: Record<string, unknown>): string | null {
+    const data = body?.data as Record<string, unknown> | undefined;
+    const obj = data?.object as Record<string, unknown> | undefined;
+    const id = body?.user_id ?? data?.user_id ?? obj?.user_id;
+    return typeof id === 'string' && id.trim() ? id.trim() : null;
   }
 
   /** UUID-like pattern for payout link ids from Dots (e.g. 84599a5f-83e6-49fe-9eb7-c4fbe0afc266) */

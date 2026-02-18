@@ -1,11 +1,26 @@
 import { NestFactory } from "@nestjs/core";
 import { ValidationPipe } from "@nestjs/common";
 import morgan from "morgan";
+import { config } from "dotenv";
+import { resolve } from "path";
+import { existsSync } from "fs";
 import { AppModule } from "./app.module";
 import { SupabaseService } from "./supabase/supabase.service";
 import { JwtExceptionFilter } from "./common/filters/jwt-exception.filter";
 
 async function bootstrap() {
+  const cwd = process.cwd();
+  const frontendEnvPaths = [
+    resolve(cwd, "..", "kloudboard-frontend", ".env.local"),
+    resolve(cwd, "kloudboard-frontend", ".env.local"),
+  ];
+  for (const p of frontendEnvPaths) {
+    if (existsSync(p)) {
+      config({ path: p, override: true });
+      break;
+    }
+  }
+
   const app = await NestFactory.create(AppModule, {
     rawBody: true, // required for webhook signature verification (e.g. Dots/Svix)
   });
