@@ -63,6 +63,25 @@ export class VideosController {
     return { service, video };
   }
 
+  private async insertActivity(
+    service: any,
+    videoId: string,
+    userId: string,
+    actionType: string,
+    entityType: string,
+    entityId: string | null,
+    details: Record<string, unknown>,
+  ): Promise<void> {
+    await service.from('video_activity').insert({
+      video_id: videoId,
+      user_id: userId,
+      action_type: actionType,
+      entity_type: entityType,
+      entity_id: entityId || null,
+      details: details || {},
+    });
+  }
+
   @Get()
   async getVideo(
     @Param('projectId') projectId: string,
@@ -87,12 +106,28 @@ export class VideosController {
     @Body() body: Record<string, unknown>,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
-    const service = this.supabaseService.getServiceClient();
+    const { service, video: currentVideo } = await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
     const allowed = ['title', 'description', 'status', 'due_date', 'template_id', 'updated_at'];
     const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
     for (const key of allowed) {
       if (body[key] !== undefined) updates[key] = body[key];
+    }
+    const userId = req.user.userId;
+    if (updates.status !== undefined && String(updates.status) !== String(currentVideo?.status)) {
+      await this.insertActivity(service, videoId, userId, 'update_status', 'video', null, {
+        from: currentVideo?.status ?? '',
+        to: updates.status,
+      });
+    }
+    if (updates.description !== undefined && String(updates.description) !== String(currentVideo?.description ?? '')) {
+      await this.insertActivity(service, videoId, userId, 'update_description', 'video', null, {});
+    }
+    if (updates.due_date !== undefined) {
+      const oldDate = currentVideo?.due_date ? new Date(currentVideo.due_date).toISOString() : null;
+      const newDate = updates.due_date ? new Date(updates.due_date as string).toISOString() : null;
+      if (oldDate !== newDate) {
+        await this.insertActivity(service, videoId, userId, 'update_due_date', 'video', null, {});
+      }
     }
     const { data: video, error } = await service.from('videos').update(updates).eq('id', videoId).eq('project_id', projectId).select().single();
     if (error) throw new HttpException(error.message || 'Failed to update video', HttpStatus.INTERNAL_SERVER_ERROR);
@@ -165,6 +200,12 @@ export class VideosController {
       throw new HttpException(error.message || 'Failed to add assignee', HttpStatus.INTERNAL_SERVER_ERROR);
     }
 
+    const { data: addedUser } = await service.from('users').select('full_name').eq('id', body.userId).single();
+    await this.insertActivity(service, videoId, req.user.userId, 'add_member', 'video_assignees', row?.id ?? null, {
+      member_name: (addedUser as any)?.full_name ?? null,
+      user_id: body.userId,
+    });
+
     // Notify the assigned user (fire-and-forget; don't fail the request if notification fails)
     try {
       const { data: video } = await service.from('videos').select('title').eq('id', videoId).single();
@@ -194,8 +235,13 @@ export class VideosController {
     await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
     if (!userId) throw new HttpException('userId is required', HttpStatus.BAD_REQUEST);
     const service = this.supabaseService.getServiceClient();
+    const { data: removedUser } = await service.from('users').select('full_name').eq('id', userId).single();
     const { error } = await service.from('video_assignees').delete().eq('video_id', videoId).eq('user_id', userId);
     if (error) throw new HttpException(error.message || 'Failed to remove assignee', HttpStatus.INTERNAL_SERVER_ERROR);
+    await this.insertActivity(service, videoId, req.user.userId, 'remove_member', 'video_assignees', null, {
+      member_name: (removedUser as any)?.full_name ?? null,
+      user_id: userId,
+    });
     return { success: true };
   }
 
@@ -287,6 +333,11 @@ export class VideosController {
       }
     }
 
+    if (result.data) {
+      await this.insertActivity(service, videoId, req.user.userId, 'add_checklist_item', 'video_checklist_items', (result.data as any)?.id, {
+        title: (result.data as any)?.title ?? title,
+      });
+    }
     return { item: result.data };
   }
 
@@ -301,10 +352,11 @@ export class VideosController {
     const accessToken = extractAccessToken(req);
     await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
+    const completed = body.is_completed ?? body.completed;
+    const { data: oldItem } = await service.from('video_checklist_items').select('title, is_completed').eq('id', itemId).eq('video_id', videoId).single();
     const updates: Record<string, unknown> = {};
     if (body.title !== undefined) updates.title = body.title;
     if (body.description !== undefined) updates.description = body.description;
-    const completed = body.is_completed ?? body.completed;
     if (completed !== undefined) updates.is_completed = completed;
     if (body.order_index !== undefined) updates.order_index = body.order_index;
     if (Object.keys(updates).length === 0) throw new HttpException('No valid fields to update', HttpStatus.BAD_REQUEST);
@@ -316,6 +368,12 @@ export class VideosController {
       .select()
       .single();
     if (error) throw new HttpException(error.message || 'Failed to update checklist item', HttpStatus.INTERNAL_SERVER_ERROR);
+    const titleForActivity = (item as any)?.title ?? (oldItem as any)?.title ?? 'Item';
+    if (completed === true && (oldItem as any)?.is_completed !== true) {
+      await this.insertActivity(service, videoId, req.user.userId, 'complete_checklist_item', 'video_checklist_items', itemId, { title: titleForActivity });
+    } else if (completed === false && (oldItem as any)?.is_completed === true) {
+      await this.insertActivity(service, videoId, req.user.userId, 'incomplete_checklist_item', 'video_checklist_items', itemId, { title: titleForActivity });
+    }
     return { item };
   }
 
@@ -329,8 +387,12 @@ export class VideosController {
     const accessToken = extractAccessToken(req);
     await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
+    const { data: oldItem } = await service.from('video_checklist_items').select('title').eq('id', itemId).eq('video_id', videoId).single();
     const { error } = await service.from('video_checklist_items').delete().eq('id', itemId).eq('video_id', videoId);
     if (error) throw new HttpException(error.message || 'Failed to delete checklist item', HttpStatus.INTERNAL_SERVER_ERROR);
+    await this.insertActivity(service, videoId, req.user.userId, 'delete_checklist_item', 'video_checklist_items', itemId, {
+      title: (oldItem as any)?.title ?? 'Item',
+    });
     return { success: true };
   }
 
@@ -375,6 +437,7 @@ export class VideosController {
       .select()
       .single();
     if (error) throw new HttpException(error.message || 'Failed to create comment', HttpStatus.INTERNAL_SERVER_ERROR);
+    await this.insertActivity(service, videoId, req.user.userId, 'add_comment', 'video_comments', comment?.id ?? null, {});
     return { comment };
   }
 
@@ -426,9 +489,23 @@ export class VideosController {
     const accessToken = extractAccessToken(req);
     await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
-    const { data: activity, error } = await service.from('video_activity').select('*').eq('video_id', videoId).order('created_at', { ascending: false }).limit(50);
+    const { data: activity, error } = await service
+      .from('video_activity')
+      .select('*')
+      .eq('video_id', videoId)
+      .order('created_at', { ascending: false })
+      .limit(50);
     if (error) return { activity: [] };
-    return { activity: activity || [] };
+    const rows = activity || [];
+    const userIds = [...new Set(rows.map((r: any) => r.user_id).filter(Boolean))];
+    let users: any[] = [];
+    if (userIds.length > 0) {
+      const { data: u } = await service.from('users').select('id, email, full_name, avatar_url').in('id', userIds);
+      users = u || [];
+    }
+    const userMap = new Map(users.map((u: any) => [u.id, u]));
+    const activityWithUser = rows.map((r: any) => ({ ...r, user: userMap.get(r.user_id) || null }));
+    return { activity: activityWithUser };
   }
 
   @Get('attachments')
@@ -553,6 +630,9 @@ export class VideosController {
           HttpStatus.INTERNAL_SERVER_ERROR,
         );
       }
+      await this.insertActivity(service, videoId, userId, 'add_attachment', 'video_attachments', (row as any)?.id ?? null, {
+        name: (row as any)?.name ?? name,
+      });
       return { ...row, file_url: result.url };
     } catch (err: any) {
       if (err instanceof BadRequestException || err instanceof HttpException) {
@@ -676,6 +756,9 @@ export class VideosController {
           HttpStatus.INTERNAL_SERVER_ERROR,
         );
       }
+      await this.insertActivity(service, videoId, userId, 'add_attachment', 'video_attachments', (row as any)?.id ?? null, {
+        name: (row as any)?.name ?? file.originalname ?? name,
+      });
       const attachment = { ...row, file_url: result.url };
       return attachment;
     } catch (err: any) {
@@ -739,6 +822,11 @@ export class VideosController {
     const service = this.supabaseService.getServiceClient();
     const { data: row, error } = await service.from('video_labels').insert({ video_id: videoId, label_id: body.labelId }).select().single();
     if (error) throw new HttpException(error.message || 'Failed to add label', HttpStatus.INTERNAL_SERVER_ERROR);
+    const { data: labelRow } = await service.from('project_labels').select('name').eq('id', body.labelId).single();
+    await this.insertActivity(service, videoId, req.user.userId, 'add_label', 'video_labels', (row as any)?.id ?? null, {
+      label_name: (labelRow as any)?.name ?? null,
+      label_id: body.labelId,
+    });
     return { label: row };
   }
 
@@ -753,8 +841,13 @@ export class VideosController {
     await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
     if (!labelId) throw new HttpException('labelId is required', HttpStatus.BAD_REQUEST);
     const service = this.supabaseService.getServiceClient();
+    const { data: labelRow } = await service.from('project_labels').select('name').eq('id', labelId).single();
     const { error } = await service.from('video_labels').delete().eq('video_id', videoId).eq('label_id', labelId);
     if (error) throw new HttpException(error.message || 'Failed to remove label', HttpStatus.INTERNAL_SERVER_ERROR);
+    await this.insertActivity(service, videoId, req.user.userId, 'remove_label', 'video_labels', null, {
+      label_name: (labelRow as any)?.name ?? null,
+      label_id: labelId,
+    });
     return { success: true };
   }
 

@@ -27,6 +27,7 @@ import { OnboardingModule } from "./onboarding/onboarding.module";
 import { SocialModule } from "./social/social.module";
 import { ScriptModule } from "./script/script.module";
 import { ParseTransactionModule } from "./parse-transaction/parse-transaction.module";
+import { UsersModule } from "./users/users.module";
 
 @Module({
   imports: [
@@ -64,6 +65,7 @@ import { ParseTransactionModule } from "./parse-transaction/parse-transaction.mo
     SocialModule,
     ScriptModule,
     ParseTransactionModule,
+    UsersModule,
   ],
   controllers: [TestController],
 })

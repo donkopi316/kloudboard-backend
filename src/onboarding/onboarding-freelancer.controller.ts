@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Put,
+  Patch,
   Body,
   Query,
   UseGuards,
@@ -25,7 +26,7 @@ export class OnboardingFreelancerController {
   constructor(
     private readonly supabaseService: SupabaseService,
     private readonly dotsService: DotsService,
-  ) {}
+  ) { }
 
   /**
    * Returns whether the current user needs freelancer onboarding (name, avatar, bank details)
@@ -105,7 +106,46 @@ export class OnboardingFreelancerController {
   }
 
   /**
-   * White-label: Create or ensure Dots recipient user for the current user. Idempotent.
+   * Save alternate payout preference (PayPal, Venmo, Cash App) for the current user.
+   * Requires users.payout_method and users.payout_details (jsonb) columns; sets bank_details_completed_at so onboarding considers payout step done.
+   */
+  @Patch('payout-preference')
+  async savePayoutPreference(
+    @Request() req: any,
+    @Body() body: { payout_method: string; payout_details?: Record<string, string> },
+  ) {
+    const userId = req.user?.userId;
+    if (!userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+    const method = (body?.payout_method || '').trim().toLowerCase();
+    if (!['paypal', 'venmo', 'cashapp'].includes(method)) {
+      throw new BadRequestException('payout_method must be one of: paypal, venmo, cashapp');
+    }
+    const details = body?.payout_details && typeof body.payout_details === 'object' ? body.payout_details : {};
+    const supabase = this.supabaseService.getServiceClient();
+    const { error } = await supabase
+      .from('users')
+      .update({
+        payout_method: method,
+        payout_details: details,
+        bank_details_completed_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', userId);
+    if (error) {
+      throw new HttpException(
+        error.message || 'Failed to save payout preference',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+    return { ok: true };
+  }
+
+  /**
+   * White-label: Create or ensure Dots recipient user for the current user.
+   * When the user submits a different country than the one stored (e.g. US after NO),
+   * we create a new Dots user so the dashboard shows the correct country (e.g. US).
    */
   @Post('dots-recipient')
   async createDotsRecipient(
@@ -117,10 +157,14 @@ export class OnboardingFreelancerController {
     if (!userId || !email) {
       throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
     }
+    const requestedCountry =
+      typeof body?.countryCode === 'string' && body.countryCode.trim()
+        ? body.countryCode.trim().toUpperCase().slice(0, 2)
+        : undefined;
     const supabase = this.supabaseService.getServiceClient();
     const { data: userRow, error: fetchError } = await supabase
       .from('users')
-      .select('full_name, dots_user_id')
+      .select('full_name, dots_user_id, dots_recipient_country')
       .eq('id', userId)
       .maybeSingle();
     if (fetchError) {
@@ -130,7 +174,13 @@ export class OnboardingFreelancerController {
       );
     }
     const existingDotsUserId = (userRow?.dots_user_id as string)?.trim();
-    if (existingDotsUserId) {
+    const storedCountry = (userRow?.dots_recipient_country as string)?.trim()?.toUpperCase() || null;
+    // Create a new Dots user when: they request a different country, or we never stored country (legacy).
+    const shouldCreateNew =
+      existingDotsUserId &&
+      requestedCountry &&
+      (storedCountry === null || storedCountry !== requestedCountry);
+    if (existingDotsUserId && !shouldCreateNew) {
       return { ok: true, dotsUserId: existingDotsUserId };
     }
     const meta = (req.user as { user_metadata?: { full_name?: string } })?.user_metadata;
@@ -149,9 +199,15 @@ export class OnboardingFreelancerController {
         countryCode: typeof body?.countryCode === 'string' ? body.countryCode : undefined,
         externalId: userId,
       });
+      const updatePayload: { dots_user_id: string; dots_recipient_country?: string } = {
+        dots_user_id: dotsUserId,
+      };
+      if (requestedCountry) {
+        updatePayload.dots_recipient_country = requestedCountry;
+      }
       const { error: updateError } = await supabase
         .from('users')
-        .update({ dots_user_id: dotsUserId })
+        .update(updatePayload)
         .eq('id', userId);
       if (updateError) {
         throw new HttpException(
@@ -339,6 +395,185 @@ export class OnboardingFreelancerController {
       return { ok: true };
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to add payout method';
+      throw new HttpException(message, HttpStatus.BAD_REQUEST, { cause: err });
+    }
+  }
+
+  /**
+   * White-label: Add PayPal payout method for the current user's Dots recipient.
+   * Requires recipient + compliance to be done first (same as bank). On success sets bank_details_completed_at.
+   */
+  @Put('dots-payout-method-paypal')
+  async addDotsPayPalPayoutMethod(
+    @Request() req: any,
+    @Body() body: { paypalEmail: string },
+  ) {
+    const userId = req.user?.userId;
+    if (!userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+    const email = (body?.paypalEmail || '').trim();
+    if (!email) {
+      throw new BadRequestException('paypalEmail is required');
+    }
+    const supabase = this.supabaseService.getServiceClient();
+    const { data: userRow, error: fetchError } = await supabase
+      .from('users')
+      .select('dots_user_id')
+      .eq('id', userId)
+      .maybeSingle();
+    if (fetchError) {
+      throw new HttpException(
+        fetchError.message || 'Failed to load user',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+    const dotsUserId = (userRow?.dots_user_id as string)?.trim();
+    if (!dotsUserId) {
+      throw new BadRequestException(
+        'Complete recipient and compliance steps first.',
+      );
+    }
+    try {
+      await this.dotsService.addPayPalPayoutMethod(dotsUserId, { email });
+      const updatePayload: Record<string, unknown> = {
+        bank_details_completed_at: new Date().toISOString(),
+        payout_method: 'paypal',
+        payout_details: { paypalEmail: email },
+      };
+      const { error: updateError } = await supabase
+        .from('users')
+        .update(updatePayload)
+        .eq('id', userId);
+      if (updateError) {
+        throw new HttpException(
+          updateError.message || 'Failed to update status',
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
+      return { ok: true };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to add PayPal payout method';
+      throw new HttpException(message, HttpStatus.BAD_REQUEST, { cause: err });
+    }
+  }
+
+  /**
+   * White-label: Add Venmo payout method for the current user's Dots recipient.
+   * Requires recipient + compliance to be done first (same as bank/PayPal). On success sets bank_details_completed_at.
+   */
+  @Put('dots-payout-method-venmo')
+  async addDotsVenmoPayoutMethod(
+    @Request() req: any,
+    @Body() body: { venmoPhone: string },
+  ) {
+    const userId = req.user?.userId;
+    if (!userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+    const phone = (body?.venmoPhone || '').replace(/\D/g, '').trim();
+    if (!phone || phone.length < 10) {
+      throw new BadRequestException('A valid Venmo phone number is required');
+    }
+    const supabase = this.supabaseService.getServiceClient();
+    const { data: userRow, error: fetchError } = await supabase
+      .from('users')
+      .select('dots_user_id')
+      .eq('id', userId)
+      .maybeSingle();
+    if (fetchError) {
+      throw new HttpException(
+        fetchError.message || 'Failed to load user',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+    const dotsUserId = (userRow?.dots_user_id as string)?.trim();
+    if (!dotsUserId) {
+      throw new BadRequestException(
+        'Complete recipient and compliance steps first.',
+      );
+    }
+    try {
+      await this.dotsService.addVenmoPayoutMethod(dotsUserId, {
+        phone: phone.length === 10 ? `1${phone}` : phone,
+      });
+      const updatePayload: Record<string, unknown> = {
+        bank_details_completed_at: new Date().toISOString(),
+        payout_method: 'venmo',
+        payout_details: { venmoPhone: body?.venmoPhone?.trim() || phone },
+      };
+      const { error: updateError } = await supabase
+        .from('users')
+        .update(updatePayload)
+        .eq('id', userId);
+      if (updateError) {
+        throw new HttpException(
+          updateError.message || 'Failed to update status',
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
+      return { ok: true };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to add Venmo payout method';
+      throw new HttpException(message, HttpStatus.BAD_REQUEST, { cause: err });
+    }
+  }
+
+  /**
+   * White-label: Add Cash App payout method for the current user's Dots recipient.
+   * Requires recipient + compliance to be done first (same as bank/PayPal/Venmo). On success sets bank_details_completed_at and payout preference.
+   */
+  @Put('dots-payout-method-cashapp')
+  async addDotsCashAppPayoutMethod(
+    @Request() req: any,
+    @Body() body: { cashTag: string },
+  ) {
+    const userId = req.user?.userId;
+    if (!userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+    const raw = (body?.cashTag || '').trim();
+    if (!raw) {
+      throw new BadRequestException('cashTag is required');
+    }
+    const supabase = this.supabaseService.getServiceClient();
+    const { data: userRow, error: fetchError } = await supabase
+      .from('users')
+      .select('dots_user_id')
+      .eq('id', userId)
+      .maybeSingle();
+    if (fetchError) {
+      throw new HttpException(
+        fetchError.message || 'Failed to load user',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+    const dotsUserId = (userRow?.dots_user_id as string)?.trim();
+    if (!dotsUserId) {
+      throw new BadRequestException(
+        'Complete recipient and compliance steps first.',
+      );
+    }
+    try {
+      await this.dotsService.addCashAppPayoutMethod(dotsUserId, { cashtag: raw });
+      const updatePayload: Record<string, unknown> = {
+        bank_details_completed_at: new Date().toISOString(),
+        payout_method: 'cashapp',
+        payout_details: { cashTag: raw },
+      };
+      const { error: updateError } = await supabase
+        .from('users')
+        .update(updatePayload)
+        .eq('id', userId);
+      if (updateError) {
+        throw new HttpException(
+          updateError.message || 'Failed to update status',
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
+      return { ok: true };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to add Cash App payout method';
       throw new HttpException(message, HttpStatus.BAD_REQUEST, { cause: err });
     }
   }

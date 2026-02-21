@@ -72,6 +72,7 @@ const US_STATE_TO_CODE: Record<string, string> = {
   'South Carolina': 'SC', 'South Dakota': 'SD', Tennessee: 'TN', Texas: 'TX',
   Utah: 'UT', Vermont: 'VT', Virginia: 'VA', Washington: 'WA', 'West Virginia': 'WV',
   Wisconsin: 'WI', Wyoming: 'WY', 'District of Columbia': 'DC', DC: 'DC',
+  'D.C.': 'DC', 'Washington, D.C.': 'DC', 'Washington D.C.': 'DC', 'Washington DC': 'DC',
 };
 
 export interface CreatePayoutLinkParams {
@@ -738,6 +739,16 @@ export class DotsService {
       } catch {
         message = text || response.statusText;
       }
+      // If the user already has a verified SSN/TIN on file, Dots returns a 403
+      // "Unable to change already verified SSN on user". In our product, we
+      // treat this as a non-fatal, idempotent success: the existing verified
+      // SSN remains and we allow the user to continue without changing it.
+      if (
+        response.status === 403 &&
+        /unable to change already verified ssn on user/i.test(message)
+      ) {
+        return;
+      }
       if (/date of birth does not match/i.test(message)) {
         message +=
           ' The date of birth must match the one on file with your tax authority for this tax ID. Use real matching data.';
@@ -880,6 +891,185 @@ export class DotsService {
       }
       throw new Error(
         `Dots add payout method failed (${response.status}): ${message}`,
+      );
+    }
+  }
+
+  /**
+   * White-label: Add a PayPal payout method for a Dots user.
+   * Same PUT users/:id/payout-methods endpoint with platform: 'paypal'.
+   * See https://docs.dots.dev/apireference/users/add-a-payout-method
+   */
+  async addPayPalPayoutMethod(
+    dotsUserId: string,
+    params: { email: string },
+  ): Promise<void> {
+    if (!this.authHeader || !dotsUserId?.trim()) {
+      throw new Error('Dots not configured or missing user id');
+    }
+    const email = (params.email || '').trim();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new Error('A valid PayPal email is required');
+    }
+    const url = `${this.baseUrl.replace(/\/$/, '')}/users/${encodeURIComponent(dotsUserId.trim())}/payout-methods`;
+    const body = {
+      platform: 'paypal',
+      email,
+      currency: 'usd',
+    };
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'PUT',
+        headers: {
+          Authorization: this.authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+    } catch (fetchErr) {
+      const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+      const isNetworkError =
+        msg === 'fetch failed' ||
+        /ECONNREFUSED|ETIMEDOUT|ENOTFOUND|network|socket/i.test(msg);
+      throw new Error(
+        isNetworkError
+          ? 'Unable to reach the payment provider. Please try again later or contact support.'
+          : `Payment provider request failed: ${msg}`,
+      );
+    }
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      throw new Error(
+        `Dots add PayPal payout method failed (${response.status}): ${message}`,
+      );
+    }
+  }
+
+  /**
+   * White-label: Add a Venmo payout method for a Dots user.
+   * Same PUT users/:id/payout-methods endpoint with platform: 'venmo'.
+   * See https://docs.dots.dev/apireference/users/add-a-payout-method
+   */
+  async addVenmoPayoutMethod(
+    dotsUserId: string,
+    params: { phone: string },
+  ): Promise<void> {
+    if (!this.authHeader || !dotsUserId?.trim()) {
+      throw new Error('Dots not configured or missing user id');
+    }
+    const phone = (params.phone || '').replace(/\D/g, '').trim();
+    if (!phone || phone.length < 10) {
+      throw new Error('A valid Venmo phone number is required');
+    }
+    const url = `${this.baseUrl.replace(/\/$/, '')}/users/${encodeURIComponent(dotsUserId.trim())}/payout-methods`;
+    const e164 = phone.length === 10 ? `1${phone}` : phone;
+    const body = {
+      platform: 'venmo',
+      phone_number: e164,
+      currency: 'usd',
+    };
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'PUT',
+        headers: {
+          Authorization: this.authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+    } catch (fetchErr) {
+      const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+      const isNetworkError =
+        msg === 'fetch failed' ||
+        /ECONNREFUSED|ETIMEDOUT|ENOTFOUND|network|socket/i.test(msg);
+      throw new Error(
+        isNetworkError
+          ? 'Unable to reach the payment provider. Please try again later or contact support.'
+          : `Payment provider request failed: ${msg}`,
+      );
+    }
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      if (/not supported for user's country|not available in your country/i.test(message)) {
+        throw new Error(
+          "Venmo isn't available in your country. Try PayPal or bank transfer instead.",
+        );
+      }
+      throw new Error(message);
+    }
+  }
+
+  /**
+   * White-label: Add a Cash App payout method for a Dots user.
+   * Uses the same users/:id/payout-methods endpoint with platform: 'cash_app'.
+   * The cashtag is sent without the leading '$' character.
+   */
+  async addCashAppPayoutMethod(
+    dotsUserId: string,
+    params: { cashtag: string },
+  ): Promise<void> {
+    if (!this.authHeader || !dotsUserId?.trim()) {
+      throw new Error('Dots not configured or missing user id');
+    }
+    const raw = (params.cashtag || '').trim();
+    const normalized = raw.startsWith('$') ? raw.slice(1) : raw;
+    if (!normalized) {
+      throw new Error('A valid Cash App $Cashtag is required');
+    }
+    const url = `${this.baseUrl.replace(/\/$/, '')}/users/${encodeURIComponent(dotsUserId.trim())}/payout-methods`;
+    const body = {
+      platform: 'cashapp',
+      cashtag: normalized,
+      currency: 'usd',
+    };
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'PUT',
+        headers: {
+          Authorization: this.authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+    } catch (fetchErr) {
+      const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+      const isNetworkError =
+        msg === 'fetch failed' ||
+        /ECONNREFUSED|ETIMEDOUT|ENOTFOUND|network|socket/i.test(msg);
+      throw new Error(
+        isNetworkError
+          ? 'Unable to reach the payment provider. Please try again later or contact support.'
+          : `Payment provider request failed: ${msg}`,
+      );
+    }
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      throw new Error(
+        `Dots add Cash App payout method failed (${response.status}): ${message}`,
       );
     }
   }
