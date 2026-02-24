@@ -2,6 +2,7 @@ import { Injectable, NotFoundException, InternalServerErrorException, ForbiddenE
 import { SupabaseService } from '../supabase/supabase.service';
 import { DotsService } from '../dots/dots.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { WalletService } from './wallet.service';
 
 @Injectable()
 export class EconomyService {
@@ -9,6 +10,7 @@ export class EconomyService {
     private supabaseService: SupabaseService,
     private dotsService: DotsService,
     private notificationsService: NotificationsService,
+    private walletService: WalletService,
   ) { }
 
 
@@ -330,6 +332,32 @@ export class EconomyService {
         }
       }
 
+      // Backfill freelancer_name from users when missing (so payment modal shows current profile name)
+      const userIdsNeedingName = [...new Set(
+        (payoutLines || [])
+          .filter((l: { freelancer_user_id?: string | null; freelancer_name?: string | null }) =>
+            l.freelancer_user_id && !(l.freelancer_name?.trim()))
+          .map((l: { freelancer_user_id: string }) => l.freelancer_user_id),
+      )];
+      if (userIdsNeedingName.length > 0) {
+        const { data: users } = await service
+          .from('users')
+          .select('id, full_name, email')
+          .in('id', userIdsNeedingName);
+        const userByName = new Map(
+          (users || []).map((u: { id: string; full_name?: string | null; email?: string | null }) => [
+            u.id,
+            (u.full_name?.trim() || u.email?.split('@')[0] || null) as string | null,
+          ]),
+        );
+        for (const line of payoutLines || []) {
+          if (line.freelancer_user_id && !(line.freelancer_name?.trim())) {
+            const name = userByName.get(line.freelancer_user_id);
+            if (name) line.freelancer_name = name;
+          }
+        }
+      }
+
       return { payout_lines: payoutLines || [], total: payoutLines?.length ?? 0 };
     } catch {
       return { payout_lines: [], total: 0 };
@@ -581,6 +609,7 @@ export class EconomyService {
     userId: string,
     payoutLineIds: string[],
     accessToken?: string,
+    paymentMethod: 'wallet' | 'dots' = 'dots',
   ) {
     const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
@@ -610,6 +639,31 @@ export class EconomyService {
       );
     }
 
+    for (const line of lines) {
+      const amountCents = Math.round(Number(line.amount) * 100);
+      if (amountCents <= 0) {
+        throw new BadRequestException(`Payout line ${line.id} has invalid amount`);
+      }
+    }
+
+    if (paymentMethod === 'wallet') {
+      const linesForDebit = lines.map((l: { id: string; amount: number }) => ({
+        id: l.id,
+        amount_cents: Math.round(Number(l.amount) * 100),
+      }));
+      await this.walletService.debitForPayout(userId, linesForDebit, projectId);
+      const { error: updateError } = await service
+        .from('payout_lines')
+        .update({ status: 'paid', initiated_by_user_id: userId })
+        .in('id', payoutLineIds)
+        .eq('project_id', projectId)
+        .eq('status', 'approved_unpaid');
+      if (updateError) {
+        throw new InternalServerErrorException(`Failed to mark payouts as paid: ${updateError.message}`);
+      }
+      return { success: true };
+    }
+
     const missingEmail = lines.find((l: { freelancer_email?: string | null }) => !l.freelancer_email?.trim());
     if (missingEmail) {
       throw new BadRequestException(
@@ -621,9 +675,6 @@ export class EconomyService {
 
     for (const line of lines) {
       const amountCents = Math.round(Number(line.amount) * 100);
-      if (amountCents <= 0) {
-        throw new BadRequestException(`Payout line ${line.id} has invalid amount`);
-      }
       const result = await this.dotsService.createPayoutLink({
         amountCents,
         currency: line.currency ?? 'USD',
@@ -634,7 +685,6 @@ export class EconomyService {
       linkResults.push({ lineId: line.id, dotsPayoutLinkId: result.id });
     }
 
-    // Mark as link_sent (pending claim); only move to paid when Dots webhook reports "claimed"
     const { error: updateError } = await service
       .from('payout_lines')
       .update({ status: 'link_sent' })
@@ -646,7 +696,6 @@ export class EconomyService {
       throw new Error(`Failed to mark payouts as link_sent: ${updateError.message}`);
     }
 
-    // Store who initiated the payout so we can notify them when payment is completed (column may not exist before migration)
     const { error: initiatorError } = await service
       .from('payout_lines')
       .update({ initiated_by_user_id: userId })
@@ -665,7 +714,6 @@ export class EconomyService {
         .eq('id', lineId)
         .eq('project_id', projectId);
       if (linkUpdateError) {
-        // Column may not exist if migration not run; non-fatal
         // eslint-disable-next-line no-console
         console.warn(`Could not set dots_payout_link_id for ${lineId}:`, linkUpdateError.message);
       }

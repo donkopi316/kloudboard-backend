@@ -17,8 +17,9 @@ const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 // Use api.x.com (avoids connect timeout when api.twitter.com is blocked or unreachable).
 const TWITTER_TOKEN_URL = 'https://api.x.com/2/oauth2/token';
 const TWITTER_TOKEN_TIMEOUT_MS = 30_000;
+const TIKTOK_TOKEN_URL = 'https://open.tiktokapis.com/v2/oauth/token/';
 
-const SUPPORTED_PLATFORMS = ['google', 'youtube', 'twitter'] as const;
+const SUPPORTED_PLATFORMS = ['google', 'youtube', 'twitter', 'tiktok'] as const;
 
 type StatePayload = {
   userId?: string;
@@ -90,6 +91,10 @@ export class SocialCallbackController {
 
     if (statePlatform === 'twitter') {
       return this.handleTwitterCallback(req, res, code, state, payload);
+    }
+
+    if (statePlatform === 'tiktok') {
+      return this.handleTikTokCallback(res, code, payload);
     }
 
     const clientId = this.config.get<string>('GOOGLE_CLIENT_ID');
@@ -227,7 +232,7 @@ export class SocialCallbackController {
 
   /** For popup OAuth: redirect to minimal page so popup never loads full app. */
   private getOAuthClosingPath(platform: string): string {
-    if (platform === 'twitter' || platform === 'youtube') return '/auth/oauth-closing.html';
+    if (platform === 'twitter' || platform === 'youtube' || platform === 'tiktok') return '/auth/oauth-closing.html';
     return this.getDefaultPath(platform);
   }
 
@@ -410,6 +415,163 @@ export class SocialCallbackController {
     } catch (e: any) {
       console.warn('[SocialCallback] Twitter error saving token:', e?.message);
       return this.redirectWithError(res, 'save_failed', '/auth/oauth-closing.html', 'twitter_connected');
+    }
+  }
+
+  private async handleTikTokCallback(
+    res: Response,
+    code: string,
+    payload: StatePayload,
+  ): Promise<void> {
+    const userId = payload.userId;
+    const codeVerifier = payload.codeVerifier;
+
+    if (!userId || !codeVerifier) {
+      return this.redirectWithError(res, 'invalid_state', this.getOAuthClosingPath('tiktok'));
+    }
+
+    const clientKey =
+      this.config.get<string>('TIKTOK_CLIENT_ID') ||
+      this.config.get<string>('NEXT_PUBLIC_TIKTOK_CLIENT_ID');
+    const clientSecret = this.config.get<string>('TIKTOK_CLIENT_SECRET');
+
+    if (!clientKey || !clientSecret) {
+      return this.redirectWithError(
+        res,
+        'not_configured',
+        this.getOAuthClosingPath('tiktok'),
+      );
+    }
+
+    const backendUrl = (
+      this.config.get<string>('BACKEND_URL') ||
+      this.config.get<string>('NEXT_PUBLIC_BACKEND_URL') ||
+      'http://localhost:5000'
+    ).replace(/\/$/, '').replace(/\/api\/?$/, '');
+
+    const explicitRedirect = this.config.get<string>('TIKTOK_REDIRECT_URI')?.trim();
+    const redirectUri =
+      explicitRedirect && explicitRedirect.length > 0
+        ? explicitRedirect
+        : `${backendUrl}/api/social/tiktok/callback`;
+
+    const body = new URLSearchParams({
+      client_key: clientKey,
+      client_secret: clientSecret,
+      code,
+      grant_type: 'authorization_code',
+      redirect_uri: redirectUri,
+      code_verifier: codeVerifier,
+    });
+
+    const tokenRes = await fetch(TIKTOK_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+
+    if (!tokenRes.ok) {
+      const errBody = await tokenRes.text().catch(() => '');
+      console.warn('[SocialCallback] TikTok token error:', tokenRes.status, errBody);
+      return this.redirectWithError(
+        res,
+        'token_exchange_failed',
+        this.getOAuthClosingPath('tiktok'),
+      );
+    }
+
+    const tokens = (await tokenRes.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      open_id?: string;
+      scope?: string;
+    };
+
+    const accessToken = tokens.access_token;
+    if (!accessToken) {
+      return this.redirectWithError(
+        res,
+        'no_access_token',
+        this.getOAuthClosingPath('tiktok'),
+      );
+    }
+
+    const refreshToken = tokens.refresh_token ?? null;
+    const expiresIn = tokens.expires_in ?? 86_400;
+    const tokenExpiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+
+    const frontendBase = (
+      this.config.get<string>('FRONTEND_URL') ||
+      this.config.get<string>('NEXT_PUBLIC_BASE_URL') ||
+      'http://localhost:3000'
+    ).replace(/\/api\/?$/, '').replace(/\/$/, '');
+
+    try {
+      const service = this.supabase.getServiceClient();
+      const row = {
+        user_id: userId,
+        platform: 'tiktok',
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        token_expires_at: tokenExpiresAt,
+        is_connected: true,
+        updated_at: new Date().toISOString(),
+        ...(tokens.open_id && { platform_user_id: tokens.open_id }),
+      };
+
+      const { error: upsertError } = await service
+        .from('social_connections')
+        .upsert(row, { onConflict: 'user_id,platform' });
+
+      if (upsertError) {
+        const msg = upsertError.message || '';
+        console.warn('[SocialCallback] TikTok social_connections upsert error:', msg, upsertError);
+        if (msg.includes('does not exist') || msg.includes('relation')) {
+          return this.redirectWithError(
+            res,
+            'migration_required',
+            this.getOAuthClosingPath('tiktok'),
+          );
+        }
+
+        const { data: existing } = await service
+          .from('social_connections')
+          .select('id')
+          .eq('user_id', userId)
+          .eq('platform', 'tiktok')
+          .maybeSingle();
+
+        const { error: fallbackError } = existing
+          ? await service
+            .from('social_connections')
+            .update(row)
+            .eq('user_id', userId)
+            .eq('platform', 'tiktok')
+          : await service.from('social_connections').insert(row);
+
+        if (fallbackError) {
+          console.warn(
+            '[SocialCallback] TikTok fallback save error:',
+            fallbackError.message,
+          );
+          return this.redirectWithError(
+            res,
+            'save_failed',
+            this.getOAuthClosingPath('tiktok'),
+          );
+        }
+      }
+
+      const redirectTo = `${frontendBase}/auth/oauth-closing.html?social_connected=tiktok`;
+      res.redirect(302, redirectTo);
+    } catch (e: any) {
+      console.warn('[SocialCallback] TikTok error saving token:', e?.message);
+      return this.redirectWithError(
+        res,
+        'save_failed',
+        this.getOAuthClosingPath('tiktok'),
+      );
     }
   }
 

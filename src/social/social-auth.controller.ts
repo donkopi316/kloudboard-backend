@@ -25,7 +25,7 @@ const OAUTH_CONFIGS: Record<string, { authUrl: string; scopes: string[]; clientI
     clientIdEnv: 'GOOGLE_CLIENT_ID',
   },
   instagram: { authUrl: 'https://api.instagram.com/oauth/authorize', scopes: ['user_profile', 'user_media'], clientIdEnv: 'INSTAGRAM_CLIENT_ID' },
-  tiktok: { authUrl: 'https://www.tiktok.com/auth/authorize/', scopes: ['user.info.basic', 'video.list'], clientIdEnv: 'NEXT_PUBLIC_TIKTOK_CLIENT_ID' },
+  tiktok: { authUrl: 'https://www.tiktok.com/v2/auth/authorize/', scopes: ['user.info.basic', 'video.list'], clientIdEnv: 'TIKTOK_CLIENT_ID' },
   facebook: { authUrl: 'https://www.facebook.com/v17.0/dialog/oauth', scopes: ['pages_show_list', 'pages_read_engagement', 'read_insights'], clientIdEnv: 'FACEBOOK_CLIENT_ID' },
   // X OAuth 2.0: use x.com (avoids "connection refused" in environments where twitter.com is blocked or unreachable).
   twitter: { authUrl: 'https://x.com/i/oauth2/authorize', scopes: ['users.read'], clientIdEnv: 'TWITTER_CLIENT_ID' },
@@ -66,6 +66,7 @@ export class SocialAuthController {
     const clientId = rawClientId?.trim();
     // Use BACKEND URL for redirect_uri so it's one fixed URI to add in Google Console (fixes redirect_uri_mismatch).
     const explicitGoogleRedirect = this.config.get<string>('GOOGLE_REDIRECT_URI');
+    const explicitTikTokRedirect = this.config.get<string>('TIKTOK_REDIRECT_URI');
     const backendUrl = (
       this.config.get<string>('BACKEND_URL') ||
       this.config.get<string>('NEXT_PUBLIC_BACKEND_URL') ||
@@ -82,10 +83,13 @@ export class SocialAuthController {
           explicitRedirect: this.config.get<string>('TWITTER_REDIRECT_URI')?.trim(),
         });
     } else {
-      redirectUri =
-        (p === 'google' || p === 'youtube') && explicitGoogleRedirect
-          ? explicitGoogleRedirect
-          : `${backendUrl}/api/social/${p}/callback`;
+      if ((p === 'google' || p === 'youtube') && explicitGoogleRedirect) {
+        redirectUri = explicitGoogleRedirect;
+      } else if (p === 'tiktok' && typeof explicitTikTokRedirect === 'string' && explicitTikTokRedirect.trim()) {
+        redirectUri = explicitTikTokRedirect.trim();
+      } else {
+        redirectUri = `${backendUrl}/api/social/${p}/callback`;
+      }
     }
     if (!clientId) {
       throw new HttpException(
@@ -132,7 +136,11 @@ export class SocialAuthController {
       authUrlStr = `${config.authUrl}?${params.toString()}`;
     } else {
       const authUrl = new URL(config.authUrl);
-      authUrl.searchParams.set('client_id', clientId);
+      if (p === 'tiktok') {
+        authUrl.searchParams.set('client_key', clientId);
+      } else {
+        authUrl.searchParams.set('client_id', clientId);
+      }
       authUrl.searchParams.set('redirect_uri', redirectUri);
       authUrl.searchParams.set('response_type', 'code');
       authUrl.searchParams.set('scope', config.scopes.join(' '));

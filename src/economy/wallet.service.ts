@@ -1,0 +1,632 @@
+import { Injectable, BadRequestException, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
+import { SupabaseService } from '../supabase/supabase.service';
+import { DotsService } from '../dots/dots.service';
+
+export type DepositMethod = 'bank_transfer' | 'card';
+
+export interface CreateDepositParams {
+  amountCents: number;
+  method: DepositMethod;
+  note?: string;
+}
+
+export interface DepositRecord {
+  id: string;
+  user_id: string;
+  amount_cents: number;
+  method: string;
+  note: string | null;
+  status: string;
+  created_at: string;
+  dots_transfer_id?: string | null;
+}
+
+export interface FundingSourceRecord {
+  id: string;
+  user_id: string;
+  type: string;
+  display_name: string | null;
+  last4: string | null;
+  metadata: unknown;
+  created_at: string;
+}
+
+export interface CreateWithdrawalParams {
+  amountCents: number;
+  note?: string;
+}
+
+export interface WithdrawalRecord {
+  id: string;
+  user_id: string;
+  amount_cents: number;
+  note: string | null;
+  status: string;
+  created_at: string;
+  dots_transfer_id?: string | null;
+}
+
+export interface PayoutDebitRecord {
+  id: string;
+  user_id: string;
+  amount_cents: number;
+  payout_line_id: string;
+  project_id: string;
+  created_at: string;
+  freelancer_name?: string | null;
+}
+
+@Injectable()
+export class WalletService {
+  private readonly logger = new Logger(WalletService.name);
+
+  constructor(
+    private readonly supabaseService: SupabaseService,
+    private readonly dotsService: DotsService,
+  ) { }
+
+  /**
+   * Create a wallet deposit request (add funds). For both bank_transfer and card, calls Dots
+   * deposit API so the deposit appears on the dots.dev dashboard (bank uses ACH; card is
+   * recorded the same way for ledger visibility).
+   */
+  async createDeposit(userId: string, params: CreateDepositParams, accessToken?: string): Promise<DepositRecord> {
+    if (!params.amountCents || params.amountCents <= 0) {
+      throw new BadRequestException('Amount must be a positive number');
+    }
+    const method = params.method === 'bank_transfer' || params.method === 'card' ? params.method : 'bank_transfer';
+
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+
+    const { data, error } = await supabase
+      .from('wallet_deposits')
+      .insert({
+        user_id: userId,
+        amount_cents: params.amountCents,
+        method,
+        note: params.note?.trim() || null,
+        status: 'pending',
+      })
+      .select('id, user_id, amount_cents, method, note, status, created_at, dots_transfer_id')
+      .single();
+
+    if (error) {
+      throw new InternalServerErrorException(`Failed to create deposit: ${error.message}`);
+    }
+
+    const record = data as DepositRecord;
+
+    try {
+      const { transferId, status } = await this.dotsService.depositToAppWallet(
+        params.amountCents,
+        record.id,
+      );
+      if (status === 'skipped') {
+        // Org keys not set: deposit recorded locally only; no Dots API call.
+        record.status = 'pending';
+      } else {
+        // Mirror Dots status more closely: only treat explicit "completed" as completed.
+        // "created" or "pending" remain pending until a later sync updates them.
+        const nextStatus = status === 'completed' ? 'completed' : 'pending';
+        await supabase
+          .from('wallet_deposits')
+          .update({
+            dots_transfer_id: transferId || null,
+            status: nextStatus,
+          })
+          .eq('id', record.id);
+        record.dots_transfer_id = transferId || null;
+        record.status = nextStatus;
+      }
+    } catch (dotsErr: unknown) {
+      const errMessage = dotsErr instanceof Error ? dotsErr.message : 'Deposit failed';
+      this.logger.error(`Wallet deposit Dots API error: ${errMessage}`);
+      await supabase
+        .from('wallet_deposits')
+        .update({ status: 'failed' })
+        .eq('id', record.id);
+      record.status = 'failed';
+      throw new InternalServerErrorException(
+        errMessage.includes('Dots deposit failed') ? errMessage : `Deposit failed: ${errMessage}`,
+      );
+    }
+
+    return record;
+  }
+
+  /**
+   * Create a wallet withdrawal (transfer money out). Calls Dots withdraw API so it appears on dots.dev Transfers dashboard.
+   */
+  async createWithdrawal(userId: string, params: CreateWithdrawalParams, accessToken?: string): Promise<WithdrawalRecord> {
+    if (!params.amountCents || params.amountCents <= 0) {
+      throw new BadRequestException('Amount must be a positive number');
+    }
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+
+    const { data, error } = await supabase
+      .from('wallet_withdrawals')
+      .insert({
+        user_id: userId,
+        amount_cents: params.amountCents,
+        note: params.note?.trim() || null,
+        status: 'pending',
+      })
+      .select('id, user_id, amount_cents, note, status, created_at, dots_transfer_id')
+      .single();
+
+    if (error) {
+      throw new InternalServerErrorException(`Failed to create withdrawal: ${error.message}`);
+    }
+
+    const record = data as WithdrawalRecord;
+
+    // Call Dots API in background so the HTTP response returns quickly; status will be updated via sync or next load.
+    this.dotsService
+      .withdrawFromAppWallet(params.amountCents, record.id)
+      .then(async ({ transferId, status }) => {
+        if (status === 'skipped') {
+          await supabase
+            .from('wallet_withdrawals')
+            .update({ status: 'completed' })
+            .eq('id', record.id);
+        } else {
+          const completedStatus = status === 'completed' || status === 'created' ? 'completed' : 'pending';
+          await supabase
+            .from('wallet_withdrawals')
+            .update({
+              dots_transfer_id: transferId || null,
+              status: completedStatus,
+            })
+            .eq('id', record.id);
+        }
+      })
+      .catch(async (dotsErr: unknown) => {
+        const errMessage = dotsErr instanceof Error ? dotsErr.message : 'Withdrawal failed';
+        this.logger.error(`Wallet withdrawal Dots API error: ${errMessage}`);
+        await supabase
+          .from('wallet_withdrawals')
+          .update({ status: 'failed' })
+          .eq('id', record.id);
+      });
+
+    return record;
+  }
+
+  /**
+   * List wallet withdrawals for the user.
+   */
+  async getWithdrawals(userId: string, accessToken?: string): Promise<WithdrawalRecord[]> {
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+
+    const { data, error } = await supabase
+      .from('wallet_withdrawals')
+      .select('id, user_id, amount_cents, note, status, created_at, dots_transfer_id')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      throw new InternalServerErrorException(`Failed to fetch withdrawals: ${error.message}`);
+    }
+    return (data ?? []) as WithdrawalRecord[];
+  }
+
+  /**
+   * Delete a wallet deposit. User can only delete their own.
+   */
+  async deleteDeposit(userId: string, depositId: string, accessToken?: string): Promise<void> {
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+
+    const { error } = await supabase
+      .from('wallet_deposits')
+      .delete()
+      .eq('id', depositId)
+      .eq('user_id', userId);
+
+    if (error) {
+      throw new InternalServerErrorException(`Failed to delete deposit: ${error.message}`);
+    }
+  }
+
+  /**
+   * Delete a wallet withdrawal. User can only delete their own.
+   */
+  async deleteWithdrawal(userId: string, withdrawalId: string, accessToken?: string): Promise<void> {
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+
+    const { error } = await supabase
+      .from('wallet_withdrawals')
+      .delete()
+      .eq('id', withdrawalId)
+      .eq('user_id', userId);
+
+    if (error) {
+      throw new InternalServerErrorException(`Failed to delete withdrawal: ${error.message}`);
+    }
+  }
+
+  /**
+   * Sync status of pending wallet deposits and withdrawals from Dots.
+   * Fetches each pending transfer from Dots API and updates our DB when status is completed or failed.
+   * Uses service client. Returns counts of updated rows.
+   */
+  async syncTransferStatus(): Promise<{ depositsUpdated: number; withdrawalsUpdated: number }> {
+    const supabase = this.supabaseService.getServiceClient();
+    let depositsUpdated = 0;
+    let withdrawalsUpdated = 0;
+
+    const { data: pendingDeposits } = await supabase
+      .from('wallet_deposits')
+      .select('id, dots_transfer_id')
+      .eq('status', 'pending')
+      .not('dots_transfer_id', 'is', null);
+
+    const mapDotsStatus = (s: string): 'completed' | 'failed' | null => {
+      const lower = s.toLowerCase();
+      if (lower === 'completed' || lower === 'succeeded' || lower === 'done') return 'completed';
+      if (lower === 'failed' || lower === 'cancelled' || lower === 'canceled') return 'failed';
+      return null;
+    };
+
+    for (const row of pendingDeposits ?? []) {
+      const tid = row.dots_transfer_id?.trim();
+      if (!tid) continue;
+      const transfer = await this.dotsService.getTransfer(tid);
+      if (!transfer) continue;
+      const mapped = mapDotsStatus(transfer.status);
+      if (mapped) {
+        const { error } = await supabase.from('wallet_deposits').update({ status: mapped }).eq('id', row.id);
+        if (!error) depositsUpdated++;
+      }
+    }
+
+    const { data: pendingWithdrawals } = await supabase
+      .from('wallet_withdrawals')
+      .select('id, dots_transfer_id')
+      .eq('status', 'pending')
+      .not('dots_transfer_id', 'is', null);
+
+    for (const row of pendingWithdrawals ?? []) {
+      const tid = row.dots_transfer_id?.trim();
+      if (!tid) continue;
+      const transfer = await this.dotsService.getTransfer(tid);
+      if (!transfer) continue;
+      const mapped = mapDotsStatus(transfer.status);
+      if (mapped) {
+        const { error } = await supabase.from('wallet_withdrawals').update({ status: mapped }).eq('id', row.id);
+        if (!error) withdrawalsUpdated++;
+      }
+    }
+
+    if (depositsUpdated > 0 || withdrawalsUpdated > 0) {
+      this.logger.log(`Wallet sync transfer status: deposits=${depositsUpdated} withdrawals=${withdrawalsUpdated}`);
+    }
+    return { depositsUpdated, withdrawalsUpdated };
+  }
+
+  /**
+   * Update wallet deposit/withdrawal status by Dots transfer id (e.g. from Dots webhook).
+   * Maps Dots status to our 'completed' | 'failed'. Returns whether a deposit or withdrawal was updated.
+   */
+  async updateTransferStatusByDotsTransferId(
+    dotsTransferId: string,
+    status: string,
+  ): Promise<{ depositUpdated: boolean; withdrawalUpdated: boolean }> {
+    const supabase = this.supabaseService.getServiceClient();
+    const tid = dotsTransferId?.trim();
+    if (!tid) return { depositUpdated: false, withdrawalUpdated: false };
+
+    const mapDotsStatus = (s: string): 'completed' | 'failed' | null => {
+      const lower = s.toLowerCase();
+      if (lower === 'completed' || lower === 'succeeded' || lower === 'done') return 'completed';
+      if (lower === 'failed' || lower === 'cancelled' || lower === 'canceled') return 'failed';
+      return null;
+    };
+    const mapped = mapDotsStatus(status);
+    if (!mapped) return { depositUpdated: false, withdrawalUpdated: false };
+
+    const { error: depError } = await supabase
+      .from('wallet_deposits')
+      .update({ status: mapped })
+      .eq('dots_transfer_id', tid);
+    const { error: wdrawError } = await supabase
+      .from('wallet_withdrawals')
+      .update({ status: mapped })
+      .eq('dots_transfer_id', tid);
+
+    const depositUpdated = !depError;
+    const withdrawalUpdated = !wdrawError;
+    if (depositUpdated || withdrawalUpdated) {
+      this.logger.log(
+        `Wallet webhook transfer status: dots_transfer_id=${tid} status=${mapped} deposit=${depositUpdated} withdrawal=${withdrawalUpdated}`,
+      );
+    }
+    return { depositUpdated, withdrawalUpdated };
+  }
+
+  /**
+   * List all wallet deposits and withdrawals with user display info (for cross-reference with Dots dashboard).
+   * Uses service client; call only from admin endpoint.
+   */
+  async getTransfersWithUsers(): Promise<{
+    deposits: Array<DepositRecord & { dots_transfer_id: string | null; user_email?: string | null; user_name?: string | null }>;
+    withdrawals: Array<WithdrawalRecord & { dots_transfer_id: string | null; user_email?: string | null; user_name?: string | null }>;
+  }> {
+    const supabase = this.supabaseService.getServiceClient();
+
+    const [depRes, wdrawRes] = await Promise.all([
+      supabase
+        .from('wallet_deposits')
+        .select('id, user_id, amount_cents, method, note, status, created_at, dots_transfer_id')
+        .order('created_at', { ascending: false }),
+      supabase
+        .from('wallet_withdrawals')
+        .select('id, user_id, amount_cents, note, status, created_at, dots_transfer_id')
+        .order('created_at', { ascending: false }),
+    ]);
+
+    if (depRes.error) throw new InternalServerErrorException(`Failed to fetch deposits: ${depRes.error.message}`);
+    if (wdrawRes.error) throw new InternalServerErrorException(`Failed to fetch withdrawals: ${wdrawRes.error.message}`);
+
+    const deposits = (depRes.data ?? []) as (DepositRecord & { dots_transfer_id: string | null })[];
+    const withdrawals = (wdrawRes.data ?? []) as (WithdrawalRecord & { dots_transfer_id: string | null })[];
+
+    const userIds = [...new Set([...deposits.map((d) => d.user_id), ...withdrawals.map((w) => w.user_id)])];
+    const userMap: Record<string, { email: string | null; full_name: string | null }> = {};
+
+    if (userIds.length > 0) {
+      const { data: users } = await supabase.from('users').select('id, email, full_name').in('id', userIds);
+      for (const u of users ?? []) {
+        userMap[u.id] = { email: u.email ?? null, full_name: u.full_name ?? null };
+      }
+    }
+
+    const withUser = <T extends { user_id: string }>(row: T & { dots_transfer_id?: string | null }) => {
+      const u = userMap[row.user_id];
+      return {
+        ...row,
+        dots_transfer_id: row.dots_transfer_id ?? null,
+        user_email: u?.email ?? null,
+        user_name: u?.full_name ?? null,
+      };
+    };
+
+    return {
+      deposits: deposits.map(withUser),
+      withdrawals: withdrawals.map(withUser),
+    };
+  }
+
+  /**
+   * Get user wallet balance in cents.
+   * Balance = sum(completed deposits) - sum(completed/pending withdrawals) - sum(payout debits).
+   */
+  async getBalance(userId: string): Promise<number> {
+    const service = this.supabaseService.getServiceClient();
+
+    const [depositsRes, withdrawalsRes, debitsRes] = await Promise.all([
+      service.from('wallet_deposits').select('amount_cents').eq('user_id', userId).eq('status', 'completed'),
+      service.from('wallet_withdrawals').select('amount_cents').eq('user_id', userId).in('status', ['completed', 'pending']),
+      service.from('wallet_payout_debits').select('amount_cents').eq('user_id', userId),
+    ]);
+
+    const deposits = (depositsRes.data ?? []) as { amount_cents: number }[];
+    const withdrawals = (withdrawalsRes.data ?? []) as { amount_cents: number }[];
+    const debits = (debitsRes.data ?? []) as { amount_cents: number }[];
+
+    const sum = (arr: { amount_cents: number }[]) => arr.reduce((s, r) => s + r.amount_cents, 0);
+    return Math.max(0, sum(deposits) - sum(withdrawals) - sum(debits));
+  }
+
+  /**
+   * Debit user wallet for payout lines (pay from wallet). Caller must have checked balance.
+   * Inserts one row per payout line. Uses service client (bypasses RLS).
+   */
+  async debitForPayout(
+    userId: string,
+    lines: { id: string; amount_cents: number }[],
+    projectId: string,
+  ): Promise<void> {
+    if (!lines.length) return;
+    const service = this.supabaseService.getServiceClient();
+    const totalCents = lines.reduce((s, l) => s + l.amount_cents, 0);
+    const balance = await this.getBalance(userId);
+    if (balance < totalCents) {
+      throw new BadRequestException(
+        `Insufficient wallet balance. Available: $${(balance / 100).toFixed(2)}, required: $${(totalCents / 100).toFixed(2)}`,
+      );
+    }
+    const rows = lines.map((l) => ({
+      user_id: userId,
+      amount_cents: l.amount_cents,
+      payout_line_id: l.id,
+      project_id: projectId,
+    }));
+    const { error } = await service.from('wallet_payout_debits').insert(rows);
+    if (error) {
+      throw new InternalServerErrorException(`Failed to debit wallet for payout: ${error.message}`);
+    }
+  }
+
+  /**
+   * List payout debits for the user (for wallet dashboard transaction list).
+   * Uses service client to join payout_lines for freelancer_name; filters by user_id.
+   */
+  async getPayoutDebits(userId: string): Promise<PayoutDebitRecord[]> {
+    const service = this.supabaseService.getServiceClient();
+    const { data: debits, error: debitsError } = await service
+      .from('wallet_payout_debits')
+      .select('id, user_id, amount_cents, payout_line_id, project_id, created_at')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false });
+
+    if (debitsError) {
+      if (debitsError.message?.includes('does not exist') || debitsError.message?.includes('relation')) {
+        return [];
+      }
+      throw new InternalServerErrorException(`Failed to fetch payout debits: ${debitsError.message}`);
+    }
+    const list = (debits ?? []) as PayoutDebitRecord[];
+    if (list.length === 0) return list;
+    const lineIds = list.map((d) => d.payout_line_id);
+    const { data: lines } = await service
+      .from('payout_lines')
+      .select('id, freelancer_name')
+      .in('id', lineIds);
+    const nameByLineId = new Map((lines ?? []).map((l: { id: string; freelancer_name?: string | null }) => [l.id, l.freelancer_name ?? null]));
+    list.forEach((d) => {
+      d.freelancer_name = nameByLineId.get(d.payout_line_id) ?? null;
+    });
+    return list;
+  }
+
+  /**
+   * List wallet deposits for the user (for persistent transaction list on wallet page).
+   */
+  async getDeposits(userId: string, accessToken?: string): Promise<DepositRecord[]> {
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+
+    const { data, error } = await supabase
+      .from('wallet_deposits')
+      .select('id, user_id, amount_cents, method, note, status, created_at, dots_transfer_id')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      throw new InternalServerErrorException(`Failed to fetch deposits: ${error.message}`);
+    }
+    return (data ?? []) as DepositRecord[];
+  }
+
+  /**
+   * Mark a user's pending deposit as completed (e.g. when Dots dashboard shows completed but sync hasn't updated).
+   * Only the deposit owner can do this; only pending deposits can be marked completed.
+   */
+  async markDepositCompleted(userId: string, depositId: string): Promise<DepositRecord> {
+    const supabase = this.supabaseService.getServiceClient();
+    const { data: row, error: fetchError } = await supabase
+      .from('wallet_deposits')
+      .select('id, user_id, amount_cents, method, note, status, created_at, dots_transfer_id')
+      .eq('id', depositId)
+      .single();
+
+    if (fetchError || !row) {
+      throw new NotFoundException('Deposit not found');
+    }
+    if ((row as { user_id: string }).user_id !== userId) {
+      throw new NotFoundException('Deposit not found');
+    }
+    if ((row as { status: string }).status !== 'pending') {
+      throw new BadRequestException('Only pending deposits can be marked as completed');
+    }
+
+    const { data: updated, error: updateError } = await supabase
+      .from('wallet_deposits')
+      .update({ status: 'completed' })
+      .eq('id', depositId)
+      .eq('user_id', userId)
+      .select('id, user_id, amount_cents, method, note, status, created_at, dots_transfer_id')
+      .single();
+
+    if (updateError || !updated) {
+      throw new InternalServerErrorException(`Failed to update deposit: ${updateError?.message ?? 'unknown'}`);
+    }
+    return updated as DepositRecord;
+  }
+
+  /** List saved funding sources (bank/card) for Add Funds. */
+  async getFundingSources(userId: string, accessToken?: string): Promise<FundingSourceRecord[]> {
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+
+    const { data, error } = await supabase
+      .from('wallet_funding_sources')
+      .select('id, user_id, type, display_name, last4, metadata, created_at')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      const msg = error.message ?? '';
+      if (msg.includes('schema cache') || msg.includes('could not find') || msg.includes('does not exist')) {
+        throw new InternalServerErrorException(
+          'Payment methods table is not set up. Run the migration: supabase/migrations/create_wallet_funding_sources.sql in Supabase SQL Editor, or run: node scripts/apply-wallet-funding-sources-migration.js',
+        );
+      }
+      throw new InternalServerErrorException(`Failed to fetch funding sources: ${error.message}`);
+    }
+    return (data ?? []) as FundingSourceRecord[];
+  }
+
+  /** Add a funding source (bank or card). For bank we store last4 only; never store full account/card. */
+  async addFundingSource(
+    userId: string,
+    params: { type: 'bank' | 'card'; display_name?: string; last4?: string; metadata?: Record<string, unknown> },
+    accessToken?: string,
+  ): Promise<FundingSourceRecord> {
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+
+    const { data, error } = await supabase
+      .from('wallet_funding_sources')
+      .insert({
+        user_id: userId,
+        type: params.type,
+        display_name: params.display_name?.trim() || null,
+        last4: params.last4?.replace(/\D/g, '').slice(-4) || null,
+        metadata: params.metadata ?? null,
+      })
+      .select('id, user_id, type, display_name, last4, metadata, created_at')
+      .single();
+
+    if (error) {
+      const msg = error.message ?? '';
+      if (msg.includes('schema cache') || msg.includes('could not find') || msg.includes('does not exist')) {
+        throw new InternalServerErrorException(
+          'Payment methods table is not set up. Run the migration: supabase/migrations/create_wallet_funding_sources.sql in Supabase SQL Editor, or run: node scripts/apply-wallet-funding-sources-migration.js',
+        );
+      }
+      throw new InternalServerErrorException(`Failed to add funding source: ${error.message}`);
+    }
+    return data as FundingSourceRecord;
+  }
+
+  /** Remove a funding source (card or bank). User can only delete their own. */
+  async deleteFundingSource(
+    userId: string,
+    fundingSourceId: string,
+    accessToken?: string,
+  ): Promise<void> {
+    const supabase = accessToken
+      ? await this.supabaseService.getAuthenticatedClient(accessToken)
+      : this.supabaseService.getClient();
+
+    const { error } = await supabase
+      .from('wallet_funding_sources')
+      .delete()
+      .eq('id', fundingSourceId)
+      .eq('user_id', userId);
+
+    if (error) {
+      const msg = error.message ?? '';
+      if (msg.includes('schema cache') || msg.includes('could not find') || msg.includes('does not exist')) {
+        throw new InternalServerErrorException(
+          'Payment methods table is not set up. Run the migration: supabase/migrations/create_wallet_funding_sources.sql in Supabase SQL Editor, or run: node scripts/apply-wallet-funding-sources-migration.js',
+        );
+      }
+      throw new InternalServerErrorException(`Failed to remove payment method: ${error.message}`);
+    }
+  }
+}

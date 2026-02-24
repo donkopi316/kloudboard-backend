@@ -296,6 +296,16 @@ export class AuthService {
   async syncFullNameToPayoutLines(userId: string, fullName: string): Promise<void> {
     const service = this.supabaseService.getServiceClient();
 
+    // Persist full_name to users so backfills (e.g. payout modal) show the current profile name
+    const { error: userError } = await service
+      .from('users')
+      .update({ full_name: fullName })
+      .eq('id', userId);
+
+    if (userError) {
+      console.warn('[AUTH SERVICE] Failed to sync full_name to users:', userError.message);
+    }
+
     const { error: payoutError } = await service
       .from('payout_lines')
       .update({ freelancer_name: fullName })

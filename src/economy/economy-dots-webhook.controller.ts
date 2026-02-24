@@ -10,6 +10,7 @@ import { Request } from 'express';
 import { ConfigService } from '@nestjs/config';
 import { Webhook } from 'svix';
 import { EconomyService } from './economy.service';
+import { WalletService } from './wallet.service';
 import { SupabaseService } from '../supabase/supabase.service';
 
 /**
@@ -25,6 +26,7 @@ import { SupabaseService } from '../supabase/supabase.service';
 export class EconomyDotsWebhookController {
   constructor(
     private readonly economyService: EconomyService,
+    private readonly walletService: WalletService,
     private readonly configService: ConfigService,
     private readonly supabaseService: SupabaseService,
   ) {}
@@ -170,6 +172,92 @@ export class EconomyDotsWebhookController {
       throw new HttpException('Failed to update user', HttpStatus.INTERNAL_SERVER_ERROR);
     }
     return { ok: true };
+  }
+
+  /**
+   * Webhook for Dots transfer status updates (e.g. transfer.completed, transfer.failed).
+   * Configure in Dots Dashboard → Manage Webhooks: add endpoint {BASE_URL}/api/webhooks/dots/transfer-status
+   * and subscribe to transfer events. Set DOTS_WEBHOOK_SECRET to verify signatures.
+   * Payload typically has transfer id and status in body.data.object.id and body.data.object.status (or similar).
+   */
+  @Post('transfer-status')
+  async transferStatus(@Req() req: RawBodyRequest<Request>) {
+    const rawBody = req.rawBody;
+    const bodyStr =
+      rawBody instanceof Buffer ? rawBody.toString('utf8') : typeof rawBody === 'string' ? rawBody : null;
+
+    if (!bodyStr || bodyStr.length === 0) {
+      throw new HttpException('Missing request body', HttpStatus.BAD_REQUEST);
+    }
+
+    const webhookSecret = this.configService.get<string>('DOTS_WEBHOOK_SECRET')?.trim();
+    let body: Record<string, unknown>;
+
+    if (webhookSecret) {
+      const headers: Record<string, string> = {
+        'svix-id': req.headers['svix-id'] as string,
+        'svix-timestamp': req.headers['svix-timestamp'] as string,
+        'svix-signature': req.headers['svix-signature'] as string,
+      };
+      if (!headers['svix-id'] || !headers['svix-timestamp'] || !headers['svix-signature']) {
+        throw new HttpException(
+          'Missing Svix headers (svix-id, svix-timestamp, svix-signature)',
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+      try {
+        const wh = new Webhook(webhookSecret);
+        body = wh.verify(bodyStr, headers) as Record<string, unknown>;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Invalid webhook signature';
+        throw new HttpException(message, HttpStatus.UNAUTHORIZED);
+      }
+    } else {
+      try {
+        body = JSON.parse(bodyStr) as Record<string, unknown>;
+      } catch {
+        throw new HttpException('Invalid JSON body', HttpStatus.BAD_REQUEST);
+      }
+    }
+
+    const { transferId, status } = this.extractTransferIdAndStatus(body);
+    if (!transferId || !status) {
+      const structure = this.describeStructure(body);
+      console.warn('[Dots webhook transfer-status] Could not extract transfer id/status. Body structure:', structure);
+      throw new HttpException(
+        'Missing transfer id or status (expected in body.data.object.id and body.data.object.status, or body.transfer_id and body.status)',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    try {
+      const result = await this.walletService.updateTransferStatusByDotsTransferId(transferId, status);
+      return { ok: true, depositUpdated: result.depositUpdated, withdrawalUpdated: result.withdrawalUpdated };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to update transfer status';
+      const statusCode =
+        error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, statusCode);
+    }
+  }
+
+  private extractTransferIdAndStatus(body: Record<string, unknown>): { transferId: string | null; status: string | null } {
+    const tryStr = (v: unknown): string | null =>
+      typeof v === 'string' && v.trim() ? v.trim() : null;
+
+    const data = body?.data as Record<string, unknown> | undefined;
+    const obj = data?.object as Record<string, unknown> | undefined;
+    const transferId =
+      tryStr(body?.transfer_id) ??
+      tryStr(body?.id) ??
+      tryStr(data?.transfer_id) ??
+      tryStr(data?.id) ??
+      (obj ? tryStr(obj.transfer_id) ?? tryStr(obj.id) : null);
+    const status =
+      tryStr(body?.status) ??
+      tryStr(data?.status) ??
+      (obj ? tryStr(obj.status) : null);
+    return { transferId, status };
   }
 
   private extractKloudUserId(body: Record<string, unknown>): string | null {

@@ -105,6 +105,22 @@ export class MeetingsController {
     }
   }
 
+  @Post('sync-from-google')
+  async syncFromGoogle(@Request() req: any) {
+    if (!req.user?.userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+    try {
+      return await this.meetingsService.syncMeetingsDeletedInGoogleForUser(req.user.userId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      throw new HttpException(
+        message || 'Failed to sync from Google Calendar',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
   @Get(':meetingId')
   async getMeeting(@Param('meetingId') meetingId: string) {
     try {

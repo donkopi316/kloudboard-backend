@@ -259,7 +259,7 @@ export class EconomyController {
   async executePayoutLines(
     @Param('projectId') projectId: string,
     @Request() req: any,
-    @Body() body: { payout_line_ids: string[] },
+    @Body() body: { payout_line_ids: string[]; payment_method?: 'wallet' | 'dots' },
   ) {
     try {
       const accessToken = extractAccessToken(req);
@@ -268,7 +268,8 @@ export class EconomyController {
         projectId,
         req.user.userId,
         body.payout_line_ids,
-        accessToken
+        accessToken,
+        body.payment_method ?? 'dots',
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to execute payouts';

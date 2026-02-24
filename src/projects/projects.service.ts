@@ -15,6 +15,42 @@ import { InviteTeamMemberDto } from './dto/invite-team-member.dto';
 import { randomUUID } from 'crypto';
 import { response } from 'express';
 
+/** Economy permission keys; freelancer/guest must not have these set to true. */
+const ECONOMY_PERMISSION_KEYS = [
+  'page_economy',
+  'economy_view_overview',
+  'economy_view_income',
+  'economy_view_expenses',
+  'economy_add_income',
+  'economy_add_expense',
+  'economy_edit_entries',
+  'economy_delete_entries',
+  'economy_view_payouts',
+  'economy_approve_payouts',
+  'economy_reject_payouts',
+  'economy_execute_payouts',
+  'economy_view_wallet',
+  'economy_request_payout',
+  'economy_view_team_earnings',
+  'economy_set_rates',
+  'economy_export_data',
+  'economy_view_upcoming',
+] as const;
+
+function sanitizeEconomyPermissionsForTier(
+  permissions: Record<string, unknown>,
+  roleTier: string,
+): Record<string, unknown> {
+  if (roleTier !== 'freelancer' && roleTier !== 'guest') {
+    return permissions;
+  }
+  const out = { ...permissions };
+  for (const key of ECONOMY_PERMISSION_KEYS) {
+    out[key] = false;
+  }
+  return out;
+}
+
 @Injectable()
 export class ProjectsService {
   constructor(
@@ -472,10 +508,18 @@ export class ProjectsService {
     const roleTier = ['admin', 'freelancer', 'guest'].includes(tier) ? tier : 'freelancer';
     const role = roleMapping[roleTier] ?? roleMapping.freelancer;
 
+    let permissionsToSave: Record<string, unknown> | undefined = body.permissions;
+    if (permissionsToSave != null && typeof permissionsToSave === 'object') {
+      permissionsToSave = sanitizeEconomyPermissionsForTier(
+        permissionsToSave as Record<string, unknown>,
+        roleTier,
+      );
+    }
+
     const updatePayload: Record<string, unknown> = {
       role_tier: roleTier,
       role,
-      ...(body.permissions !== undefined && { permissions: body.permissions }),
+      ...(permissionsToSave !== undefined && { permissions: permissionsToSave }),
     };
 
     const { data, error } = await service

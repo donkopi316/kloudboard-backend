@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
 const DEFAULT_API_BASE_URL = 'https://api.dots.dev/api/v2';
@@ -167,10 +167,13 @@ export interface DotsUserAddressParams {
 
 @Injectable()
 export class DotsService {
+  private readonly logger = new Logger(DotsService.name);
   private readonly clientId: string;
   private readonly apiKey: string;
   private readonly baseUrl: string;
   private readonly authHeader: string;
+  /** Organization-scoped auth (for routes like apps/deposit). Built when DOTS_ORG_* are set. */
+  private readonly orgAuthHeader: string;
 
   constructor(private readonly configService: ConfigService) {
     this.clientId = this.configService.get<string>('DOTS_CLIENT_ID') ?? '';
@@ -180,12 +183,23 @@ export class DotsService {
 
     if (!this.clientId || !this.apiKey) {
       this.authHeader = '';
-      return;
+    } else {
+      const credentials = Buffer.from(`${this.clientId}:${this.apiKey}`).toString(
+        'base64',
+      );
+      this.authHeader = `Basic ${credentials}`;
     }
-    const credentials = Buffer.from(`${this.clientId}:${this.apiKey}`).toString(
-      'base64',
-    );
-    this.authHeader = `Basic ${credentials}`;
+
+    const orgClientId = this.configService.get<string>('DOTS_ORG_CLIENT_ID') ?? '';
+    const orgApiKey = this.configService.get<string>('DOTS_ORG_API_KEY') ?? '';
+    if (!orgClientId || !orgApiKey) {
+      this.orgAuthHeader = '';
+    } else {
+      const orgCredentials = Buffer.from(`${orgClientId}:${orgApiKey}`).toString(
+        'base64',
+      );
+      this.orgAuthHeader = `Basic ${orgCredentials}`;
+    }
   }
 
   /**
@@ -523,6 +537,301 @@ export class DotsService {
       throw new Error('Dots returned no flow id or url: ' + JSON.stringify(data));
     }
     return { flowId, url: flowUrl };
+  }
+
+  /**
+   * Deposit funds into the app wallet via bank transfer (ACH). Used for Add Funds in wallet.
+   * This route is organization-scoped: use DOTS_ORG_CLIENT_ID and DOTS_ORG_API_KEY. App is identified by app_id in the URL path only.
+   * If org keys are not set, returns { status: 'skipped' } so the deposit is recorded locally only.
+   * See https://docs.dots.dev/apireference/apps/deposit-funds-into-app-wallet
+   */
+  async depositToAppWallet(
+    amountCents: number,
+    idempotencyKey: string,
+  ): Promise<{ transferId: string; status: string }> {
+    const appId = this.configService.get<string>('DOTS_APP_ID') ?? this.clientId;
+    if (!appId) {
+      this.logger.warn(
+        'Dots deposit skipped: no app id. Set DOTS_APP_ID or DOTS_CLIENT_ID. Deposit recorded locally only.',
+      );
+      return { transferId: '', status: 'skipped' };
+    }
+    const trimmed = appId.trim();
+    if (trimmed.startsWith('pk_dev_') || trimmed.startsWith('pk_live_')) {
+      throw new Error(
+        'Dots deposit requires the app UUID, not the publishable key. Set DOTS_APP_ID to your app\'s UUID (from Dots dashboard → select your app → Settings or API Management → App ID / UUID). Do not use the pk_dev_ or pk_live_ key here.',
+      );
+    }
+    if (!this.orgAuthHeader) {
+      this.logger.warn(
+        'Dots deposit skipped: organization keys not set. Set DOTS_ORG_CLIENT_ID and DOTS_ORG_API_KEY for deposits to appear on Dots dashboard. Deposit recorded locally only.',
+      );
+      return { transferId: '', status: 'skipped' };
+    }
+    const url = `${this.baseUrl.replace(/\/$/, '')}/apps/${encodeURIComponent(appId)}/deposit`;
+    this.logger.log(
+      `Dots deposit: calling API app_id=${appId} amountCents=${amountCents} (verify this app_id matches the app in your Dots dashboard)`,
+    );
+    const body = {
+      amount: amountCents,
+      idempotency_key: idempotencyKey,
+    };
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: this.orgAuthHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      this.logger.error(
+        `Dots deposit failed status=${response.status} app_id=${appId} body=${message}`,
+      );
+      let hint = '';
+      if (/invalid uuid/i.test(message)) {
+        hint =
+          ' Use DOTS_APP_ID with your app\'s UUID from Dots dashboard (Settings or API Management), not the publishable key (pk_dev_/pk_live_).';
+      } else if (/no payment method registered/i.test(message) || /payment method.*registered/i.test(message)) {
+        hint =
+          ' Link a bank account (ACH) for your app in the Dots dashboard so the app wallet can receive deposits: Dots Dashboard → your App → Bank Account / Wallet settings, or use the Add App ACH Account API.';
+      }
+      throw new Error(
+        `Dots deposit failed (${response.status}): ${message}. App id used: ${appId}.${hint}`,
+      );
+    }
+    const data = (await (() => {
+      try {
+        return JSON.parse(text);
+      } catch {
+        return {};
+      }
+    })()) as { id?: string; status?: string };
+    const transferId = typeof data?.id === 'string' ? data.id : '';
+    const status = typeof data?.status === 'string' ? data.status : 'created';
+    this.logger.log(`Dots deposit success transferId=${transferId} status=${status} app_id=${appId}`);
+    return { transferId, status };
+  }
+
+  /**
+   * Withdraw funds from the app wallet. Creates a transfer on Dots so it appears on the dots.dev Transfers dashboard.
+   * Uses organization credentials. See https://docs.dots.dev/apireference/apps/withdraw-funds-from-app-wallet
+   */
+  async withdrawFromAppWallet(
+    amountCents: number,
+    idempotencyKey: string,
+  ): Promise<{ transferId: string; status: string }> {
+    const appId = this.configService.get<string>('DOTS_APP_ID') ?? this.clientId;
+    if (!appId) {
+      this.logger.warn(
+        'Dots withdraw skipped: no app id. Set DOTS_APP_ID or DOTS_CLIENT_ID. Withdrawal recorded locally only.',
+      );
+      return { transferId: '', status: 'skipped' };
+    }
+    const trimmed = appId.trim();
+    if (trimmed.startsWith('pk_dev_') || trimmed.startsWith('pk_live_')) {
+      throw new Error(
+        'Dots withdraw requires the app UUID, not the publishable key. Set DOTS_APP_ID to your app\'s UUID (from Dots dashboard → select your app → Settings or API Management → App ID / UUID). Do not use the pk_dev_ or pk_live_ key here.',
+      );
+    }
+    if (!this.orgAuthHeader) {
+      this.logger.warn(
+        'Dots withdraw skipped: organization keys not set. Set DOTS_ORG_CLIENT_ID and DOTS_ORG_API_KEY for withdrawals to appear on Dots dashboard. Withdrawal recorded locally only.',
+      );
+      return { transferId: '', status: 'skipped' };
+    }
+    const url = `${this.baseUrl.replace(/\/$/, '')}/apps/${encodeURIComponent(appId)}/withdraw`;
+    this.logger.log(
+      `Dots withdraw: calling API app_id=${appId} amountCents=${amountCents}`,
+    );
+    const body = {
+      amount: amountCents,
+      idempotency_key: idempotencyKey,
+    };
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: this.orgAuthHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      this.logger.error(
+        `Dots withdraw failed status=${response.status} app_id=${appId} body=${message}`,
+      );
+      let hint = '';
+      if (/invalid uuid/i.test(message)) {
+        hint =
+          ' Use DOTS_APP_ID with your app\'s UUID from Dots dashboard (Settings or API Management), not the publishable key (pk_dev_/pk_live_).';
+      } else if (/insufficient|balance|payment method/i.test(message)) {
+        hint =
+          ' Ensure the app wallet has sufficient balance and a linked bank account for withdrawals in the Dots dashboard.';
+      }
+      throw new Error(
+        `Dots withdraw failed (${response.status}): ${message}. App id used: ${appId}.${hint}`,
+      );
+    }
+    const data = (await (() => {
+      try {
+        return JSON.parse(text);
+      } catch {
+        return {};
+      }
+    })()) as { id?: string; status?: string };
+    const transferId = typeof data?.id === 'string' ? data.id : '';
+    const status = typeof data?.status === 'string' ? data.status : 'created';
+    this.logger.log(`Dots withdraw success transferId=${transferId} status=${status} app_id=${appId}`);
+    return { transferId, status };
+  }
+
+  /**
+   * Get a transfer by ID from Dots. Used to sync status for pending wallet deposits/withdrawals.
+   * Uses organization credentials. See https://docs.dots.dev/apireference/transfers/get-a-transfer
+   */
+  async getTransfer(transferId: string): Promise<{ status: string } | null> {
+    if (!transferId?.trim()) return null;
+    if (!this.orgAuthHeader) return null;
+    const url = `${this.baseUrl.replace(/\/$/, '')}/transfers/${encodeURIComponent(transferId.trim())}`;
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        headers: {
+          Authorization: this.orgAuthHeader,
+          'Content-Type': 'application/json',
+        },
+      });
+      const text = await response.text();
+      if (!response.ok) {
+        this.logger.warn(`Dots get transfer failed status=${response.status} transferId=${transferId}`);
+        return null;
+      }
+      const data = (await (() => {
+        try {
+          return JSON.parse(text);
+        } catch {
+          return {};
+        }
+      })()) as { id?: string; status?: string };
+      const status = typeof data?.status === 'string' ? data.status : '';
+      return status ? { status } : null;
+    } catch (err) {
+      this.logger.warn(`Dots get transfer error transferId=${transferId}: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
+  /**
+   * Add an ACH bank account for the app so the app wallet can receive deposits.
+   * Uses organization credentials. See https://docs.dots.dev/apireference/apps/add-app-ach-account
+   */
+  async addAppAchAccount(params: {
+    routingNumber: string;
+    accountNumber: string;
+    accountType: 'checking' | 'savings';
+    accountHolderName: string;
+  }): Promise<{ id?: string }> {
+    const appId = this.configService.get<string>('DOTS_APP_ID') ?? this.clientId;
+    if (!appId?.trim() || appId.trim().startsWith('pk_')) {
+      throw new Error('DOTS_APP_ID must be set to your app UUID (not a publishable key).');
+    }
+    if (!this.orgAuthHeader) {
+      throw new Error(
+        'Organization keys required. Set DOTS_ORG_CLIENT_ID and DOTS_ORG_API_KEY.',
+      );
+    }
+    const routing = params.routingNumber.replace(/\D/g, '');
+    const account = params.accountNumber.replace(/\D/g, '');
+    if (routing.length !== 9) {
+      throw new Error("Please enter a 9-digit routing number.");
+    }
+    if (account.length < 4) {
+      throw new Error('Please enter your account number.');
+    }
+    if (!isValidUsRoutingNumber(routing)) {
+      throw new Error("That routing number doesn't look right. Please check and try again.");
+    }
+
+    const body = {
+      routing_number: routing,
+      account_number: account,
+      account_type: params.accountType,
+      account_holder_name: params.accountHolderName.trim(),
+    };
+    this.logger.log(`Dots add app ACH account: app_id=${appId}`);
+    const base = this.baseUrl.replace(/\/$/, '');
+    const appPath = `/apps/${encodeURIComponent(appId.trim())}`;
+    // Try plural then singular path; for each path try POST then PUT (Dots may expect PUT).
+    const pathsToTry = [`${appPath}/ach-accounts`, `${appPath}/ach-account`];
+    const methodsToTry = ['POST', 'PUT'] as const;
+    let lastStatus = 0;
+    let lastMessage = '';
+    for (const path of pathsToTry) {
+      for (const method of methodsToTry) {
+        const url = `${base}${path}`;
+        const response = await fetch(url, {
+          method,
+          headers: {
+            Authorization: this.orgAuthHeader,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+        const text = await response.text();
+        if (response.ok) {
+          const data = (await (() => {
+            try {
+              return JSON.parse(text);
+            } catch {
+              return {};
+            }
+          })()) as { id?: string };
+          this.logger.log(`Dots add app ACH account success (${method} ${path})`);
+          return { id: data?.id };
+        }
+        lastStatus = response.status;
+        try {
+          const json = JSON.parse(text);
+          lastMessage = json.message ?? json.error ?? JSON.stringify(json);
+        } catch {
+          lastMessage = text || response.statusText;
+        }
+        this.logger.warn(`Dots add app ACH ${method} ${path} returned ${response.status}: ${lastMessage}`);
+        // If 405 Method Not Allowed, try next method; if 404, try next path; else fail.
+        if (response.status !== 405 && response.status !== 404) break;
+      }
+      if (lastStatus !== 405 && lastStatus !== 404) break;
+    }
+    this.logger.error(`Dots add app ACH failed status=${lastStatus} body=${lastMessage}`);
+    if (lastStatus === 404) {
+      throw new Error(
+        "We couldn't complete linking your bank account right now. Please try again later.",
+      );
+    }
+    if (lastStatus === 405) {
+      throw new Error(
+        "We couldn't complete linking your bank account right now. Please try again later.",
+      );
+    }
+    throw new Error(
+      "We couldn't link your bank account. Please check your details and try again, or try again later.",
+    );
   }
 
   /**
