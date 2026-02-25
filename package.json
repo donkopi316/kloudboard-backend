@@ -7,7 +7,7 @@
   "license": "UNLICENSED",
   "scripts": {
     "prebuild": "rimraf dist",
-    "build": "node --max-old-space-size=4096 ./node_modules/@nestjs/cli/bin/nest.js build",
+    "build": "NODE_OPTIONS='--max-old-space-size=4096' nest build",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "start": "nest start",
     "start:dev": "UNDICI_CONNECT_TIMEOUT=30000 nest start --watch",
