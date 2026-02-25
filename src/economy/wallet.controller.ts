@@ -21,57 +21,34 @@ export class WalletController {
       if (!userId) {
         throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
       }
-      // Sync from Dots first so DB status matches first image (dots.dev); then enrich with live Dots status
+      // Sync from Dots first so DB status matches first image (dots.dev)
       await this.walletService.syncTransferStatus();
       const [deposits, withdrawals, payoutDebits] = await Promise.all([
         this.walletService.getDeposits(userId, accessToken),
         this.walletService.getWithdrawals(userId, accessToken),
         this.walletService.getPayoutDebits(userId),
       ]);
-      // Enrich with live Dots status when available so the status column matches first image (dots.dev) as-is
-      const depositTx = await Promise.all(
-        deposits.map(async (d) => {
-          let status = d.status;
-          if (d.dots_transfer_id) {
-            const transfer = await this.dotsService.getTransfer(d.dots_transfer_id);
-            if (transfer?.status) status = transfer.status.toLowerCase();
-          } else {
-            status = (status ?? '').toLowerCase();
-          }
-          return {
-            id: d.id,
-            type: 'deposit' as const,
-            amount: d.amount_cents / 100,
-            amount_cents: d.amount_cents,
-            description: d.note
-              ? `${d.note} (${d.method === 'card' ? 'Card' : 'Bank Transfer'})`
-              : `Deposit via ${d.method === 'card' ? 'Card' : 'Bank Transfer'}`,
-            date: d.created_at,
-            status,
-            method: d.method,
-          };
-        }),
-      );
-      const withdrawalTx = await Promise.all(
-        withdrawals.map(async (w) => {
-          let status = w.status;
-          if (w.dots_transfer_id) {
-            const transfer = await this.dotsService.getTransfer(w.dots_transfer_id);
-            if (transfer?.status) status = transfer.status.toLowerCase();
-          } else {
-            status = (status ?? '').toLowerCase();
-          }
-          return {
-            id: w.id,
-            type: 'withdrawal' as const,
-            amount: w.amount_cents / 100,
-            amount_cents: w.amount_cents,
-            description: w.note?.trim() || 'Withdrawal to bank account',
-            date: w.created_at,
-            status,
-          };
-        }),
-      );
+      const depositTx = deposits.map((d) => ({
+        id: d.id,
+        type: 'deposit' as const,
+        amount: d.amount_cents / 100,
+        amount_cents: d.amount_cents,
+        description: d.note
+          ? `${d.note} (${d.method === 'card' ? 'Card' : 'Bank Transfer'})`
+          : `Deposit via ${d.method === 'card' ? 'Card' : 'Bank Transfer'}`,
+        date: d.created_at,
+        status: (d.status ?? '').toLowerCase(),
+        method: d.method,
+      }));
+      const withdrawalTx = withdrawals.map((w) => ({
+        id: w.id,
+        type: 'withdrawal' as const,
+        amount: w.amount_cents / 100,
+        amount_cents: w.amount_cents,
+        description: w.note?.trim() || 'Withdrawal to bank account',
+        date: w.created_at,
+        status: (w.status ?? '').toLowerCase(),
+      }));
       const payoutTx = payoutDebits.map((p) => ({
         id: p.id,
         type: 'payout' as const,
@@ -321,12 +298,17 @@ export class WalletController {
           HttpStatus.BAD_REQUEST,
         );
       }
+      const userId = req.user?.userId;
+      if (!userId) {
+        throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+      }
       const result = await this.dotsService.addAppAchAccount({
         routingNumber: body.routing_number.trim(),
         accountNumber: body.account_number.trim(),
         accountType: body.account_type === 'savings' ? 'savings' : 'checking',
         accountHolderName: body.account_holder_name.trim(),
       });
+      await this.walletService.recordAppAchLinked(userId);
       return { success: true, id: result?.id };
     } catch (error: any) {
       const message = error?.message ?? 'Failed to link app bank account';
@@ -337,6 +319,22 @@ export class WalletController {
         else if (msg.includes('(422)')) status = HttpStatus.UNPROCESSABLE_ENTITY;
         else status = HttpStatus.INTERNAL_SERVER_ERROR;
       }
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Get('app-ach-account/status')
+  @Header('Cache-Control', 'no-store')
+  async getAppAchAccountStatus(@Request() req: any) {
+    try {
+      const userId = req.user?.userId;
+      if (!userId) {
+        throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+      }
+      return await this.walletService.getAppAchStatus(userId);
+    } catch (error: any) {
+      const message = error?.message ?? 'Failed to check app bank account status';
+      const status = error?.status ?? error?.getStatus?.() ?? HttpStatus.INTERNAL_SERVER_ERROR;
       throw new HttpException(message, status);
     }
   }
@@ -376,6 +374,69 @@ export class WalletController {
       };
     } catch (error: any) {
       const message = error?.message ?? 'Withdrawal failed';
+      const status = error?.status ?? error?.getStatus?.() ?? HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Post('create-card-payment-intent')
+  async createCardPaymentIntent(
+    @Request() req: any,
+    @Body() body: { amount: number },
+  ) {
+    try {
+      const userId = req.user?.userId;
+      if (!userId) {
+        throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+      }
+      const amount = Number(body?.amount);
+      if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+        throw new HttpException('Amount must be a positive number', HttpStatus.BAD_REQUEST);
+      }
+      const amountCents = Math.round(amount * 100);
+      const { clientSecret, paymentIntentId } =
+        await this.walletService.createPaymentIntentForCardDeposit(userId, amountCents);
+      return { client_secret: clientSecret, payment_intent_id: paymentIntentId };
+    } catch (error: any) {
+      const message = error?.message ?? 'Failed to create payment intent';
+      const status = error?.status ?? error?.getStatus?.() ?? HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Post('confirm-card-deposit')
+  async confirmCardDeposit(
+    @Request() req: any,
+    @Body() body: { payment_intent_id: string; note?: string },
+  ) {
+    try {
+      const userId = req.user?.userId;
+      if (!userId) {
+        throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+      }
+      const paymentIntentId = body?.payment_intent_id?.trim();
+      if (!paymentIntentId) {
+        throw new HttpException('payment_intent_id is required', HttpStatus.BAD_REQUEST);
+      }
+      const record = await this.walletService.createDepositFromStripePaymentIntent(
+        userId,
+        paymentIntentId,
+        body?.note,
+      );
+      return {
+        success: true,
+        transaction: {
+          id: record.id,
+          amount: record.amount_cents / 100,
+          amount_cents: record.amount_cents,
+          method: record.method,
+          note: record.note,
+          status: record.status,
+          created_at: record.created_at,
+        },
+      };
+    } catch (error: any) {
+      const message = error?.message ?? 'Failed to confirm card deposit';
       const status = error?.status ?? error?.getStatus?.() ?? HttpStatus.INTERNAL_SERVER_ERROR;
       throw new HttpException(message, status);
     }

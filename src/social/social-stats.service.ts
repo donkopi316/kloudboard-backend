@@ -9,6 +9,8 @@ const TWITTER_USERS_ME_URL = 'https://api.x.com/2/users/me';
 /** When we already know X API returns 403 (e.g. Free tier), skip calling again for this long. */
 const TWITTER_403_BACKOFF_MS = 60 * 60 * 1000; // 1 hour
 const TWITTER_403_ERROR_PREFIX = 'Stats unavailable (X API';
+/** TikTok Display API v2: user info (stats) endpoint. */
+const TIKTOK_USER_INFO_URL = 'https://open.tiktokapis.com/v2/user/info/';
 
 @Injectable()
 export class SocialStatsService {
@@ -266,6 +268,25 @@ export class SocialStatsService {
     return Math.round((estimatedMonthlyImpressions / 1000) * cpm);
   }
 
+  /**
+   * Rough TikTok revenue estimate.
+   * TikTok's Display API does not expose earnings, so this mirrors the Twitter
+   * heuristic: estimate monthly views from followers + engagement and apply a
+   * conservative CPM. Result is stored in estimated_revenue; UI should label it
+   * as an estimate (not provided by TikTok).
+   */
+  private estimateTikTokRevenue(
+    followersCount: number,
+    likesCount: number,
+    videoCount: number,
+  ): number {
+    const avgLikesPerVideo = videoCount > 0 ? likesCount / videoCount : 0;
+    const estimatedMonthlyViews =
+      followersCount * 3 + avgLikesPerVideo * Math.min(videoCount, 200);
+    const cpm = 1.2; // $ per 1000 impressions (very conservative)
+    return Math.round((estimatedMonthlyViews / 1000) * cpm);
+  }
+
   async refreshTwitterStats(userId: string): Promise<void> {
     while (true) {
       const existing = this.twitterRefreshLocks.get(userId);
@@ -420,6 +441,153 @@ export class SocialStatsService {
       .eq('id', connection.id);
 
     this.logger.log(`[refreshTwitterStats] Refreshed stats for connection ${connection.id}`);
+  }
+
+  /**
+   * Refresh TikTok stats for a user. Uses Display API v2 /user/info/ endpoint.
+   * Requires user.info.stats scope (for follower_count, likes_count, video_count)
+   * and user.info.basic/profile for display information.
+   */
+  async refreshTikTokStats(userId: string): Promise<void> {
+    const supabase = this.supabase.getServiceClient();
+    const { data: connection, error: connError } = await supabase
+      .from('social_connections')
+      .select('id, access_token, refresh_token, token_expires_at, platform_user_id, connection_error, last_sync_at')
+      .eq('user_id', userId)
+      .eq('platform', 'tiktok')
+      .maybeSingle();
+
+    if (connError || !connection?.access_token) {
+      this.logger.warn(`[refreshTikTokStats] No TikTok connection for user ${userId}`);
+      throw new HttpException(
+        { error: 'no_connection', message: 'TikTok is not connected' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const accessToken = connection.access_token as string;
+
+    // Request stats + profile fields. Requires user.info.stats and user.info.basic/profile scopes.
+    const fields = [
+      'open_id',
+      'username',
+      'display_name',
+      'avatar_url_100',
+      'profile_deep_link',
+      'follower_count',
+      'likes_count',
+      'video_count',
+    ].join(',');
+
+    const url = new URL(TIKTOK_USER_INFO_URL);
+    url.searchParams.set('fields', fields);
+
+    const res = await fetch(url.toString(), {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      this.logger.warn(
+        `[refreshTikTokStats] TikTok API error: ${res.status} ${errText}`,
+      );
+      if (res.status === 401) {
+        throw new HttpException(
+          {
+            error: 'token_expired',
+            message: 'TikTok token expired. Please disconnect and reconnect your account.',
+          },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+      throw new HttpException(
+        { error: 'tiktok_api_error', message: 'Failed to fetch TikTok profile data' },
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+
+    const json = (await res.json()) as {
+      data?: {
+        user?: {
+          open_id?: string;
+          username?: string;
+          display_name?: string;
+          avatar_url_100?: string;
+          profile_deep_link?: string;
+          follower_count?: number;
+          likes_count?: number;
+          video_count?: number;
+        };
+      };
+    };
+
+    const user = json?.data?.user;
+    if (!user) {
+      this.logger.warn('[refreshTikTokStats] TikTok user info missing in response');
+      throw new HttpException(
+        { error: 'tiktok_api_error', message: 'TikTok user info missing in response' },
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+
+    const followersCount = user.follower_count ?? 0;
+    const likesCount = user.likes_count ?? 0;
+    const videoCount = user.video_count ?? 0;
+
+    const estimatedRevenue = this.estimateTikTokRevenue(
+      followersCount,
+      likesCount,
+      videoCount,
+    );
+
+    const now = new Date().toISOString();
+    const row = {
+      connection_id: connection.id,
+      subscribers_count: followersCount,
+      total_views: 0, // Display API does not expose view counts; requires Research API.
+      total_watch_hours: 0,
+      total_videos: videoCount,
+      estimated_revenue: estimatedRevenue,
+      ad_revenue: 0,
+      likes_count: likesCount,
+      comments_count: 0,
+      shares_count: 0,
+      period_start: null,
+      period_end: null,
+      fetched_at: now,
+    };
+
+    const { error: insertError } = await supabase
+      .from('social_channel_stats')
+      .insert(row);
+
+    if (insertError) {
+      this.logger.warn('[refreshTikTokStats] Insert error:', insertError.message);
+      throw new HttpException(
+        { error: 'save_failed', message: insertError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await supabase
+      .from('social_connections')
+      .update({
+        last_sync_at: now,
+        connection_error: null,
+        updated_at: now,
+        ...(user.username && { platform_username: user.username }),
+        ...(user.display_name && { platform_display_name: user.display_name }),
+        ...(user.avatar_url_100 && { platform_avatar_url: user.avatar_url_100 }),
+        ...(user.profile_deep_link && { channel_url: user.profile_deep_link }),
+        ...(user.open_id && { platform_user_id: user.open_id }),
+      })
+      .eq('id', connection.id);
+
+    this.logger.log(
+      `[refreshTikTokStats] Refreshed stats for TikTok connection ${connection.id}`,
+    );
   }
 
   /** Get all social connections for a user (bypasses RLS for reliable data). */

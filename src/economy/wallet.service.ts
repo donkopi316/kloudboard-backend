@@ -1,4 +1,6 @@
 import { Injectable, BadRequestException, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import Stripe from 'stripe';
 import { SupabaseService } from '../supabase/supabase.service';
 import { DotsService } from '../dots/dots.service';
 
@@ -59,11 +61,16 @@ export interface PayoutDebitRecord {
 @Injectable()
 export class WalletService {
   private readonly logger = new Logger(WalletService.name);
+  private readonly stripe: Stripe | null;
 
   constructor(
     private readonly supabaseService: SupabaseService,
     private readonly dotsService: DotsService,
-  ) { }
+    private readonly configService: ConfigService,
+  ) {
+    const secretKey = this.configService.get<string>('STRIPE_SECRET_KEY')?.trim();
+    this.stripe = secretKey ? new Stripe(secretKey) : null;
+  }
 
   /**
    * Create a wallet deposit request (add funds). For both bank_transfer and card, calls Dots
@@ -75,6 +82,15 @@ export class WalletService {
       throw new BadRequestException('Amount must be a positive number');
     }
     const method = params.method === 'bank_transfer' || params.method === 'card' ? params.method : 'bank_transfer';
+
+    if (method === 'bank_transfer') {
+      const linked = await this.isAppAchLinkedForUser(userId);
+      if (!linked) {
+        throw new BadRequestException(
+          'No payment method registered. Link your app bank account before adding funds via bank transfer.',
+        );
+      }
+    }
 
     const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
@@ -134,6 +150,80 @@ export class WalletService {
     }
 
     return record;
+  }
+
+  /**
+   * Create a Stripe PaymentIntent for a card-funded wallet deposit. Returns client_secret for frontend confirmCardPayment.
+   * Requires STRIPE_SECRET_KEY. Amount is in cents.
+   */
+  async createPaymentIntentForCardDeposit(
+    userId: string,
+    amountCents: number,
+  ): Promise<{ clientSecret: string; paymentIntentId: string }> {
+    if (!this.stripe) {
+      throw new BadRequestException(
+        'Card payments are not configured. Set STRIPE_SECRET_KEY to enable card deposits.',
+      );
+    }
+    if (!amountCents || amountCents < 100) {
+      throw new BadRequestException('Amount must be at least $1.00 (100 cents).');
+    }
+    const paymentIntent = await this.stripe.paymentIntents.create({
+      amount: amountCents,
+      currency: 'usd',
+      automatic_payment_methods: { enabled: true },
+      metadata: { wallet_deposit_user_id: userId },
+    });
+    const clientSecret = paymentIntent.client_secret;
+    const paymentIntentId = paymentIntent.id;
+    if (!clientSecret || !paymentIntentId) {
+      throw new InternalServerErrorException('Stripe did not return client_secret or id');
+    }
+    return { clientSecret, paymentIntentId };
+  }
+
+  /**
+   * After the client has confirmed the PaymentIntent with Stripe, create the wallet_deposits row and credit the user.
+   * Verifies the PaymentIntent is succeeded and amount matches.
+   */
+  async createDepositFromStripePaymentIntent(
+    userId: string,
+    paymentIntentId: string,
+    note?: string,
+  ): Promise<DepositRecord> {
+    if (!this.stripe) {
+      throw new BadRequestException('Card payments are not configured.');
+    }
+    const paymentIntent = await this.stripe.paymentIntents.retrieve(paymentIntentId);
+    if (paymentIntent.metadata?.wallet_deposit_user_id !== userId) {
+      throw new BadRequestException('PaymentIntent does not belong to this user.');
+    }
+    if (paymentIntent.status !== 'succeeded') {
+      throw new BadRequestException(
+        `Payment not completed (status: ${paymentIntent.status}). Confirm the payment on the client first.`,
+      );
+    }
+    const amountCents = paymentIntent.amount;
+    const supabase = this.supabaseService.getServiceClient();
+
+    const { data, error } = await supabase
+      .from('wallet_deposits')
+      .insert({
+        user_id: userId,
+        amount_cents: amountCents,
+        method: 'card',
+        note: note?.trim() || null,
+        status: 'completed',
+      })
+      .select('id, user_id, amount_cents, method, note, status, created_at, dots_transfer_id')
+      .single();
+
+    if (error) {
+      this.logger.error(`Stripe deposit insert failed: ${error.message}`);
+      throw new InternalServerErrorException(`Failed to record deposit: ${error.message}`);
+    }
+    this.logger.log(`Wallet card deposit created depositId=${(data as DepositRecord).id} paymentIntentId=${paymentIntentId}`);
+    return data as DepositRecord;
   }
 
   /**
@@ -277,10 +367,16 @@ export class WalletService {
       return null;
     };
 
-    for (const row of pendingDeposits ?? []) {
-      const tid = row.dots_transfer_id?.trim();
-      if (!tid) continue;
-      const transfer = await this.dotsService.getTransfer(tid);
+    // Fetch all pending deposit statuses from Dots in parallel (was sequential and caused 5–12s latency).
+    const depositRows = (pendingDeposits ?? []).filter((r) => r.dots_transfer_id?.trim());
+    const depositResults = await Promise.all(
+      depositRows.map(async (row) => {
+        const tid = row.dots_transfer_id!.trim();
+        const transfer = await this.dotsService.getTransfer(tid);
+        return { row, transfer };
+      }),
+    );
+    for (const { row, transfer } of depositResults) {
       if (!transfer) continue;
       const mapped = mapDotsStatus(transfer.status);
       if (mapped) {
@@ -295,10 +391,16 @@ export class WalletService {
       .eq('status', 'pending')
       .not('dots_transfer_id', 'is', null);
 
-    for (const row of pendingWithdrawals ?? []) {
-      const tid = row.dots_transfer_id?.trim();
-      if (!tid) continue;
-      const transfer = await this.dotsService.getTransfer(tid);
+    // Fetch all pending withdrawal statuses from Dots in parallel.
+    const withdrawalRows = (pendingWithdrawals ?? []).filter((r) => r.dots_transfer_id?.trim());
+    const withdrawalResults = await Promise.all(
+      withdrawalRows.map(async (row) => {
+        const tid = row.dots_transfer_id!.trim();
+        const transfer = await this.dotsService.getTransfer(tid);
+        return { row, transfer };
+      }),
+    );
+    for (const { row, transfer } of withdrawalResults) {
       if (!transfer) continue;
       const mapped = mapDotsStatus(transfer.status);
       if (mapped) {
@@ -628,5 +730,48 @@ export class WalletService {
       }
       throw new InternalServerErrorException(`Failed to remove payment method: ${error.message}`);
     }
+  }
+
+  /**
+   * Record that this user has completed "Link app bank account" (called after Dots add succeeds).
+   * Only this user will see "Connected successfully" from getAppAchStatus.
+   */
+  async recordAppAchLinked(userId: string): Promise<void> {
+    const appId = this.configService.get<string>('DOTS_APP_ID')?.trim();
+    if (!appId || !userId) return;
+    const supabase = this.supabaseService.getServiceClient();
+    const { error } = await supabase
+      .from('user_app_ach_linked')
+      .upsert(
+        { app_id: appId, user_id: userId, linked_at: new Date().toISOString() },
+        { onConflict: 'app_id,user_id' },
+      );
+    if (error) {
+      this.logger.warn(`Failed to record user app ACH linked: ${error.message}`);
+    }
+  }
+
+  /** True if this user has completed "Link app bank account" (per-user connected status). */
+  async isAppAchLinkedForUser(userId: string): Promise<boolean> {
+    const appId = this.configService.get<string>('DOTS_APP_ID')?.trim();
+    if (!appId || !userId) return false;
+    const supabase = this.supabaseService.getServiceClient();
+    const { data, error } = await supabase
+      .from('user_app_ach_linked')
+      .select('app_id')
+      .eq('app_id', appId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (error || !data) return false;
+    return true;
+  }
+
+  /**
+   * Per-user "connected" status: true only if this user has completed the link flow.
+   * Other users of the same app do not see "Connected successfully".
+   */
+  async getAppAchStatus(userId: string): Promise<{ connected: boolean }> {
+    const connected = await this.isAppAchLinkedForUser(userId);
+    return { connected };
   }
 }

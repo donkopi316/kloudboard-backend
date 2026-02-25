@@ -25,7 +25,8 @@ const OAUTH_CONFIGS: Record<string, { authUrl: string; scopes: string[]; clientI
     clientIdEnv: 'GOOGLE_CLIENT_ID',
   },
   instagram: { authUrl: 'https://api.instagram.com/oauth/authorize', scopes: ['user_profile', 'user_media'], clientIdEnv: 'INSTAGRAM_CLIENT_ID' },
-  tiktok: { authUrl: 'https://www.tiktok.com/v2/auth/authorize/', scopes: ['user.info.basic', 'video.list'], clientIdEnv: 'TIKTOK_CLIENT_ID' },
+  // TikTok: needs user.info.stats for follower_count/likes_count/video_count and user.info.basic/profile for display name, avatar, profile link.
+  tiktok: { authUrl: 'https://www.tiktok.com/v2/auth/authorize/', scopes: ['user.info.basic', 'user.info.stats', 'video.list'], clientIdEnv: 'TIKTOK_CLIENT_ID' },
   facebook: { authUrl: 'https://www.facebook.com/v17.0/dialog/oauth', scopes: ['pages_show_list', 'pages_read_engagement', 'read_insights'], clientIdEnv: 'FACEBOOK_CLIENT_ID' },
   // X OAuth 2.0: use x.com (avoids "connection refused" in environments where twitter.com is blocked or unreachable).
   twitter: { authUrl: 'https://x.com/i/oauth2/authorize', scopes: ['users.read'], clientIdEnv: 'TWITTER_CLIENT_ID' },
@@ -138,12 +139,13 @@ export class SocialAuthController {
       const authUrl = new URL(config.authUrl);
       if (p === 'tiktok') {
         authUrl.searchParams.set('client_key', clientId);
+        authUrl.searchParams.set('scope', config.scopes.join(','));
       } else {
         authUrl.searchParams.set('client_id', clientId);
+        authUrl.searchParams.set('scope', config.scopes.join(' '));
       }
       authUrl.searchParams.set('redirect_uri', redirectUri);
       authUrl.searchParams.set('response_type', 'code');
-      authUrl.searchParams.set('scope', config.scopes.join(' '));
       authUrl.searchParams.set('state', state);
       if (p === 'youtube' || p === 'google') {
         authUrl.searchParams.set('access_type', 'offline');
@@ -185,6 +187,8 @@ export class SocialAuthController {
       await this.statsService.refreshYouTubeStats(userId);
     } else if (p === 'twitter') {
       await this.statsService.refreshTwitterStats(userId);
+    } else if (p === 'tiktok') {
+      await this.statsService.refreshTikTokStats(userId);
     } else {
       throw new HttpException(
         { error: 'unsupported', message: `Stats refresh for ${p} is not yet supported` },

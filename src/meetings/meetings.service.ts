@@ -523,103 +523,109 @@ export class MeetingsService {
    */
   @Cron('*/15 * * * *', { timeZone: 'UTC' })
   async syncMeetingsDeletedInGoogle(): Promise<void> {
-    const supabase = this.supabaseService.getServiceClient();
+    try {
+      const supabase = this.supabaseService.getServiceClient();
 
-    const { data: usersWithGoogle, error: usersError } = await supabase
-      .from('users')
-      .select('id')
-      .not('google_refresh_token', 'is', null);
+      const { data: usersWithGoogle, error: usersError } = await supabase
+        .from('users')
+        .select('id')
+        .not('google_refresh_token', 'is', null);
 
-    if (usersError || !usersWithGoogle?.length) {
-      return;
-    }
+      if (usersError || !usersWithGoogle?.length) {
+        return;
+      }
 
-    const userIds = usersWithGoogle.map((u) => u.id).filter(Boolean);
-    const now = new Date();
-    const from = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
-    const to = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
+      const userIds = usersWithGoogle.map((u) => u.id).filter(Boolean);
+      const now = new Date();
+      const from = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
+      const to = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
 
-    let deleted = 0;
+      let deleted = 0;
 
-    // 1) Meetings with google_event_id: check by event ID
-    const { data: meetingsWithId, error: meetingsError } = await supabase
-      .from('meetings')
-      .select('id, organizer_id, google_event_id')
-      .not('google_event_id', 'is', null)
-      .in('organizer_id', userIds)
-      .gte('scheduled_for', from)
-      .lte('scheduled_for', to);
+      // 1) Meetings with google_event_id: check by event ID
+      const { data: meetingsWithId, error: meetingsError } = await supabase
+        .from('meetings')
+        .select('id, organizer_id, google_event_id')
+        .not('google_event_id', 'is', null)
+        .in('organizer_id', userIds)
+        .gte('scheduled_for', from)
+        .lte('scheduled_for', to);
 
-    if (!meetingsError && meetingsWithId?.length) {
-      for (const meeting of meetingsWithId) {
-        const organizerId = (meeting as { organizer_id?: string }).organizer_id;
-        const googleEventId = (meeting as { google_event_id?: string }).google_event_id;
-        if (!organizerId || !googleEventId) continue;
+      if (!meetingsError && meetingsWithId?.length) {
+        for (const meeting of meetingsWithId) {
+          const organizerId = (meeting as { organizer_id?: string }).organizer_id;
+          const googleEventId = (meeting as { google_event_id?: string }).google_event_id;
+          if (!organizerId || !googleEventId) continue;
 
-        const stillExists = await this.googleCalendarService.getEventOrNull(organizerId, googleEventId);
-        if (stillExists !== null) continue;
+          const stillExists = await this.googleCalendarService.getEventOrNull(organizerId, googleEventId);
+          if (stillExists !== null) continue;
 
-        const { error: delError } = await supabase
-          .from('meetings')
-          .delete()
-          .eq('id', (meeting as { id: string }).id);
+          const { error: delError } = await supabase
+            .from('meetings')
+            .delete()
+            .eq('id', (meeting as { id: string }).id);
 
-        if (!delError) {
-          deleted++;
-          this.logger.log(`[syncMeetingsDeletedInGoogle] Deleted meeting ${(meeting as { id: string }).id} (Google event ${googleEventId} no longer exists)`);
+          if (!delError) {
+            deleted++;
+            this.logger.log(`[syncMeetingsDeletedInGoogle] Deleted meeting ${(meeting as { id: string }).id} (Google event ${googleEventId} no longer exists)`);
+          }
         }
       }
-    }
 
-    // 2) Legacy meetings (no google_event_id but have meet_link): list Google events and remove if no match
-    const { data: legacyMeetings, error: legacyError } = await supabase
-      .from('meetings')
-      .select('id, organizer_id, title, scheduled_for, meet_link, google_meet_url, google_event_id')
-      .in('organizer_id', userIds)
-      .is('google_event_id', null)
-      .gte('scheduled_for', from)
-      .lte('scheduled_for', to);
+      // 2) Legacy meetings (no google_event_id but have meet_link): list Google events and remove if no match
+      const { data: legacyMeetings, error: legacyError } = await supabase
+        .from('meetings')
+        .select('id, organizer_id, title, scheduled_for, meet_link, google_meet_url, google_event_id')
+        .in('organizer_id', userIds)
+        .is('google_event_id', null)
+        .gte('scheduled_for', from)
+        .lte('scheduled_for', to);
 
-    if (!legacyError && legacyMeetings?.length) {
-      const withMeetLink = legacyMeetings.filter((m) => {
-        const link = (m as { meet_link?: string }).meet_link ?? '';
-        const url = (m as { google_meet_url?: string }).google_meet_url ?? '';
-        return (link && link.trim() !== '') || (url && url.trim() !== '');
-      });
-      for (const meeting of withMeetLink) {
-        const organizerId = (meeting as { organizer_id?: string }).organizer_id;
-        const title = (meeting as { title?: string }).title ?? '';
-        const scheduledFor = (meeting as { scheduled_for?: string }).scheduled_for;
-        if (!organizerId || !scheduledFor) continue;
-
-        const scheduled = new Date(scheduledFor).getTime();
-        const windowStart = new Date(scheduled - 60 * 60 * 1000).toISOString();
-        const windowEnd = new Date(scheduled + 60 * 60 * 1000).toISOString();
-        const googleEvents = await this.googleCalendarService.listEvents(organizerId, windowStart, windowEnd);
-
-        const normalizedTitle = title.trim();
-        const match = googleEvents.some((e) => {
-          const sameTitle = (e.summary ?? '').trim() === normalizedTitle;
-          const start = e.start ? new Date(e.start).getTime() : 0;
-          const sameTime = Math.abs(start - scheduled) < 2 * 60 * 1000;
-          return sameTitle && sameTime;
+      if (!legacyError && legacyMeetings?.length) {
+        const withMeetLink = legacyMeetings.filter((m) => {
+          const link = (m as { meet_link?: string }).meet_link ?? '';
+          const url = (m as { google_meet_url?: string }).google_meet_url ?? '';
+          return (link && link.trim() !== '') || (url && url.trim() !== '');
         });
-        if (match) continue;
+        for (const meeting of withMeetLink) {
+          const organizerId = (meeting as { organizer_id?: string }).organizer_id;
+          const title = (meeting as { title?: string }).title ?? '';
+          const scheduledFor = (meeting as { scheduled_for?: string }).scheduled_for;
+          if (!organizerId || !scheduledFor) continue;
 
-        const { error: delError } = await supabase
-          .from('meetings')
-          .delete()
-          .eq('id', (meeting as { id: string }).id);
+          const scheduled = new Date(scheduledFor).getTime();
+          const windowStart = new Date(scheduled - 60 * 60 * 1000).toISOString();
+          const windowEnd = new Date(scheduled + 60 * 60 * 1000).toISOString();
+          const googleEvents = await this.googleCalendarService.listEvents(organizerId, windowStart, windowEnd);
 
-        if (!delError) {
-          deleted++;
-          this.logger.log(`[syncMeetingsDeletedInGoogle] Deleted legacy meeting ${(meeting as { id: string }).id} (no matching event in Google: "${normalizedTitle}")`);
+          const normalizedTitle = title.trim();
+          const match = googleEvents.some((e) => {
+            const sameTitle = (e.summary ?? '').trim() === normalizedTitle;
+            const start = e.start ? new Date(e.start).getTime() : 0;
+            const sameTime = Math.abs(start - scheduled) < 2 * 60 * 1000;
+            return sameTitle && sameTime;
+          });
+          if (match) continue;
+
+          const { error: delError } = await supabase
+            .from('meetings')
+            .delete()
+            .eq('id', (meeting as { id: string }).id);
+
+          if (!delError) {
+            deleted++;
+            this.logger.log(`[syncMeetingsDeletedInGoogle] Deleted legacy meeting ${(meeting as { id: string }).id} (no matching event in Google: "${normalizedTitle}")`);
+          }
         }
       }
-    }
 
-    if (deleted > 0) {
-      this.logger.log(`[syncMeetingsDeletedInGoogle] Removed ${deleted} meeting(s) that were deleted in Google Calendar`);
+      if (deleted > 0) {
+        this.logger.log(`[syncMeetingsDeletedInGoogle] Removed ${deleted} meeting(s) that were deleted in Google Calendar`);
+      }
+    } catch (err) {
+      this.logger.warn(
+        `[syncMeetingsDeletedInGoogle] failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 }

@@ -13,15 +13,6 @@ import { EconomyService } from './economy.service';
 import { WalletService } from './wallet.service';
 import { SupabaseService } from '../supabase/supabase.service';
 
-/**
- * Webhook endpoint for Dots.dev payout link events (delivered via Svix).
- * Configure in Dots Dashboard → API Management → Manage Webhooks:
- * subscribe to the event that fires when a payout link is claimed,
- * and set the endpoint URL to: {BASE_URL}/api/webhooks/dots/payout-link-claimed
- *
- * Set DOTS_WEBHOOK_SECRET in env (from Dots/Svix dashboard) to verify signatures.
- * Payload can be: { "payout_link_id": "..." } or Svix-wrapped { "data": { "id": "..." } } or { "data": { "object": { "id": "..." } } }.
- */
 @Controller('api/webhooks/dots')
 export class EconomyDotsWebhookController {
   constructor(
@@ -29,7 +20,7 @@ export class EconomyDotsWebhookController {
     private readonly walletService: WalletService,
     private readonly configService: ConfigService,
     private readonly supabaseService: SupabaseService,
-  ) {}
+  ) { }
 
   @Post('payout-link-claimed')
   async payoutLinkClaimed(@Req() req: RawBodyRequest<Request>) {
@@ -102,11 +93,6 @@ export class EconomyDotsWebhookController {
     }
   }
 
-  /**
-   * Webhook for Dots flow completion (e.g. onboard + compliance + manage-payouts).
-   * Configure in Dots Dashboard to point to: {BASE_URL}/api/webhooks/dots/flow-completed
-   * Payload should include metadata.kloud_user_id (our user id) so we can set bank_details_completed_at.
-   */
   @Post('flow-completed')
   async flowCompleted(@Req() req: RawBodyRequest<Request>) {
     const rawBody = req.rawBody;
@@ -174,12 +160,6 @@ export class EconomyDotsWebhookController {
     return { ok: true };
   }
 
-  /**
-   * Webhook for Dots transfer status updates (e.g. transfer.completed, transfer.failed).
-   * Configure in Dots Dashboard → Manage Webhooks: add endpoint {BASE_URL}/api/webhooks/dots/transfer-status
-   * and subscribe to transfer events. Set DOTS_WEBHOOK_SECRET to verify signatures.
-   * Payload typically has transfer id and status in body.data.object.id and body.data.object.status (or similar).
-   */
   @Post('transfer-status')
   async transferStatus(@Req() req: RawBodyRequest<Request>) {
     const rawBody = req.rawBody;
@@ -284,10 +264,6 @@ export class EconomyDotsWebhookController {
   private static readonly UUID_REGEX =
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-  /**
-   * Extract Dots payout link id from various payload shapes (Svix/Dots wrappers).
-   * Tries known paths first, then scans for any UUID in id/payout_link_id fields.
-   */
   private extractPayoutLinkId(body: Record<string, unknown>): string | null {
     const tryId = (v: unknown): string | null => {
       if (typeof v !== 'string' || !v.trim()) return null;

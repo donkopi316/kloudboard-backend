@@ -58,20 +58,31 @@ export class GoogleCalendarService {
       grant_type: 'refresh_token',
     });
 
-    const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
-    });
+    try {
+      const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
 
-    if (!tokenRes.ok) {
-      const errText = await tokenRes.text();
-      this.logger.warn(`[getAccessTokenForUser] token refresh failed: ${tokenRes.status} ${errText}`);
+      if (!tokenRes.ok) {
+        const errText = await tokenRes.text();
+        this.logger.warn(
+          `[getAccessTokenForUser] token refresh failed: ${tokenRes.status} ${errText}`,
+        );
+        return null;
+      }
+
+      const data = (await tokenRes.json()) as { access_token?: string };
+      return data.access_token ?? null;
+    } catch (err) {
+      this.logger.warn(
+        `[getAccessTokenForUser] fetch to Google token endpoint failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
       return null;
     }
-
-    const data = (await tokenRes.json()) as { access_token?: string };
-    return data.access_token ?? null;
   }
 
   /**

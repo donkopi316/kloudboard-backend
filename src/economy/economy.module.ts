@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
 import { EconomyController } from './economy.controller';
 import { EconomyDotsWebhookController } from './economy-dots-webhook.controller';
 import { EconomyService } from './economy.service';
@@ -8,10 +9,11 @@ import { SupabaseModule } from '../supabase/supabase.module';
 import { AuthModule } from '../auth/auth.module';
 import { DotsModule } from '../dots/dots.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { StripeWebhookController } from '../stripe/stripe-webhook.controller';
 
 @Module({
-  imports: [SupabaseModule, AuthModule, DotsModule, NotificationsModule],
-  controllers: [EconomyController, EconomyDotsWebhookController, WalletController],
+  imports: [ConfigModule, SupabaseModule, AuthModule, DotsModule, NotificationsModule],
+  controllers: [EconomyController, EconomyDotsWebhookController, WalletController, StripeWebhookController],
   providers: [EconomyService, WalletService],
   exports: [EconomyService, WalletService],
 })

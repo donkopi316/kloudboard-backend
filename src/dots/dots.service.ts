@@ -703,12 +703,31 @@ export class DotsService {
 
   /**
    * Get a transfer by ID from Dots. Used to sync status for pending wallet deposits/withdrawals.
-   * Uses organization credentials. See https://docs.dots.dev/apireference/transfers/get-a-transfer
+   * Tries organization transfer endpoint first (app wallet deposit/withdraw IDs are org transfers),
+   * then falls back to GET /transfers/:id. Uses organization credentials.
+   * See https://docs.dots.dev/apireference/transfers/get-an-organization-transfer and get-a-transfer
    */
   async getTransfer(transferId: string): Promise<{ status: string } | null> {
     if (!transferId?.trim()) return null;
     if (!this.orgAuthHeader) return null;
-    const url = `${this.baseUrl.replace(/\/$/, '')}/transfers/${encodeURIComponent(transferId.trim())}`;
+    const tid = transferId.trim();
+    const base = this.baseUrl.replace(/\/$/, '');
+
+    // App wallet deposit/withdraw return org transfer IDs; GET /transfers/:id often returns 400 for those.
+    const orgResult = await this.getTransferByPath(`${base}/organization-transfers/${encodeURIComponent(tid)}`);
+    if (orgResult !== null) return orgResult;
+
+    const standardResult = await this.getTransferByPath(`${base}/transfers/${encodeURIComponent(tid)}`);
+    if (standardResult !== null) return standardResult;
+
+    this.logger.warn(`Dots get transfer failed (tried organization-transfers and transfers) transferId=${tid}`);
+    return null;
+  }
+
+  /**
+   * GET a transfer from the given URL with org auth. Returns { status } or null. Does not log.
+   */
+  private async getTransferByPath(url: string): Promise<{ status: string } | null> {
     try {
       const response = await fetch(url, {
         method: 'GET',
@@ -718,10 +737,7 @@ export class DotsService {
         },
       });
       const text = await response.text();
-      if (!response.ok) {
-        this.logger.warn(`Dots get transfer failed status=${response.status} transferId=${transferId}`);
-        return null;
-      }
+      if (!response.ok) return null;
       const data = (await (() => {
         try {
           return JSON.parse(text);
@@ -731,8 +747,7 @@ export class DotsService {
       })()) as { id?: string; status?: string };
       const status = typeof data?.status === 'string' ? data.status : '';
       return status ? { status } : null;
-    } catch (err) {
-      this.logger.warn(`Dots get transfer error transferId=${transferId}: ${err instanceof Error ? err.message : String(err)}`);
+    } catch {
       return null;
     }
   }
@@ -795,15 +810,22 @@ export class DotsService {
         });
         const text = await response.text();
         if (response.ok) {
-          const data = (await (() => {
-            try {
-              return JSON.parse(text);
-            } catch {
-              return {};
-            }
-          })()) as { id?: string };
+          let data: any = {};
+          try {
+            data = JSON.parse(text);
+          } catch {
+            data = {};
+          }
           this.logger.log(`Dots add app ACH account success (${method} ${path})`);
-          return { id: data?.id };
+          const id =
+            typeof data?.id === 'string'
+              ? data.id
+              : typeof data?.data?.id === 'string'
+                ? data.data.id
+                : typeof data?.ach_account?.id === 'string'
+                  ? data.ach_account.id
+                  : undefined;
+          return { id };
         }
         lastStatus = response.status;
         try {
@@ -832,6 +854,102 @@ export class DotsService {
     throw new Error(
       "We couldn't link your bank account. Please check your details and try again, or try again later.",
     );
+  }
+
+  /**
+   * Check whether the app has an ACH bank account linked.
+   * Returns a best-effort result; on configuration or network issues, returns null.
+   */
+  async getAppAchAccount(): Promise<{ id?: string } | null> {
+    const appId = this.configService.get<string>('DOTS_APP_ID') ?? this.clientId;
+    const trimmed = appId?.trim();
+    if (!trimmed || trimmed.startsWith('pk_')) {
+      this.logger.warn(
+        'Dots get app ACH account skipped: DOTS_APP_ID must be set to your app UUID (not a publishable key).',
+      );
+      return null;
+    }
+    if (!this.orgAuthHeader) {
+      this.logger.warn(
+        'Dots get app ACH account skipped: organization keys not set. Set DOTS_ORG_CLIENT_ID and DOTS_ORG_API_KEY.',
+      );
+      return null;
+    }
+
+    const base = this.baseUrl.replace(/\/$/, '');
+    const appPath = `/apps/${encodeURIComponent(trimmed)}`;
+    // Try singular and plural paths; API docs may use either.
+    const pathsToTry = [`${appPath}/ach-account`, `${appPath}/ach-accounts`];
+
+    for (const path of pathsToTry) {
+      const url = `${base}${path}`;
+      try {
+        const response = await fetch(url, {
+          method: 'GET',
+          headers: {
+            Authorization: this.orgAuthHeader,
+            'Content-Type': 'application/json',
+          },
+        });
+        const text = await response.text();
+
+        if (response.ok) {
+          let data: any = {};
+          try {
+            data = JSON.parse(text);
+          } catch {
+            data = {};
+          }
+
+          // Response may be a single object, an array, or wrapped (e.g. { data: [] }, { ach_account: {} }).
+          if (Array.isArray(data) && data.length > 0) {
+            const id = typeof data[0]?.id === 'string' ? data[0].id : undefined;
+            if (id != null) return { id };
+          }
+          if (Array.isArray(data?.data) && data.data.length > 0) {
+            const id = typeof data.data[0]?.id === 'string' ? data.data[0].id : undefined;
+            if (id != null) return { id };
+          }
+          if (typeof data?.id === 'string') {
+            return { id: data.id };
+          }
+          // Dots may return { ach_account: { id: "..." } } or { data: { id: "..." } } (single object).
+          const ach = data?.ach_account ?? data?.data;
+          if (ach && typeof ach === 'object' && typeof ach.id === 'string') {
+            return { id: ach.id };
+          }
+          if (ach && typeof ach === 'object') {
+            // Account object present but id may be missing; treat as linked.
+            return { id: typeof ach.id === 'string' ? ach.id : undefined };
+          }
+
+          // If the response shape is successful but contains no ACH accounts,
+          // treat this as "not linked" so the UI does not show a false positive.
+          this.logger.warn(
+            `Dots get app ACH account returned 200 but no accounts found for path=${path}: ${
+              text || '[empty body]'
+            }`,
+          );
+          return null;
+        }
+
+        if (response.status === 404) {
+          // No ACH account on this path; try the next path.
+          continue;
+        }
+
+        this.logger.warn(
+          `Dots get app ACH account ${path} returned ${response.status}: ${text || response.statusText}`,
+        );
+      } catch (err: any) {
+        this.logger.error(
+          `Dots get app ACH account failed for path=${path}: ${err?.message ?? String(err)}`,
+        );
+        break;
+      }
+    }
+
+    return null;
   }
 
   /**

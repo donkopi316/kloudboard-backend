@@ -464,11 +464,27 @@ export class SocialCallbackController {
       code_verifier: codeVerifier,
     });
 
-    const tokenRes = await fetch(TIKTOK_TOKEN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
-    });
+    let tokenRes: Awaited<ReturnType<typeof fetch>>;
+    try {
+      tokenRes = await fetch(TIKTOK_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
+    } catch (err: any) {
+      const msg =
+        err?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT'
+          ? 'Connection to TikTok timed out. Try again or check network.'
+          : err?.message || 'token_exchange_failed';
+      console.warn('[SocialCallback] TikTok token request failed:', msg);
+      return this.redirectWithError(
+        res,
+        'token_exchange_failed',
+        this.getOAuthClosingPath('tiktok'),
+        undefined,
+        msg,
+      );
+    }
 
     if (!tokenRes.ok) {
       const errBody = await tokenRes.text().catch(() => '');
