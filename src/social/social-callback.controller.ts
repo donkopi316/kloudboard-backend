@@ -598,6 +598,12 @@ export class SocialCallbackController {
       return this.redirectWithError(res, 'save_failed', this.getOAuthClosingPath('instagram'));
     }
 
+    try {
+      await this.statsService.refreshInstagramStats(userId);
+    } catch (e: any) {
+      console.warn('[SocialCallback] refresh Instagram stats after connect:', e?.message);
+    }
+
     const frontendBase =
       (this.config.get<string>('FRONTEND_URL') ||
         this.config.get<string>('NEXT_PUBLIC_BASE_URL') ||

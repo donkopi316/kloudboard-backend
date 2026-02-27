@@ -199,6 +199,8 @@ export class SocialAuthController {
       await this.statsService.refreshTwitterStats(userId);
     } else if (p === 'tiktok') {
       await this.statsService.refreshTikTokStats(userId);
+    } else if (p === 'instagram') {
+      await this.statsService.refreshInstagramStats(userId);
     } else {
       throw new HttpException(
         { error: 'unsupported', message: `Stats refresh for ${p} is not yet supported` },

@@ -1,5 +1,6 @@
 import { Injectable, Logger, HttpException, HttpStatus } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Cron } from '@nestjs/schedule';
 import { SupabaseService } from '../supabase/supabase.service';
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -11,6 +12,8 @@ const TWITTER_403_BACKOFF_MS = 60 * 60 * 1000; // 1 hour
 const TWITTER_403_ERROR_PREFIX = 'Stats unavailable (X API';
 /** TikTok Display API v2: user info (stats) endpoint. */
 const TIKTOK_USER_INFO_URL = 'https://open.tiktokapis.com/v2/user/info/';
+/** Instagram Graph API (Business accounts). */
+const FACEBOOK_GRAPH_URL = 'https://graph.facebook.com/v17.0';
 
 @Injectable()
 export class SocialStatsService {
@@ -588,6 +591,168 @@ export class SocialStatsService {
     this.logger.log(
       `[refreshTikTokStats] Refreshed stats for TikTok connection ${connection.id}`,
     );
+  }
+
+  /**
+   * Refresh Instagram Business/Creator stats. Uses Graph API profile and insights.
+   * Requires instagram_basic + instagram_manage_insights (and pages_show_list for connection).
+   */
+  async refreshInstagramStats(userId: string): Promise<void> {
+    const supabase = this.supabase.getServiceClient();
+    const { data: connection, error: connError } = await supabase
+      .from('social_connections')
+      .select('id, access_token, platform_user_id, connection_error, last_sync_at')
+      .eq('user_id', userId)
+      .eq('platform', 'instagram')
+      .maybeSingle();
+
+    if (connError || !connection?.access_token || !connection?.platform_user_id) {
+      this.logger.warn(`[refreshInstagramStats] No Instagram connection for user ${userId}`);
+      throw new HttpException(
+        { error: 'no_connection', message: 'Instagram is not connected' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const igUserId = connection.platform_user_id as string;
+    const accessToken = connection.access_token as string;
+
+    const profileFields = ['id', 'username', 'name', 'profile_picture_url', 'followers_count', 'media_count'].join(',');
+    const profileUrl = `${FACEBOOK_GRAPH_URL}/${igUserId}?fields=${encodeURIComponent(profileFields)}&access_token=${encodeURIComponent(accessToken)}`;
+
+    const profileRes = await fetch(profileUrl);
+    if (!profileRes.ok) {
+      const errBody = await profileRes.text().catch(() => '');
+      this.logger.warn(`[refreshInstagramStats] Profile API error: ${profileRes.status} ${errBody}`);
+      if (profileRes.status === 401) {
+        throw new HttpException(
+          { error: 'token_expired', message: 'Instagram token expired. Please reconnect your account.' },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+      throw new HttpException(
+        { error: 'instagram_api_error', message: 'Failed to fetch Instagram profile' },
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+
+    const profile = (await profileRes.json()) as {
+      id?: string;
+      username?: string;
+      name?: string;
+      profile_picture_url?: string;
+      followers_count?: number;
+      media_count?: number;
+    };
+
+    const followersCount = profile.followers_count ?? 0;
+    const mediaCount = profile.media_count ?? 0;
+
+    let totalReach = 0;
+    try {
+      const insightsUrl = `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=reach,impressions&period=days_28&access_token=${encodeURIComponent(accessToken)}`;
+      const insightsRes = await fetch(insightsUrl);
+      if (insightsRes.ok) {
+        const insights = (await insightsRes.json()) as {
+          data?: Array<{ name?: string; values?: Array<{ value?: string }> }>;
+        };
+        for (const item of insights.data ?? []) {
+          const val = item.values?.[0]?.value;
+          if (val != null) totalReach += parseInt(String(val), 10) || 0;
+        }
+      }
+    } catch (e) {
+      this.logger.warn('[refreshInstagramStats] Insights fetch failed (non-blocking):', (e as Error)?.message);
+    }
+
+    const now = new Date().toISOString();
+    const row = {
+      connection_id: connection.id,
+      subscribers_count: followersCount,
+      total_views: totalReach,
+      total_watch_hours: 0,
+      total_videos: mediaCount,
+      estimated_revenue: 0,
+      ad_revenue: 0,
+      likes_count: 0,
+      comments_count: 0,
+      shares_count: 0,
+      period_start: null,
+      period_end: null,
+      fetched_at: now,
+    };
+
+    const { error: insertError } = await supabase
+      .from('social_channel_stats')
+      .insert(row);
+
+    if (insertError) {
+      this.logger.warn('[refreshInstagramStats] Insert error:', insertError.message);
+      throw new HttpException(
+        { error: 'save_failed', message: insertError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await supabase
+      .from('social_connections')
+      .update({
+        last_sync_at: now,
+        connection_error: null,
+        updated_at: now,
+        ...(profile.username && { platform_username: profile.username }),
+        ...(profile.name && { platform_display_name: profile.name }),
+        ...(profile.profile_picture_url && { platform_avatar_url: profile.profile_picture_url }),
+        ...(profile.username && { channel_url: `https://www.instagram.com/${profile.username}` }),
+      })
+      .eq('id', connection.id);
+
+    this.logger.log(`[refreshInstagramStats] Refreshed stats for connection ${connection.id}`);
+  }
+
+  /** Run daily at 00:00 UTC. Refreshes social stats for all users with connected platforms. */
+  @Cron('0 0 * * *', { timeZone: 'UTC' })
+  async refreshAllUsersSocialStats(): Promise<void> {
+    const supabase = this.supabase.getServiceClient();
+    const { data: rows, error } = await supabase
+      .from('social_connections')
+      .select('user_id, platform, access_token, refresh_token')
+      .in('platform', ['youtube', 'twitter', 'tiktok', 'instagram']);
+
+    if (error) {
+      this.logger.warn('[refreshAllUsersSocialStats] Failed to load connections:', error.message);
+      return;
+    }
+
+    const byUser = new Map<string, string[]>();
+    for (const row of rows ?? []) {
+      const uid = row?.user_id;
+      const platform = typeof row?.platform === 'string' ? row.platform.toLowerCase() : '';
+      const hasToken = row?.access_token != null || row?.refresh_token != null;
+      if (!uid || !platform || !hasToken) continue;
+      if (!byUser.has(uid)) byUser.set(uid, []);
+      if (!byUser.get(uid)!.includes(platform)) byUser.get(uid)!.push(platform);
+    }
+
+    let done = 0;
+    let failed = 0;
+    for (const [userId, platforms] of byUser) {
+      for (const platform of platforms) {
+        try {
+          if (platform === 'youtube') await this.refreshYouTubeStats(userId);
+          else if (platform === 'twitter') await this.refreshTwitterStats(userId);
+          else if (platform === 'tiktok') await this.refreshTikTokStats(userId);
+          else if (platform === 'instagram') await this.refreshInstagramStats(userId);
+          done++;
+        } catch (e) {
+          failed++;
+          this.logger.warn(
+            `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${(e as Error)?.message}`,
+          );
+        }
+      }
+    }
+    this.logger.log(`[refreshAllUsersSocialStats] Done: ${done} refreshed, ${failed} failed`);
   }
 
   /** Get all social connections for a user (bypasses RLS for reliable data). */

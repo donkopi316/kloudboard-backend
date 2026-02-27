@@ -619,33 +619,45 @@ export class ProjectsService {
   async createVideo(
     projectId: string,
     userId: string,
-    body: { title: string; description?: string; status?: string; template_id?: string; due_date?: string },
+    body: { title: string; description?: string; status?: string; template_id?: string; due_date?: string; board_id?: string },
     accessToken?: string,
   ) {
     await this.ensureProjectAccess(projectId, userId, accessToken);
     const service = this.supabaseService.getServiceClient();
+    const boardId = body.board_id?.trim() || null;
+
     let status = body.status?.trim() || null;
     if (!status) {
-      const { data: stages } = await service
+      let stagesQuery = service
         .from('kanban_stages')
         .select('name')
-        .eq('project_id', projectId)
+        .eq('project_id', projectId);
+      if (boardId) {
+        stagesQuery = stagesQuery.eq('board_id', boardId);
+      }
+      const { data: stages } = await stagesQuery
         .order('order_index', { ascending: true })
         .limit(1);
       status = stages?.[0]?.name || 'add';
     }
     const finalStatus = status || 'add';
-    const { data: maxRow } = await service
+
+    let maxOrderQuery = service
       .from('videos')
       .select('order_index')
       .eq('project_id', projectId)
-      .eq('status', finalStatus)
+      .eq('status', finalStatus);
+    if (boardId) {
+      maxOrderQuery = maxOrderQuery.eq('board_id', boardId);
+    }
+    const { data: maxRow } = await maxOrderQuery
       .order('order_index', { ascending: false })
       .limit(1)
       .maybeSingle();
     const nextOrderIndex = (maxRow?.order_index != null && typeof maxRow.order_index === 'number')
       ? maxRow.order_index + 1
       : 0;
+
     const insertPayload: Record<string, unknown> = {
       project_id: projectId,
       title: body.title?.trim() || 'Untitled',
@@ -655,9 +667,15 @@ export class ProjectsService {
     };
     if (body.template_id) insertPayload.template_id = body.template_id;
     if (body.due_date) insertPayload.due_date = body.due_date;
-    const { data: video, error } = await service.from('videos').insert(insertPayload).select().single();
-    if (error) throw new Error(`Failed to create video: ${error.message}`);
-    return { video };
+    if (boardId) insertPayload.board_id = boardId;
+
+    let result = await service.from('videos').insert(insertPayload).select().single();
+    if (result.error && boardId && result.error.message?.includes('board_id')) {
+      delete insertPayload.board_id;
+      result = await service.from('videos').insert(insertPayload).select().single();
+    }
+    if (result.error) throw new Error(`Failed to create video: ${result.error.message}`);
+    return { video: result.data };
   }
 
   private async ensureProjectAccess(projectId: string, userId: string, _accessToken?: string) {
