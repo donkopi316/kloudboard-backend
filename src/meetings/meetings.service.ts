@@ -125,6 +125,14 @@ export class MeetingsService {
     const rawAttendees = createMeetingDto.attendees ?? [];
     this.logger.log(`[createMeeting] Request received with ${rawAttendees.length} attendee(s) from client`);
 
+    // Organizer email: used so we only send Google invite emails to external guests, not to the calendar owner.
+    const { data: organizerUser } = await supabase
+      .from('users')
+      .select('email')
+      .eq('id', userId)
+      .maybeSingle();
+    const organizerEmail = (organizerUser as { email?: string } | null)?.email?.trim() ?? undefined;
+
     const startIso = createMeetingDto.scheduledFor;
     const endIso =
       createMeetingDto.endTime ||
@@ -147,6 +155,7 @@ export class MeetingsService {
         startTime: startIso,
         endTime: endIso,
         attendees: attendeeList.length > 0 ? attendeeList : undefined,
+        organizerEmail,
       });
       if (calendarResult?.meetLink) {
         meetLink = calendarResult.meetLink;
@@ -230,7 +239,7 @@ export class MeetingsService {
       }
     }
 
-    return { success: true, data: data?.[0] };
+    return { success: true, data: data?.[0], googleEventCreated: !!googleEventId };
   }
 
 

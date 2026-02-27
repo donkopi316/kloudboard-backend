@@ -548,6 +548,8 @@ export class ProjectsService {
       .from('videos')
       .select('*')
       .eq('project_id', projectId)
+      .order('status')
+      .order('order_index', { ascending: true })
       .order('created_at', { ascending: false });
 
     if (error) {
@@ -632,11 +634,24 @@ export class ProjectsService {
         .limit(1);
       status = stages?.[0]?.name || 'add';
     }
+    const finalStatus = status || 'add';
+    const { data: maxRow } = await service
+      .from('videos')
+      .select('order_index')
+      .eq('project_id', projectId)
+      .eq('status', finalStatus)
+      .order('order_index', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const nextOrderIndex = (maxRow?.order_index != null && typeof maxRow.order_index === 'number')
+      ? maxRow.order_index + 1
+      : 0;
     const insertPayload: Record<string, unknown> = {
       project_id: projectId,
       title: body.title?.trim() || 'Untitled',
       description: body.description?.trim() || null,
-      status: status || 'add',
+      status: finalStatus,
+      order_index: nextOrderIndex,
     };
     if (body.template_id) insertPayload.template_id = body.template_id;
     if (body.due_date) insertPayload.due_date = body.due_date;
@@ -661,13 +676,16 @@ export class ProjectsService {
   }
 
 
-  async getCompletedVideos(projectId: string, userId: string, accessToken?: string) {
+  async getCompletedVideos(
+    projectId: string,
+    userId: string,
+    accessToken?: string,
+    allProjectsForUser?: boolean,
+  ) {
     try {
-      const supabase = accessToken
-        ? await this.supabaseService.getAuthenticatedClient(accessToken)
-        : this.supabaseService.getClient();
-
-      const { data: assignees, error: assigneesError } = await supabase
+      const service = this.supabaseService.getServiceClient();
+      // Use service client for video_assignees so RLS doesn't block the user from seeing their own assignments
+      const { data: assignees, error: assigneesError } = await service
         .from('video_assignees')
         .select('video_id')
         .eq('user_id', userId);
@@ -677,32 +695,52 @@ export class ProjectsService {
       }
 
       const videoIds = assignees.map((a: any) => a.video_id);
-      const { data: videos, error: videosError } = await supabase
+      let projectIdsToQuery: string[] = [projectId];
+
+      if (allProjectsForUser) {
+        const [membershipsRes, ownedRes] = await Promise.all([
+          service.from('project_members').select('project_id').eq('user_id', userId),
+          service.from('projects').select('id').eq('user_id', userId),
+        ]);
+        const fromMembers = (membershipsRes?.data || []) as { project_id: string }[];
+        const fromOwned = (ownedRes?.data || []) as { id: string }[];
+        const allIds = [...fromMembers.map((m) => m.project_id), ...fromOwned.map((p) => p.id)];
+        if (allIds.length > 0) {
+          projectIdsToQuery = [...new Set(allIds)];
+        }
+      }
+
+      const { data: videos, error: videosError } = await service
         .from('videos')
         .select(`
           id,
           title,
           status,
           completed_at,
-          payout_lines(amount, status)
+          payout_lines(amount, status, freelancer_user_id)
         `)
-        .eq('project_id', projectId)
+        .in('project_id', projectIdsToQuery)
         .in('id', videoIds)
         .eq('status', 'Completed')
         .order('completed_at', { ascending: false })
-        .limit(10);
+        .limit(50);
 
       if (videosError) {
         return { videos: [] };
       }
 
-      const transformedVideos = (videos || []).map((v: any) => ({
-        id: v.id,
-        title: v.title,
-        completed_at: v.completed_at || new Date().toISOString(),
-        payout_amount: v.payout_lines?.[0]?.amount,
-        payout_status: v.payout_lines?.[0]?.status,
-      }));
+      const transformedVideos = (videos || []).map((v: any) => {
+        const userLine = (v.payout_lines || []).find(
+          (pl: { freelancer_user_id?: string }) => pl.freelancer_user_id === userId,
+        );
+        return {
+          id: v.id,
+          title: v.title,
+          completed_at: v.completed_at || new Date().toISOString(),
+          payout_amount: userLine?.amount,
+          payout_status: userLine?.status,
+        };
+      });
 
       return { videos: transformedVideos };
     } catch {

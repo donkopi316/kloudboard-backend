@@ -233,6 +233,16 @@ export class ChatInboxService {
       .select();
 
     if (error) {
+      // In some dev environments the chat_inbox table may not exist yet.
+      // Instead of surfacing a 500 to the client, log and treat as a no-op.
+      const msg = error.message || '';
+      if (msg.includes('does not exist') || msg.includes('relation') || msg.includes('chat_inbox')) {
+        console.warn(
+          '[ChatInbox] markInboxReadBulk: chat_inbox table unavailable, treating as no-op:',
+          msg,
+        );
+        return { success: true, updated: 0 };
+      }
       throw new Error(`Failed to update inbox items: ${error.message}`);
     }
 

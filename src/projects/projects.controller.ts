@@ -12,6 +12,7 @@ import {
   Param,
   HttpException,
   HttpStatus,
+  Header,
 } from '@nestjs/common';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { ProjectsService } from './projects.service';
@@ -27,6 +28,7 @@ export class ProjectsController {
   constructor(private projectsService: ProjectsService) { }
 
   @Get(':projectId/videos/completed')
+  @Header('Cache-Control', 'no-store, no-cache, must-revalidate')
   async getCompletedVideos(
     @Param('projectId') projectId: string,
     @Query('userId') userId: string,
@@ -42,8 +44,14 @@ export class ProjectsController {
 
       const accessToken = extractAccessToken(req);
       const targetUserId = userId || req.user.userId;
+      const isOwnRequest = targetUserId === req.user.userId;
 
-      const result = await this.projectsService.getCompletedVideos(projectId, targetUserId, accessToken || undefined);
+      const result = await this.projectsService.getCompletedVideos(
+        projectId,
+        targetUserId,
+        accessToken || undefined,
+        isOwnRequest,
+      );
       return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : '';

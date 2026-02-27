@@ -221,7 +221,7 @@ export class EconomyService {
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 
-      await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
+      await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy', 'economy_view_overview', 'economy_view_wallet');
 
       const { data: member } = await supabase
         .from('project_members')
@@ -281,18 +281,48 @@ export class EconomyService {
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 
-      await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
-
-      // Run recurring generation and Dots sync in background so response is fast; next request/refetch will see updates
-      this.postGenerateRecurring(projectId, userId, accessToken).catch(() => { });
-      this.syncLinkSentPayoutsFromDots(projectId).catch(() => { });
+      const isOwnWalletRequest = Boolean(freelancerUserId && freelancerUserId === userId);
+      if (isOwnWalletRequest) {
+        await this.verifyProjectMembership(projectId, userId, supabase);
+      } else {
+        await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy', 'economy_view_overview', 'economy_view_wallet');
+      }
 
       // Use service client so RLS on payout_lines does not block reading (access already verified above)
       const service = this.supabaseService.getServiceClient();
-      let query = service
-        .from('payout_lines')
-        .select('*')
-        .eq('project_id', projectId);
+
+      // When a freelancer requests their own payout lines (My Earnings), return lines from ALL projects they belong to
+      let projectIdsToQuery: string[] = [projectId];
+
+      if (isOwnWalletRequest) {
+        const [membershipsRes, ownedRes] = await Promise.all([
+          service.from('project_members').select('project_id').eq('user_id', userId),
+          service.from('projects').select('id').eq('user_id', userId),
+        ]);
+        const fromMembers = (membershipsRes.data || []) as { project_id: string }[];
+        const fromOwned = (ownedRes.data || []) as { id: string }[];
+        const allIds = [...fromMembers.map((m) => m.project_id), ...fromOwned.map((p) => p.id)];
+        if (allIds.length > 0) {
+          projectIdsToQuery = [...new Set(allIds)];
+        }
+        this.postGenerateRecurring(projectId, userId, accessToken).catch(() => { });
+        this.syncLinkSentPayoutsFromDots(projectId).catch(() => { });
+      } else {
+        this.postGenerateRecurring(projectId, userId, accessToken).catch(() => { });
+        this.syncLinkSentPayoutsFromDots(projectId).catch(() => { });
+      }
+
+      let query = service.from('payout_lines').select('*');
+
+      if (isOwnWalletRequest) {
+        // For "My Earnings": query by freelancer only, then filter by allowed project IDs in memory (avoids IN-clause limits)
+        query = query.eq('freelancer_user_id', freelancerUserId!);
+      } else {
+        query = query.eq('project_id', projectId);
+        if (freelancerUserId) {
+          query = query.eq('freelancer_user_id', freelancerUserId);
+        }
+      }
 
       if (status) {
         const statusList = status.split(',').map((s: string) => s.trim()).filter(Boolean);
@@ -303,16 +333,30 @@ export class EconomyService {
         }
       }
 
-      if (freelancerUserId) {
-        query = query.eq('freelancer_user_id', freelancerUserId);
-      }
-
-      const { data: payoutLines, error } = await query
+      const { data: rawLines, error } = await query
         .order('created_at', { ascending: false })
-        .limit(limit);
+        .limit(isOwnWalletRequest ? limit * 2 : limit);
 
       if (error) {
+        console.warn('[My Earnings] getPayoutLines query error:', error.message);
         return { payout_lines: [], total: 0 };
+      }
+
+      let payoutLines = rawLines;
+      if (isOwnWalletRequest && Array.isArray(rawLines) && rawLines.length > 0) {
+        const allowedSet = new Set(projectIdsToQuery);
+        payoutLines = rawLines.filter((line: { project_id: string }) => allowedSet.has(line.project_id));
+        payoutLines = payoutLines.slice(0, limit);
+      }
+
+      if (isOwnWalletRequest) {
+        console.log('[My Earnings] getPayoutLines:', {
+          userId,
+          freelancerUserId: freelancerUserId ?? null,
+          projectIdsCount: projectIdsToQuery.length,
+          rawLinesCount: Array.isArray(rawLines) ? rawLines.length : 0,
+          afterFilterCount: Array.isArray(payoutLines) ? payoutLines.length : 0,
+        });
       }
 
       // Backfill schedule_label and start_date for recurring lines that lack them (e.g. created before we added these fields)
@@ -359,7 +403,8 @@ export class EconomyService {
       }
 
       return { payout_lines: payoutLines || [], total: payoutLines?.length ?? 0 };
-    } catch {
+    } catch (err) {
+      console.warn('[My Earnings] getPayoutLines error:', err instanceof Error ? err.message : err);
       return { payout_lines: [], total: 0 };
     }
   }
@@ -671,7 +716,7 @@ export class EconomyService {
       );
     }
 
-    const linkResults: { lineId: string; dotsPayoutLinkId: string }[] = [];
+    const linkResults: { lineId: string; dotsPayoutLinkId: string; url?: string | null }[] = [];
 
     for (const line of lines) {
       const amountCents = Math.round(Number(line.amount) * 100);
@@ -682,7 +727,7 @@ export class EconomyService {
         recipientFirstName: line.freelancer_name ?? undefined,
         externalId: line.id,
       });
-      linkResults.push({ lineId: line.id, dotsPayoutLinkId: result.id });
+      linkResults.push({ lineId: line.id, dotsPayoutLinkId: result.id, url: result.url ?? null });
     }
 
     const { error: updateError } = await service
@@ -719,7 +764,13 @@ export class EconomyService {
       }
     }
 
-    return { success: true };
+    return {
+      success: true,
+      payout_links: linkResults.map((r) => ({
+        lineId: r.lineId,
+        url: r.url ?? null,
+      })),
+    };
   }
 
   /**
@@ -1305,6 +1356,33 @@ export class EconomyService {
   }
 
 
+  private async verifyProjectMembership(projectId: string, userId: string, supabase: any) {
+    const { data: project, error: projectError } = await supabase
+      .from('projects')
+      .select('user_id')
+      .eq('id', projectId)
+      .single();
+
+    if (projectError || !project) {
+      throw new NotFoundException('Project not found');
+    }
+
+    if (project.user_id === userId) {
+      return;
+    }
+
+    const { data: member, error: memberError } = await supabase
+      .from('project_members')
+      .select('id')
+      .eq('project_id', projectId)
+      .eq('user_id', userId)
+      .single();
+
+    if (memberError || !member) {
+      throw new ForbiddenException('You do not have access to this project');
+    }
+  }
+
   private async verifyProjectAccess(
     projectId: string,
     userId: string,
@@ -1339,7 +1417,10 @@ export class EconomyService {
     }
 
     if (permissions.length > 0) {
-      const hasPermission = permissions.some(perm => member[perm] === true);
+      const permsObj = (member as any).permissions as Record<string, unknown> | undefined;
+      const hasPermission = permissions.some(
+        perm => member[perm] === true || (permsObj && permsObj[perm] === true)
+      );
       if (!hasPermission) {
         const isAdmin = member.role === 'admin' || member.role === 'owner' || member.role_tier === 'admin';
         if (!isAdmin) {

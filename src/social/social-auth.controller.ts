@@ -24,7 +24,11 @@ const OAUTH_CONFIGS: Record<string, { authUrl: string; scopes: string[]; clientI
     scopes: ['https://www.googleapis.com/auth/calendar', 'https://www.googleapis.com/auth/calendar.events'],
     clientIdEnv: 'GOOGLE_CLIENT_ID',
   },
-  instagram: { authUrl: 'https://api.instagram.com/oauth/authorize', scopes: ['user_profile', 'user_media'], clientIdEnv: 'INSTAGRAM_CLIENT_ID' },
+  instagram: {
+    authUrl: 'https://www.facebook.com/v17.0/dialog/oauth',
+    scopes: ['instagram_basic', 'pages_show_list', 'instagram_manage_insights'],
+    clientIdEnv: 'INSTAGRAM_CLIENT_ID',
+  },
   // TikTok: needs user.info.stats for follower_count/likes_count/video_count and user.info.basic/profile for display name, avatar, profile link.
   tiktok: { authUrl: 'https://www.tiktok.com/v2/auth/authorize/', scopes: ['user.info.basic', 'user.info.stats', 'video.list'], clientIdEnv: 'TIKTOK_CLIENT_ID' },
   facebook: { authUrl: 'https://www.facebook.com/v17.0/dialog/oauth', scopes: ['pages_show_list', 'pages_read_engagement', 'read_insights'], clientIdEnv: 'FACEBOOK_CLIENT_ID' },
@@ -65,9 +69,10 @@ export class SocialAuthController {
     const config = OAUTH_CONFIGS[p];
     const rawClientId = this.config.get<string>(config.clientIdEnv);
     const clientId = rawClientId?.trim();
-    // Use BACKEND URL for redirect_uri so it's one fixed URI to add in Google Console (fixes redirect_uri_mismatch).
+    // Use BACKEND URL for redirect_uri so it's one fixed URI to add in provider consoles (fixes redirect_uri_mismatch).
     const explicitGoogleRedirect = this.config.get<string>('GOOGLE_REDIRECT_URI');
     const explicitTikTokRedirect = this.config.get<string>('TIKTOK_REDIRECT_URI');
+    const explicitInstagramRedirect = this.config.get<string>('INSTAGRAM_REDIRECT_URI');
     const backendUrl = (
       this.config.get<string>('BACKEND_URL') ||
       this.config.get<string>('NEXT_PUBLIC_BACKEND_URL') ||
@@ -88,9 +93,14 @@ export class SocialAuthController {
         redirectUri = explicitGoogleRedirect;
       } else if (p === 'tiktok' && typeof explicitTikTokRedirect === 'string' && explicitTikTokRedirect.trim()) {
         redirectUri = explicitTikTokRedirect.trim();
+      } else if (p === 'instagram' && typeof explicitInstagramRedirect === 'string' && explicitInstagramRedirect.trim()) {
+        redirectUri = explicitInstagramRedirect.trim();
       } else {
         redirectUri = `${backendUrl}/api/social/${p}/callback`;
       }
+    }
+    if (p === 'instagram') {
+      console.warn('[Instagram OAuth] Using redirect_uri:', redirectUri);
     }
     if (!clientId) {
       throw new HttpException(

@@ -15,14 +15,22 @@ export class WalletController {
   @Get('transactions')
   @Header('Cache-Control', 'no-store')
   async getTransactions(@Request() req: any) {
+    const accessToken = extractAccessToken(req);
+    const userId = req.user?.userId;
+    if (!userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+
+    // Try to sync from Dots, but don't fail the whole endpoint if Dots
+    // is not configured or temporarily unavailable.
     try {
-      const accessToken = extractAccessToken(req);
-      const userId = req.user?.userId;
-      if (!userId) {
-        throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
-      }
-      // Sync from Dots first so DB status matches first image (dots.dev)
       await this.walletService.syncTransferStatus();
+    } catch (e: any) {
+      // eslint-disable-next-line no-console
+      console.warn('[WalletController] syncTransferStatus failed:', e?.message ?? e);
+    }
+
+    try {
       const [deposits, withdrawals, payoutDebits] = await Promise.all([
         this.walletService.getDeposits(userId, accessToken),
         this.walletService.getWithdrawals(userId, accessToken),
@@ -63,9 +71,11 @@ export class WalletController {
       );
       return { transactions };
     } catch (error: any) {
-      const message = error?.message ?? 'Failed to load transactions';
-      const status = error?.status ?? error?.getStatus?.() ?? HttpStatus.INTERNAL_SERVER_ERROR;
-      throw new HttpException(message, status);
+      // If something goes wrong loading transactions, return an empty list
+      // instead of throwing so the frontend does not fall back to mock data.
+      // eslint-disable-next-line no-console
+      console.error('[WalletController] getTransactions failed:', error?.message ?? error);
+      return { transactions: [] };
     }
   }
 

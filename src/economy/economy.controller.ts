@@ -10,6 +10,7 @@ import {
   Request,
   HttpException,
   HttpStatus,
+  Header,
 } from '@nestjs/common';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { EconomyService } from './economy.service';
@@ -94,6 +95,7 @@ export class EconomyController {
   }
 
   @Get('overview')
+  @Header('Cache-Control', 'no-store, no-cache, must-revalidate')
   async getOverview(@Param('projectId') projectId: string, @Request() req: any) {
     try {
       const accessToken = extractAccessToken(req);
@@ -141,6 +143,7 @@ export class EconomyController {
   }
 
   @Get('payout-lines')
+  @Header('Cache-Control', 'no-store, no-cache, must-revalidate')
   async getPayoutLines(
     @Param('projectId') projectId: string,
     @Request() req: any,

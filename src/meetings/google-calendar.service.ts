@@ -11,6 +11,8 @@ export interface CreateCalendarEventParams {
   startTime: string; // ISO
   endTime: string;   // ISO
   attendees?: Array<{ email: string; name?: string }>;
+  /** Organizer's email; guests matching this are excluded so only external attendees get invite emails. */
+  organizerEmail?: string;
 }
 
 export interface CreateCalendarEventResult {
@@ -68,8 +70,16 @@ export class GoogleCalendarService {
       if (!tokenRes.ok) {
         const errText = await tokenRes.text();
         this.logger.warn(
-          `[getAccessTokenForUser] token refresh failed: ${tokenRes.status} ${errText}`,
+          `[getAccessTokenForUser] token refresh failed for user ${userId}: ${tokenRes.status} ${errText}`,
         );
+        // If Google says the token is invalid/expired, clear it so the UI stops showing "Google Calendar Connected".
+        if (errText.includes('invalid_grant')) {
+          await supabase
+            .from('users')
+            .update({ google_refresh_token: null })
+            .eq('id', userId);
+          this.logger.log(`[getAccessTokenForUser] Cleared invalid refresh token for user ${userId}`);
+        }
         return null;
       }
 
@@ -99,9 +109,12 @@ export class GoogleCalendarService {
       return null;
     }
 
-    // Attendees: minimal shape so Google sends invitation emails
+    // Attendees: minimal shape so Google sends invitation emails. Exclude organizer so only
+    // external guests receive invite emails (Google does not email the calendar owner when they're listed as attendee).
+    const organizerLower = params.organizerEmail?.trim().toLowerCase() ?? '';
     const attendees = (params.attendees ?? [])
       .filter((a) => a.email?.trim())
+      .filter((a) => !organizerLower || a.email.trim().toLowerCase() !== organizerLower)
       .map((a) => ({
         email: a.email.trim(),
         ...(a.name?.trim() ? { displayName: a.name.trim() } : {}),

@@ -14,12 +14,14 @@ import { getTwitterRedirectUri } from './twitter-redirect-uri.util';
 import { TwitterOAuthStateService } from './twitter-oauth-state.service';
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const FACEBOOK_TOKEN_URL = 'https://graph.facebook.com/v17.0/oauth/access_token';
+const FACEBOOK_GRAPH_URL = 'https://graph.facebook.com/v17.0';
 // Use api.x.com (avoids connect timeout when api.twitter.com is blocked or unreachable).
 const TWITTER_TOKEN_URL = 'https://api.x.com/2/oauth2/token';
 const TWITTER_TOKEN_TIMEOUT_MS = 30_000;
 const TIKTOK_TOKEN_URL = 'https://open.tiktokapis.com/v2/oauth/token/';
 
-const SUPPORTED_PLATFORMS = ['google', 'youtube', 'twitter', 'tiktok'] as const;
+const SUPPORTED_PLATFORMS = ['google', 'youtube', 'twitter', 'tiktok', 'instagram'] as const;
 
 type StatePayload = {
   userId?: string;
@@ -45,10 +47,14 @@ export class SocialCallbackController {
     @Query('state') state: string,
     @Query('error') error: string,
     @Query('error_description') errorDescription: string,
+    @Query('hub.challenge') hubChallenge: string,
     @Req() req: Request,
     @Res({ passthrough: false }) res: Response,
   ) {
     const p = platform?.toLowerCase();
+    if (p === 'instagram' && hubChallenge) {
+      return res.send(hubChallenge);
+    }
     if (!SUPPORTED_PLATFORMS.includes(p as any)) {
       return this.redirectWithError(res, 'unsupported_platform', this.getDefaultPath(p));
     }
@@ -89,6 +95,10 @@ export class SocialCallbackController {
     }
     const statePlatform = (payload.platform || p) as string;
 
+    if (statePlatform === 'instagram') {
+      return this.handleInstagramCallback(res, code, payload);
+    }
+
     if (statePlatform === 'twitter') {
       return this.handleTwitterCallback(req, res, code, state, payload);
     }
@@ -122,11 +132,18 @@ export class SocialCallbackController {
       grant_type: 'authorization_code',
     });
 
-    const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
-    });
+    let tokenRes: any;
+
+    try {
+      tokenRes = await fetch(GOOGLE_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
+    } catch (err) {
+      console.warn('[SocialCallback] Google token fetch failed:', err);
+      return this.redirectWithError(res, 'token_exchange_failed', this.getOAuthClosingPath(statePlatform));
+    }
 
     if (!tokenRes.ok) {
       const errBody = await tokenRes.text();
@@ -232,7 +249,8 @@ export class SocialCallbackController {
 
   /** For popup OAuth: redirect to minimal page so popup never loads full app. */
   private getOAuthClosingPath(platform: string): string {
-    if (platform === 'twitter' || platform === 'youtube' || platform === 'tiktok') return '/auth/oauth-closing.html';
+    if (platform === 'twitter' || platform === 'youtube' || platform === 'tiktok' || platform === 'instagram')
+      return '/auth/oauth-closing.html';
     return this.getDefaultPath(platform);
   }
 
@@ -416,6 +434,178 @@ export class SocialCallbackController {
       console.warn('[SocialCallback] Twitter error saving token:', e?.message);
       return this.redirectWithError(res, 'save_failed', '/auth/oauth-closing.html', 'twitter_connected');
     }
+  }
+
+  private async handleInstagramCallback(
+    res: Response,
+    code: string,
+    payload: StatePayload,
+  ): Promise<void> {
+    const userId = payload.userId;
+    if (!userId) {
+      return this.redirectWithError(res, 'invalid_state', this.getOAuthClosingPath('instagram'));
+    }
+
+    const clientId = this.config.get<string>('INSTAGRAM_CLIENT_ID');
+    const clientSecret = this.config.get<string>('INSTAGRAM_CLIENT_SECRET');
+    if (!clientId || !clientSecret) {
+      return this.redirectWithError(res, 'not_configured', this.getOAuthClosingPath('instagram'));
+    }
+
+    const explicitRedirect = this.config.get<string>('INSTAGRAM_REDIRECT_URI')?.trim();
+    const backendUrl = (
+      this.config.get<string>('BACKEND_URL') ||
+      this.config.get<string>('NEXT_PUBLIC_BACKEND_URL') ||
+      'http://localhost:5000'
+    ).replace(/\/$/, '').replace(/\/api\/?$/, '');
+    const redirectUri =
+      explicitRedirect && explicitRedirect.length > 0
+        ? explicitRedirect
+        : `${backendUrl}/api/social/instagram/callback`;
+
+    const tokenParams = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      redirect_uri: redirectUri,
+      code,
+    });
+
+    let tokenRes: Awaited<ReturnType<typeof fetch>>;
+    try {
+      tokenRes = await fetch(`${FACEBOOK_TOKEN_URL}?${tokenParams.toString()}`);
+    } catch (err) {
+      console.warn('[SocialCallback] Instagram token fetch failed:', (err as any)?.message);
+      return this.redirectWithError(res, 'token_exchange_failed', this.getOAuthClosingPath('instagram'));
+    }
+
+    if (!tokenRes.ok) {
+      const errBody = await tokenRes.text().catch(() => '');
+      console.warn('[SocialCallback] Instagram token error:', tokenRes.status, errBody);
+      return this.redirectWithError(res, 'token_exchange_failed', this.getOAuthClosingPath('instagram'));
+    }
+
+    const tokenJson = (await tokenRes.json()) as {
+      access_token?: string;
+      token_type?: string;
+      expires_in?: number;
+    };
+    const userAccessToken = tokenJson.access_token;
+    if (!userAccessToken) {
+      return this.redirectWithError(res, 'no_access_token', this.getOAuthClosingPath('instagram'));
+    }
+
+    // Fetch pages with connected Instagram business accounts.
+    const accountsUrl = `${FACEBOOK_GRAPH_URL}/me/accounts?fields=name,instagram_business_account,access_token&access_token=${encodeURIComponent(
+      userAccessToken,
+    )}`;
+
+    const accountsRes = await fetch(accountsUrl);
+    if (!accountsRes.ok) {
+      const errBody = await accountsRes.text().catch(() => '');
+      console.warn('[SocialCallback] Instagram /me/accounts error:', accountsRes.status, errBody);
+      return this.redirectWithError(res, 'facebook_accounts_error', this.getOAuthClosingPath('instagram'));
+    }
+
+    const accountsJson = (await accountsRes.json()) as {
+      data?: Array<{
+        id?: string;
+        name?: string;
+        access_token?: string;
+        instagram_business_account?: { id?: string };
+      }>;
+    };
+    const pages = accountsJson.data || [];
+    const pageWithInstagram = pages.find((page) => page.instagram_business_account?.id);
+    if (!pageWithInstagram) {
+      console.warn('[SocialCallback] No Instagram business account connected to any Facebook Page');
+      return this.redirectWithError(res, 'no_instagram_business_account', this.getOAuthClosingPath('instagram'));
+    }
+
+    const pageAccessToken = pageWithInstagram.access_token || userAccessToken;
+    const instagramBusinessId = pageWithInstagram.instagram_business_account!.id!;
+
+    // Fetch Instagram account details.
+    const igFields = ['id', 'username', 'name', 'profile_picture_url'].join(',');
+    const igUrl = `${FACEBOOK_GRAPH_URL}/${instagramBusinessId}?fields=${encodeURIComponent(
+      igFields,
+    )}&access_token=${encodeURIComponent(pageAccessToken)}`;
+
+    const igRes = await fetch(igUrl);
+    if (!igRes.ok) {
+      const errBody = await igRes.text().catch(() => '');
+      console.warn('[SocialCallback] Instagram account fetch error:', igRes.status, errBody);
+      return this.redirectWithError(res, 'instagram_api_error', this.getOAuthClosingPath('instagram'));
+    }
+
+    const igJson = (await igRes.json()) as {
+      id?: string;
+      username?: string;
+      name?: string;
+      profile_picture_url?: string;
+    };
+
+    const now = new Date().toISOString();
+    const service = this.supabase.getServiceClient();
+    const row = {
+      user_id: userId,
+      platform: 'instagram',
+      access_token: pageAccessToken,
+      token_expires_at: tokenJson.expires_in ? new Date(Date.now() + tokenJson.expires_in * 1000).toISOString() : null,
+      is_connected: true,
+      updated_at: now,
+      last_sync_at: now,
+      ...(instagramBusinessId && { platform_user_id: instagramBusinessId }),
+      ...(igJson.username && { platform_username: igJson.username }),
+      ...(igJson.name && { platform_display_name: igJson.name }),
+      ...(igJson.profile_picture_url && { platform_avatar_url: igJson.profile_picture_url }),
+      ...(igJson.username && { channel_url: `https://www.instagram.com/${igJson.username}` }),
+    };
+
+    try {
+      const { error: upsertError } = await service
+        .from('social_connections')
+        .upsert(row, { onConflict: 'user_id,platform' });
+
+      if (upsertError) {
+        const msg = upsertError.message || '';
+        console.warn('[SocialCallback] Instagram social_connections upsert error:', msg, upsertError);
+        if (msg.includes('does not exist') || msg.includes('relation')) {
+          return this.redirectWithError(res, 'migration_required', this.getOAuthClosingPath('instagram'));
+        }
+
+        const { data: existing } = await service
+          .from('social_connections')
+          .select('id')
+          .eq('user_id', userId)
+          .eq('platform', 'instagram')
+          .maybeSingle();
+
+        const { error: fallbackError } = existing
+          ? await service
+            .from('social_connections')
+            .update(row)
+            .eq('user_id', userId)
+            .eq('platform', 'instagram')
+          : await service.from('social_connections').insert(row);
+
+        if (fallbackError) {
+          console.warn('[SocialCallback] Instagram fallback save error:', fallbackError.message);
+          return this.redirectWithError(res, 'save_failed', this.getOAuthClosingPath('instagram'));
+        }
+      }
+    } catch (e: any) {
+      console.warn('[SocialCallback] Instagram error saving token:', e?.message);
+      return this.redirectWithError(res, 'save_failed', this.getOAuthClosingPath('instagram'));
+    }
+
+    const frontendBase =
+      (this.config.get<string>('FRONTEND_URL') ||
+        this.config.get<string>('NEXT_PUBLIC_BASE_URL') ||
+        'http://localhost:3000')
+        .replace(/\/api\/?$/, '')
+        .replace(/\/$/, '');
+    const redirectTo = `${frontendBase}/auth/oauth-closing.html?social_connected=instagram`;
+    res.redirect(302, redirectTo);
   }
 
   private async handleTikTokCallback(

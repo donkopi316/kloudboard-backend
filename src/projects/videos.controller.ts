@@ -107,7 +107,7 @@ export class VideosController {
   ) {
     const accessToken = extractAccessToken(req);
     const { service, video: currentVideo } = await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
-    const allowed = ['title', 'description', 'status', 'due_date', 'template_id', 'updated_at'];
+    const allowed = ['title', 'description', 'status', 'due_date', 'template_id', 'updated_at', 'order_index'];
     const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
     for (const key of allowed) {
       if (body[key] !== undefined) updates[key] = body[key];
