@@ -26,6 +26,7 @@ import { B2Service, B2_BUCKETS } from '../storage/b2.service';
 import { extractAccessToken } from '../common/utils/request.util';
 import { EconomyService } from '../economy/economy.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { ProjectsService } from './projects.service';
 
 const ATTACHMENT_IMAGE_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const ATTACHMENT_IMAGE_CACHE_MAX = 30;
@@ -44,22 +45,25 @@ export class VideosController {
     private readonly b2Service: B2Service,
     private readonly economyService: EconomyService,
     private readonly notificationsService: NotificationsService,
+    private readonly projectsService: ProjectsService,
   ) {}
 
-  private async ensureVideoAccess(projectId: string, videoId: string, userId: string, _accessToken?: string) {
+  private async ensureVideoAccess(projectId: string, videoId: string, userId: string, accessToken?: string) {
+    // Reuse centralized project permission checks
+    await this.projectsService.ensureProjectAccess(projectId, userId, accessToken);
+
     const service = this.supabaseService.getServiceClient();
-    const { data: project } = await service.from('projects').select('user_id').eq('id', projectId).single();
-    if (!project) throw new HttpException('Project not found', HttpStatus.NOT_FOUND);
-    const isOwner = project.user_id === userId;
-    const { data: membership } = await service
-      .from('project_members')
-      .select('id')
+    const { data: video, error } = await service
+      .from('videos')
+      .select('*')
+      .eq('id', videoId)
       .eq('project_id', projectId)
-      .eq('user_id', userId)
-      .maybeSingle();
-    if (!isOwner && !membership) throw new HttpException('Not a project member', HttpStatus.FORBIDDEN);
-    const { data: video, error } = await service.from('videos').select('*').eq('id', videoId).eq('project_id', projectId).single();
-    if (error || !video) throw new HttpException('Video not found', HttpStatus.NOT_FOUND);
+      .single();
+
+    if (error || !video) {
+      throw new HttpException('Video not found', HttpStatus.NOT_FOUND);
+    }
+
     return { service, video };
   }
 

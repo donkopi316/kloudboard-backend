@@ -14,25 +14,15 @@ import {
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SupabaseService } from '../supabase/supabase.service';
 import { extractAccessToken } from '../common/utils/request.util';
+import { ProjectsService } from './projects.service';
 
 @Controller('api/projects/:projectId/labels')
 @UseGuards(SupabaseAuthGuard)
 export class LabelsController {
-  constructor(private readonly supabaseService: SupabaseService) {}
-
-  private async ensureProjectAccess(projectId: string, userId: string, _accessToken?: string) {
-    const service = this.supabaseService.getServiceClient();
-    const { data: project } = await service.from('projects').select('user_id').eq('id', projectId).single();
-    if (!project) throw new HttpException('Project not found', HttpStatus.NOT_FOUND);
-    const isOwner = project.user_id === userId;
-    const { data: membership } = await service
-      .from('project_members')
-      .select('id')
-      .eq('project_id', projectId)
-      .eq('user_id', userId)
-      .maybeSingle();
-    if (!isOwner && !membership) throw new HttpException('Forbidden', HttpStatus.FORBIDDEN);
-  }
+  constructor(
+    private readonly supabaseService: SupabaseService,
+    private readonly projectsService: ProjectsService,
+  ) { }
 
   @Get()
   async getLabels(
@@ -40,7 +30,7 @@ export class LabelsController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: rows, error } = await service
       .from('project_labels')
@@ -58,7 +48,7 @@ export class LabelsController {
     @Body() body: { name?: string; color?: string },
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const name = typeof body.name === 'string' ? body.name.trim() : '';
     const color = typeof body.color === 'string' ? body.color.trim() : '#6b7280';
     if (!name) throw new HttpException('Name is required', HttpStatus.BAD_REQUEST);
@@ -80,7 +70,7 @@ export class LabelsController {
     @Body() body: { name?: string; color?: string },
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const updates: Record<string, string> = {};
     if (typeof body.name === 'string') updates.name = body.name.trim();
     if (typeof body.color === 'string') updates.color = body.color.trim();
@@ -104,7 +94,7 @@ export class LabelsController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { error } = await service.from('project_labels').delete().eq('id', labelId).eq('project_id', projectId);
     if (error) throw new HttpException(error.message || 'Failed to delete label', HttpStatus.INTERNAL_SERVER_ERROR);

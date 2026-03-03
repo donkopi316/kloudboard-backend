@@ -12,25 +12,15 @@ import {
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SupabaseService } from '../supabase/supabase.service';
 import { extractAccessToken } from '../common/utils/request.util';
+import { ProjectsService } from './projects.service';
 
 @Controller('api/projects/:projectId/payment-profiles')
 @UseGuards(SupabaseAuthGuard)
 export class PaymentProfilesController {
-  constructor(private readonly supabaseService: SupabaseService) {}
-
-  private async ensureProjectAccess(projectId: string, userId: string, _accessToken?: string) {
-    const service = this.supabaseService.getServiceClient();
-    const { data: project } = await service.from('projects').select('user_id').eq('id', projectId).single();
-    if (!project) throw new HttpException('Project not found', HttpStatus.NOT_FOUND);
-    const isOwner = project.user_id === userId;
-    const { data: membership } = await service
-      .from('project_members')
-      .select('id')
-      .eq('project_id', projectId)
-      .eq('user_id', userId)
-      .maybeSingle();
-    if (!isOwner && !membership) throw new HttpException('Forbidden', HttpStatus.FORBIDDEN);
-  }
+  constructor(
+    private readonly supabaseService: SupabaseService,
+    private readonly projectsService: ProjectsService,
+  ) { }
 
   @Get()
   async getProfiles(
@@ -38,7 +28,7 @@ export class PaymentProfilesController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: configs, error } = await service
       .from('member_payout_configs')
@@ -63,7 +53,7 @@ export class PaymentProfilesController {
     @Body() body: { user_id: string; default_rate_per_video?: number },
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     if (!body.user_id) throw new HttpException('user_id is required', HttpStatus.BAD_REQUEST);
     const service = this.supabaseService.getServiceClient();
     const { data: member } = await service

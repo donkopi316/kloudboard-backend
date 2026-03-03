@@ -12,25 +12,15 @@ import {
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SupabaseService } from '../supabase/supabase.service';
 import { extractAccessToken } from '../common/utils/request.util';
+import { ProjectsService } from './projects.service';
 
 @Controller('api/projects/:projectId/team/:memberId/payout-config')
 @UseGuards(SupabaseAuthGuard)
 export class TeamPayoutConfigController {
-  constructor(private readonly supabaseService: SupabaseService) { }
-
-  private async ensureProjectAccess(projectId: string, userId: string, _accessToken?: string) {
-    const service = this.supabaseService.getServiceClient();
-    const { data: project } = await service.from('projects').select('user_id').eq('id', projectId).single();
-    if (!project) throw new HttpException('Project not found', HttpStatus.NOT_FOUND);
-    const isOwner = project.user_id === userId;
-    const { data: membership } = await service
-      .from('project_members')
-      .select('id')
-      .eq('project_id', projectId)
-      .eq('user_id', userId)
-      .maybeSingle();
-    if (!isOwner && !membership) throw new HttpException('Forbidden', HttpStatus.FORBIDDEN);
-  }
+  constructor(
+    private readonly supabaseService: SupabaseService,
+    private readonly projectsService: ProjectsService,
+  ) { }
 
   @Get()
   async getConfig(
@@ -39,7 +29,7 @@ export class TeamPayoutConfigController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: config, error } = await service
       .from('payout_config')
@@ -59,7 +49,7 @@ export class TeamPayoutConfigController {
     @Body() body: Record<string, unknown>,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: existing } = await service
       .from('payout_config')

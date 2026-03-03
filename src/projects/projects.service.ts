@@ -678,11 +678,23 @@ export class ProjectsService {
     return { video: result.data };
   }
 
-  private async ensureProjectAccess(projectId: string, userId: string, _accessToken?: string) {
-    // Use service client so RLS does not block valid project members
+  /**
+   * Ensure the given user has access to the project as owner or member.
+   * Uses the service client so RLS does not block valid project members.
+   * Throws NotFoundException when the project does not exist and
+   * ForbiddenException when the user is not a member/owner.
+   */
+  async ensureProjectAccess(projectId: string, userId: string, _accessToken?: string) {
     const service = this.supabaseService.getServiceClient();
-    const { data: project } = await service.from('projects').select('user_id').eq('id', projectId).single();
-    if (!project) throw new NotFoundException('Project not found');
+    const { data: project } = await service
+      .from('projects')
+      .select('user_id')
+      .eq('id', projectId)
+      .single();
+    if (!project) {
+      throw new NotFoundException('Project not found');
+    }
+
     const isOwner = project.user_id === userId;
     const { data: membership } = await service
       .from('project_members')
@@ -690,7 +702,10 @@ export class ProjectsService {
       .eq('project_id', projectId)
       .eq('user_id', userId)
       .maybeSingle();
-    if (!isOwner && !membership) throw new ForbiddenException('Not a project member');
+
+    if (!isOwner && !membership) {
+      throw new ForbiddenException('Not a project member');
+    }
   }
 
 

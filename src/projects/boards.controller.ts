@@ -26,21 +26,7 @@ export class BoardsController {
     private readonly supabaseService: SupabaseService,
     private readonly stagesService: StagesService,
     private readonly projectsService: ProjectsService,
-  ) {}
-
-  private async ensureProjectAccess(projectId: string, userId: string, _accessToken?: string) {
-    const service = this.supabaseService.getServiceClient();
-    const { data: project } = await service.from('projects').select('user_id').eq('id', projectId).single();
-    if (!project) throw new HttpException('Project not found', HttpStatus.NOT_FOUND);
-    const isOwner = project.user_id === userId;
-    const { data: membership } = await service
-      .from('project_members')
-      .select('id')
-      .eq('project_id', projectId)
-      .eq('user_id', userId)
-      .maybeSingle();
-    if (!isOwner && !membership) throw new HttpException('Not a project member', HttpStatus.FORBIDDEN);
-  }
+  ) { }
 
   @Get()
   async getBoards(
@@ -48,7 +34,7 @@ export class BoardsController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: boards, error } = await service
       .from('boards')
@@ -66,7 +52,7 @@ export class BoardsController {
     @Body() body: { name?: string; description?: string },
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: maxOrder } = await service.from('boards').select('order_index').eq('project_id', projectId).order('order_index', { ascending: false }).limit(1).maybeSingle();
     const order_index = (maxOrder?.order_index ?? -1) + 1;
@@ -94,7 +80,7 @@ export class BoardsController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: board, error: boardError } = await service
       .from('boards')
@@ -116,7 +102,7 @@ export class BoardsController {
     @Body() createStageDto: CreateStageDto,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: board, error: boardError } = await service
       .from('boards')
@@ -139,7 +125,7 @@ export class BoardsController {
     @Body() updateStageDto: UpdateStageDto,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: board, error: boardError } = await service
       .from('boards')
@@ -161,7 +147,7 @@ export class BoardsController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: board, error: boardError } = await service
       .from('boards')
@@ -182,7 +168,7 @@ export class BoardsController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: board, error: boardError } = await service
       .from('boards')
@@ -204,7 +190,7 @@ export class BoardsController {
     @Body() body: { name?: string; order_index?: number },
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const updates: Record<string, unknown> = {};
     if (typeof body.name === 'string') updates.name = body.name.trim();
@@ -228,7 +214,7 @@ export class BoardsController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { error } = await service.from('boards').delete().eq('id', boardId).eq('project_id', projectId);
     if (error) throw new HttpException(error.message || 'Failed to delete board', HttpStatus.INTERNAL_SERVER_ERROR);
@@ -242,7 +228,7 @@ export class BoardsController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
 
     const { data: board, error: boardError } = await service
@@ -283,7 +269,7 @@ export class BoardsController {
     @Body() body: { user_id?: string },
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
 
     const { data: board, error: boardError } = await service
@@ -351,7 +337,7 @@ export class BoardsController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
 
     const { data: board, error: boardError } = await service
@@ -402,7 +388,7 @@ export class BoardsController {
     },
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
 
     const { data: sourceBoard, error: boardError } = await service

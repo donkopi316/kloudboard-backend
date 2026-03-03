@@ -14,25 +14,15 @@ import {
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SupabaseService } from '../supabase/supabase.service';
 import { extractAccessToken } from '../common/utils/request.util';
+import { ProjectsService } from './projects.service';
 
 @Controller('api/projects/:projectId/templates')
 @UseGuards(SupabaseAuthGuard)
 export class TemplatesController {
-  constructor(private readonly supabaseService: SupabaseService) {}
-
-  private async ensureProjectAccess(projectId: string, userId: string, _accessToken?: string) {
-    const service = this.supabaseService.getServiceClient();
-    const { data: project } = await service.from('projects').select('user_id').eq('id', projectId).single();
-    if (!project) throw new HttpException('Project not found', HttpStatus.NOT_FOUND);
-    const isOwner = project.user_id === userId;
-    const { data: membership } = await service
-      .from('project_members')
-      .select('id')
-      .eq('project_id', projectId)
-      .eq('user_id', userId)
-      .maybeSingle();
-    if (!isOwner && !membership) throw new HttpException('Not a project member', HttpStatus.FORBIDDEN);
-  }
+  constructor(
+    private readonly supabaseService: SupabaseService,
+    private readonly projectsService: ProjectsService,
+  ) { }
 
   @Get()
   async getTemplates(
@@ -40,7 +30,7 @@ export class TemplatesController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: templates, error } = await service
       .from('video_templates')
@@ -58,7 +48,7 @@ export class TemplatesController {
     @Body() body: { name?: string; description?: string; checklist_items?: Array<{ title?: string; description?: string; stage_name?: string; order_index?: number; is_required?: boolean }> },
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const name = body.name?.trim();
     if (!name) throw new HttpException('Template name is required', HttpStatus.BAD_REQUEST);
     const service = this.supabaseService.getServiceClient();
@@ -104,7 +94,7 @@ export class TemplatesController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const { data: template, error } = await service
       .from('video_templates')
@@ -124,7 +114,7 @@ export class TemplatesController {
     @Body() body: { name?: string; description?: string; checklist_items?: Array<{ title?: string; description?: string; stage_name?: string; order_index?: number; is_required?: boolean }> },
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
     if (body.name !== undefined) updates.name = body.name?.trim();
@@ -168,7 +158,7 @@ export class TemplatesController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
     await service.from('template_stage_checklists').delete().eq('template_id', templateId);
     const { error } = await service.from('video_templates').delete().eq('id', templateId).eq('project_id', projectId);
