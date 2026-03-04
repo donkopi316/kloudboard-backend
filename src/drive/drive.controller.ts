@@ -31,6 +31,7 @@ export class DriveController {
     @Param('projectId') projectId: string,
     @Query('parent_id') parentId: string | undefined,
     @Query('q') searchQuery: string | undefined,
+    @Query('limit') limitParam: string | undefined,
     @Query('starred') starredParam: string | undefined,
     @Query('shared') sharedParam: string | undefined,
     @Query('trashed') trashedParam: string | undefined,
@@ -51,7 +52,21 @@ export class DriveController {
       const sharedOnly = sharedParam === 'true';
       const trashedOnly = trashedParam === 'true';
       const allFilesOnly = allFilesParam === 'true';
-      return await this.driveService.getFiles(projectId, req.user.userId, accessToken, parentId, searchQuery, starredOnly, sharedOnly, trashedOnly, allFilesOnly);
+      const parsedLimit = Number.parseInt(limitParam ?? '', 10);
+      const limit =
+        Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : undefined;
+      return await this.driveService.getFiles(
+        projectId,
+        req.user.userId,
+        accessToken,
+        parentId,
+        searchQuery,
+        starredOnly,
+        sharedOnly,
+        trashedOnly,
+        allFilesOnly,
+        limit,
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
       const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;

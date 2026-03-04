@@ -30,6 +30,7 @@ export class MeetingsController {
     @Query('projectId') projectId: string,
     @Request() req: any,
   ) {
+    const start = Date.now();
     if (!projectId) {
       throw new HttpException(
         'projectId query parameter is required',
@@ -48,9 +49,14 @@ export class MeetingsController {
         ? authHeader.slice(7)
         : null;
 
-      return await this.meetingsService.getMeetings(projectId, req.user.userId, accessToken);
+      const result = await this.meetingsService.getMeetings(projectId, req.user.userId, accessToken);
+      const duration = Date.now() - start;
+      this.logger.log(`[getMeetings] projectId=${projectId} durationMs=${duration}`);
+      return result;
     } catch (err) {
       this.logger.error(`[getMeetings] controller catch: ${err instanceof Error ? err.message : String(err)}`);
+      const duration = Date.now() - start;
+      this.logger.error(`[getMeetings] projectId=${projectId} failed after ${duration}ms`);
       return { meetings: [] };
     }
   }
@@ -107,13 +113,19 @@ export class MeetingsController {
 
   @Post('sync-from-google')
   async syncFromGoogle(@Request() req: any) {
+    const start = Date.now();
     if (!req.user?.userId) {
       throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
     }
     try {
-      return await this.meetingsService.syncMeetingsDeletedInGoogleForUser(req.user.userId);
+      const result = await this.meetingsService.syncMeetingsDeletedInGoogleForUser(req.user.userId);
+      const duration = Date.now() - start;
+      this.logger.log(`[sync-from-google] userId=${req.user.userId} durationMs=${duration}, removed=${(result as any)?.removed ?? 'n/a'}`);
+      return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
+      const duration = Date.now() - start;
+      this.logger.error(`[sync-from-google] userId=${req.user.userId} failed after ${duration}ms: ${message}`);
       throw new HttpException(
         message || 'Failed to sync from Google Calendar',
         HttpStatus.INTERNAL_SERVER_ERROR,

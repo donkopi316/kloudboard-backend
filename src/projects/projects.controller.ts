@@ -13,6 +13,7 @@ import {
   HttpException,
   HttpStatus,
   Header,
+  Logger,
 } from '@nestjs/common';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { ProjectsService } from './projects.service';
@@ -21,11 +22,21 @@ import { AddTeamMemberDto } from './dto/add-team-member.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
 import { InviteTeamMemberDto } from './dto/invite-team-member.dto';
 import { extractAccessToken } from '../common/utils/request.util';
+import { EconomyService } from '../economy/economy.service';
+import { MeetingsService } from '../meetings/meetings.service';
+import { EventsService } from '../events/events.service';
 
 @Controller('api/projects')
 @UseGuards(SupabaseAuthGuard)
 export class ProjectsController {
-  constructor(private projectsService: ProjectsService) { }
+  private readonly logger = new Logger(ProjectsController.name);
+
+  constructor(
+    private projectsService: ProjectsService,
+    private economyService: EconomyService,
+    private meetingsService: MeetingsService,
+    private eventsService: EventsService,
+  ) { }
 
   @Get(':projectId/videos/completed')
   @Header('Cache-Control', 'no-store, no-cache, must-revalidate')
@@ -96,6 +107,7 @@ export class ProjectsController {
 
   @Get(':projectId/videos')
   async getVideos(@Param('projectId') projectId: string, @Request() req: any) {
+    const start = Date.now();
     const url = req.url || req.path || '';
     if (url.includes('/videos/completed')) {
       throw new HttpException('Route not found', HttpStatus.NOT_FOUND);
@@ -109,14 +121,123 @@ export class ProjectsController {
       }
 
       const accessToken = extractAccessToken(req);
-      return await this.projectsService.getVideos(projectId, req.user.userId, accessToken || undefined);
+      const result = await this.projectsService.getVideos(projectId, req.user.userId, accessToken || undefined);
+      const duration = Date.now() - start;
+      this.logger.log(`[getVideos] projectId=${projectId} durationMs=${duration}`);
+      return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
+      const duration = Date.now() - start;
+      this.logger.error(`[getVideos] projectId=${projectId} failed after ${duration}ms: ${message}`);
       if (message.includes('not found')) {
         throw new HttpException(message, HttpStatus.NOT_FOUND);
       }
       throw new HttpException(
         message || 'Failed to fetch videos',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Get(':projectId/calendar/summary')
+  async getCalendarSummary(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Query('videos') videosFlag?: string,
+    @Query('meetings') meetingsFlag?: string,
+    @Query('events') eventsFlag?: string,
+    @Query('expenses') expensesFlag?: string,
+  ) {
+    const start = Date.now();
+    const toBool = (value?: string) =>
+      value !== '0' && value !== 'false';
+
+    const includeVideos = toBool(videosFlag);
+    const includeMeetings = toBool(meetingsFlag);
+    const includeEvents = toBool(eventsFlag);
+    const includeExpenses = toBool(expensesFlag);
+
+    if (!req.user?.userId) {
+      throw new HttpException('User not authenticated', HttpStatus.UNAUTHORIZED);
+    }
+
+    const userId = req.user.userId as string;
+    const accessToken = extractAccessToken(req) || undefined;
+
+    try {
+      await this.projectsService.ensureProjectAccess(projectId, userId, accessToken);
+
+      const promises: Array<Promise<any>> = [];
+
+      promises.push(
+        includeVideos
+          ? this.projectsService.getVideos(projectId, userId, accessToken)
+          : Promise.resolve(null),
+      );
+
+      promises.push(
+        includeMeetings
+          ? this.meetingsService.getMeetings(projectId, userId, accessToken)
+          : Promise.resolve(null),
+      );
+
+      promises.push(
+        includeEvents
+          ? this.eventsService.getEvents(projectId, userId, accessToken)
+          : Promise.resolve(null),
+      );
+
+      promises.push(
+        includeExpenses
+          ? this.economyService.getRecurringCosts(projectId, userId, accessToken)
+          : Promise.resolve(null),
+      );
+
+      promises.push(
+        includeExpenses
+          ? this.economyService.getExpenses(projectId, userId, accessToken)
+          : Promise.resolve(null),
+      );
+
+      const [
+        videosRes,
+        meetingsRes,
+        eventsRes,
+        recurringCostsRes,
+        expensesRes,
+      ] = await Promise.all(promises);
+
+      const duration = Date.now() - start;
+      this.logger.log(
+        `[getCalendarSummary] projectId=${projectId} durationMs=${duration} ` +
+        `(videos=${includeVideos}, meetings=${includeMeetings}, events=${includeEvents}, expenses=${includeExpenses})`,
+      );
+
+      return {
+        videos: videosRes?.videos ?? [],
+        meetings: meetingsRes?.meetings ?? [],
+        events: eventsRes?.events ?? [],
+        recurringCosts: recurringCostsRes?.costs ?? [],
+        expenses: expensesRes?.expenses ?? [],
+      };
+    } catch (error) {
+      const duration = Date.now() - start;
+      const message =
+        error instanceof HttpException
+          ? error.getResponse()
+          : error instanceof Error
+          ? error.message
+          : 'Unknown error';
+      this.logger.error(
+        `[getCalendarSummary] projectId=${projectId} failed after ${duration}ms: ${JSON.stringify(message)}`,
+      );
+
+      if (error instanceof HttpException) {
+        throw error;
+      }
+
+      throw new HttpException(
+        'Failed to load calendar summary',
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }

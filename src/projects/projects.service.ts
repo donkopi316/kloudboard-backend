@@ -864,7 +864,7 @@ export class ProjectsService {
       try {
         const { data: membersData, error: membersError } = await supabase
           .from('project_members')
-          .select('*')
+          .select('id, project_id, user_id, role, role_tier, permissions, created_at, is_owner')
           .eq('project_id', projectId)
           .order('created_at', { ascending: true });
         if (membersError) {
@@ -1040,7 +1040,7 @@ export class ProjectsService {
 
       const { data: members, error: membersError } = await supabase
         .from('project_members')
-        .select('*')
+        .select('id, project_id, user_id, role, role_tier, permissions, created_at, is_owner')
         .eq('project_id', projectId)
         .order('created_at', { ascending: true });
 

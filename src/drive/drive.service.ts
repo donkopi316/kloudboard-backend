@@ -34,6 +34,7 @@ export class DriveService {
     sharedOnly?: boolean,
     trashedOnly?: boolean,
     allFilesOnly?: boolean,
+    limit?: number,
   ) {
     try {
       const supabase = accessToken
@@ -41,6 +42,15 @@ export class DriveService {
         : this.supabase.getClient();
 
       const serviceClient = this.supabase.getServiceClient();
+
+      const safeLimit = (() => {
+        const DEFAULT_LIMIT = 100;
+        const MAX_LIMIT = 500;
+        if (!Number.isFinite(limit as number)) return DEFAULT_LIMIT;
+        const n = Number(limit);
+        if (!Number.isFinite(n) || n <= 0) return DEFAULT_LIMIT;
+        return Math.min(Math.max(1, Math.trunc(n)), MAX_LIMIT);
+      })();
 
       // Shared: return folders that have explicit permissions in drive_folder_permissions
       if (sharedOnly) {
@@ -60,12 +70,15 @@ export class DriveService {
 
         const { data: sharedFiles, error } = await serviceClient
           .from('drive_files')
-          .select('*')
+          .select(
+            'id, project_id, name, type, mime_type, size, storage_path, uploaded_by, parent_id, starred, trashed, metadata, created_at, updated_at',
+          )
           .eq('project_id', projectId)
           .eq('type', 'folder')
           .eq('trashed', false)
           .in('id', folderIds)
-          .order('created_at', { ascending: false });
+          .order('created_at', { ascending: false })
+          .limit(safeLimit);
 
         if (error || !sharedFiles) {
           return { files: [] };
@@ -80,7 +93,9 @@ export class DriveService {
 
       let query = supabase
         .from('drive_files')
-        .select('*')
+        .select(
+          'id, project_id, name, type, mime_type, size, storage_path, uploaded_by, parent_id, starred, trashed, metadata, created_at, updated_at',
+        )
         .eq('project_id', projectId);
 
       if (trashedOnly) {
@@ -92,8 +107,7 @@ export class DriveService {
       } else if (searchQuery) {
         query = query
           .eq('trashed', false)
-          .ilike('name', `%${searchQuery}%`)
-          .limit(80);
+          .ilike('name', `%${searchQuery}%`);
       } else {
         if (parentId) {
           query = query.eq('parent_id', parentId).eq('trashed', false);
@@ -102,7 +116,9 @@ export class DriveService {
         }
       }
 
-      const { data: files, error } = await query.order('created_at', { ascending: false });
+      const { data: files, error } = await query
+        .order('created_at', { ascending: false })
+        .limit(safeLimit);
 
       if (error) {
         return { files: [] };
@@ -269,14 +285,22 @@ export class DriveService {
       throw new BadRequestException('Invalid protocol');
     }
     const host = parsed.hostname.toLowerCase();
-    if (!host.includes('backblazeb2.com')) {
+    // Allow both native Backblaze endpoints and S3-compatible endpoints
+    // (e.g. amazonaws.com) similar to VideosController handling.
+    if (!host.includes('backblazeb2.com') && !host.includes('amazonaws.com')) {
       throw new BadRequestException('Origin not allowed');
     }
-    const pathParts = parsed.pathname.split('/').filter(Boolean);
-    if (pathParts.length < 2 || pathParts[0] !== B2_BUCKETS.CHAT_ATTACHMENTS) {
+
+    const pathParts = parsed.pathname.replace(/^\//, '').split('/').filter(Boolean);
+    // Support both "/bucket/key" and "/file/bucket/key" URL styles.
+    let key: string;
+    if (pathParts[0] === 'file' && pathParts[1] === B2_BUCKETS.CHAT_ATTACHMENTS && pathParts.length >= 3) {
+      key = pathParts.slice(2).join('/');
+    } else if (pathParts[0] === B2_BUCKETS.CHAT_ATTACHMENTS && pathParts.length >= 2) {
+      key = pathParts.slice(1).join('/');
+    } else {
       throw new BadRequestException('Invalid attachment path');
     }
-    const key = pathParts.slice(1).join('/');
 
     // Use service client so RLS does not block valid project members (e.g. invited users).
     const serviceClient = this.supabase.getServiceClient();

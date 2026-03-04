@@ -13,6 +13,10 @@ export class EconomyService {
     private walletService: WalletService,
   ) { }
 
+  private static readonly CACHE_TTL_MS = 60 * 1000;
+  private static readonly recurringCostsCache = new Map<string, { value: { costs: any[] }; expiresAt: number }>();
+  private static readonly expensesCache = new Map<string, { value: { expenses: any[] }; expiresAt: number }>();
+
 
   async getIncome(projectId: string, userId: string, accessToken?: string) {
     const supabase = accessToken
@@ -36,6 +40,13 @@ export class EconomyService {
 
 
   async getExpenses(projectId: string, userId: string, accessToken?: string) {
+    const cacheKey = projectId;
+    const cached = EconomyService.expensesCache.get(cacheKey);
+    const nowTs = Date.now();
+    if (cached && cached.expiresAt > nowTs) {
+      return cached.value;
+    }
+
     const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
@@ -52,7 +63,12 @@ export class EconomyService {
       throw new InternalServerErrorException(`Failed to fetch expenses: ${error.message}`);
     }
 
-    return { expenses: data || [] };
+    const result = { expenses: data || [] };
+    EconomyService.expensesCache.set(cacheKey, {
+      value: result,
+      expiresAt: nowTs + EconomyService.CACHE_TTL_MS,
+    });
+    return result;
   }
 
 
@@ -117,6 +133,13 @@ export class EconomyService {
 
 
   async getRecurringCosts(projectId: string, userId: string, accessToken?: string) {
+    const cacheKey = projectId;
+    const cached = EconomyService.recurringCostsCache.get(cacheKey);
+    const nowTs = Date.now();
+    if (cached && cached.expiresAt > nowTs) {
+      return cached.value;
+    }
+
     const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
@@ -211,7 +234,12 @@ export class EconomyService {
       });
     }
 
-    return { costs };
+    const result = { costs };
+    EconomyService.recurringCostsCache.set(cacheKey, {
+      value: result,
+      expiresAt: nowTs + EconomyService.CACHE_TTL_MS,
+    });
+    return result;
   }
 
 

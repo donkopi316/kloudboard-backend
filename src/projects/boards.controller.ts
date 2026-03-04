@@ -38,7 +38,7 @@ export class BoardsController {
     const service = this.supabaseService.getServiceClient();
     const { data: boards, error } = await service
       .from('boards')
-      .select('*')
+      .select('id, project_id, name, description, order_index, created_at, updated_at')
       .eq('project_id', projectId)
       .order('order_index', { ascending: true });
     if (error) return { boards: [] };

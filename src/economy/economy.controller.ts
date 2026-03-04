@@ -11,6 +11,7 @@ import {
   HttpException,
   HttpStatus,
   Header,
+  Logger,
 } from '@nestjs/common';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { EconomyService } from './economy.service';
@@ -19,43 +20,63 @@ import { extractAccessToken } from '../common/utils/request.util';
 @Controller('api/projects/:projectId/economy')
 @UseGuards(SupabaseAuthGuard)
 export class EconomyController {
+  private readonly logger = new Logger(EconomyController.name);
+
   constructor(private economyService: EconomyService) { }
 
   @Get('income')
   async getIncome(@Param('projectId') projectId: string, @Request() req: any) {
+    const start = Date.now();
     try {
       const accessToken = extractAccessToken(req);
 
-      return await this.economyService.getIncome(projectId, req.user.userId, accessToken);
+      const result = await this.economyService.getIncome(projectId, req.user.userId, accessToken);
+      const duration = Date.now() - start;
+      this.logger.log(`[getIncome] projectId=${projectId} durationMs=${duration}`);
+      return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch income';
       const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      const duration = Date.now() - start;
+      this.logger.error(`[getIncome] projectId=${projectId} failed after ${duration}ms: ${message}`);
       throw new HttpException(message, status);
     }
   }
 
   @Get('expenses')
   async getExpenses(@Param('projectId') projectId: string, @Request() req: any) {
+    const start = Date.now();
     try {
       const accessToken = extractAccessToken(req);
 
-      return await this.economyService.getExpenses(projectId, req.user.userId, accessToken);
+      const result = await this.economyService.getExpenses(projectId, req.user.userId, accessToken);
+      const duration = Date.now() - start;
+      this.logger.log(`[getExpenses] projectId=${projectId} durationMs=${duration}`);
+      return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch expenses';
       const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      const duration = Date.now() - start;
+      this.logger.error(`[getExpenses] projectId=${projectId} failed after ${duration}ms: ${message}`);
       throw new HttpException(message, status);
     }
   }
 
   @Get('recurring-costs')
   async getRecurringCosts(@Param('projectId') projectId: string, @Request() req: any) {
+    const start = Date.now();
     try {
       const accessToken = extractAccessToken(req);
 
-      return await this.economyService.getRecurringCosts(projectId, req.user.userId, accessToken);
+      const result = await this.economyService.getRecurringCosts(projectId, req.user.userId, accessToken);
+      const duration = Date.now() - start;
+      this.logger.log(`[getRecurringCosts] projectId=${projectId} durationMs=${duration}`);
+      return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch recurring costs';
       const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      const duration = Date.now() - start;
+      this.logger.error(`[getRecurringCosts] projectId=${projectId} failed after ${duration}ms: ${message}`);
       throw new HttpException(message, status);
     }
   }

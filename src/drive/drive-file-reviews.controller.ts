@@ -9,6 +9,8 @@ import {
   HttpException,
   HttpStatus,
   Logger,
+  Patch,
+  Delete,
 } from '@nestjs/common';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SupabaseService } from '../supabase/supabase.service';
@@ -102,5 +104,87 @@ export class DriveFileReviewsController {
       );
     }
     return { review };
+  }
+
+  @Patch(':reviewId')
+  async updateReview(
+    @Param('projectId') projectId: string,
+    @Param('fileId') fileId: string,
+    @Param('reviewId') reviewId: string,
+    @Request() req: any,
+    @Body() body: { resolved?: boolean; content?: string },
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureFileAccess(projectId, fileId, req.user.userId, accessToken);
+
+    const updates: Record<string, unknown> = {};
+    if (typeof body.resolved === 'boolean') {
+      updates.resolved = body.resolved;
+    }
+    if (typeof body.content === 'string') {
+      const trimmed = body.content.trim();
+      if (trimmed) {
+        updates.content = trimmed;
+      }
+    }
+
+    if (Object.keys(updates).length === 0) {
+      throw new HttpException('No valid fields to update', HttpStatus.BAD_REQUEST);
+    }
+
+    const service = this.supabaseService.getServiceClient();
+    const { data: review, error } = await service
+      .from('file_reviews')
+      .update(updates)
+      .eq('id', reviewId)
+      .eq('file_id', fileId)
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      const errDetail = typeof error.details === 'string' ? error.details : JSON.stringify(error);
+      this.logger.error(`Failed to update file review: ${error.message}`, errDetail);
+      throw new HttpException(
+        error.message || 'Failed to update review',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+        { cause: error },
+      );
+    }
+
+    if (!review) {
+      throw new HttpException('Review not found', HttpStatus.NOT_FOUND);
+    }
+
+    return { review };
+  }
+
+  @Delete(':reviewId')
+  async deleteReview(
+    @Param('projectId') projectId: string,
+    @Param('fileId') fileId: string,
+    @Param('reviewId') reviewId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureFileAccess(projectId, fileId, req.user.userId, accessToken);
+
+    const service = this.supabaseService.getServiceClient();
+    const { error } = await service
+      .from('file_reviews')
+      .delete()
+      .eq('id', reviewId)
+      .eq('file_id', fileId);
+
+    if (error) {
+      const errDetail = typeof error.details === 'string' ? error.details : JSON.stringify(error);
+      this.logger.error(`Failed to delete file review: ${error.message}`, errDetail);
+      throw new HttpException(
+        error.message || 'Failed to delete review',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+        { cause: error },
+      );
+    }
+
+    return { success: true };
   }
 }
