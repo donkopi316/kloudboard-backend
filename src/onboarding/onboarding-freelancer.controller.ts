@@ -384,7 +384,11 @@ export class OnboardingFreelancerController {
       await this.dotsService.addPayoutMethod(dotsUserId, body);
       const { error: updateError } = await supabase
         .from('users')
-        .update({ bank_details_completed_at: new Date().toISOString() })
+        .update({
+          bank_details_completed_at: new Date().toISOString(),
+          payout_method: 'bank',
+          payout_details: null,
+        })
         .eq('id', userId);
       if (updateError) {
         throw new HttpException(

@@ -102,6 +102,155 @@ export class VideosController {
     return { video: { ...video, checklist_items: checklistItems || [] } };
   }
 
+  /**
+   * Aggregated video details endpoint used by the card modal.
+   * Returns the video along with checklist items, attachments, labels,
+   * assignees, and a lightweight comment count in a single round-trip.
+   */
+  @Get('details')
+  async getVideoDetails(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    const { service, video } = await this.ensureVideoAccess(
+      projectId,
+      videoId,
+      req.user.userId,
+      accessToken,
+    );
+
+    const [
+      checklistResult,
+      attachmentsResult,
+      labelsResult,
+      assigneesResult,
+      commentsResult,
+      activityResult,
+    ] =
+      await Promise.all([
+        service
+          .from('video_checklist_items')
+          .select('*')
+          .eq('video_id', videoId)
+          .order('order_index'),
+        service
+          .from('video_attachments')
+          .select('*')
+          .eq('video_id', videoId)
+          .order('created_at', { ascending: false }),
+        service
+          .from('video_labels')
+          .select('id, video_id, label_id, created_at')
+          .eq('video_id', videoId),
+        service
+          .from('video_assignees')
+          .select('id, video_id, user_id, created_at')
+          .eq('video_id', videoId),
+        service
+          .from('video_comments')
+          .select('*')
+          .eq('video_id', videoId)
+          .order('created_at', { ascending: true }),
+        service
+          .from('video_activity')
+          .select('*')
+          .eq('video_id', videoId)
+          .order('created_at', { ascending: false })
+          .limit(50),
+      ]);
+
+    const checklistItems = checklistResult.data || [];
+
+    // Attachments with public URLs (matches getAttachments behaviour)
+    const attachments =
+      (attachmentsResult.data || []).map((row: any) => ({
+        ...row,
+        file_url:
+          row.storage_bucket && row.storage_key
+            ? this.b2Service.getPublicUrl(row.storage_bucket as any, row.storage_key)
+            : null,
+      })) || [];
+
+    // Labels with joined project_labels
+    const labelRows = labelsResult.data || [];
+    let labels: any[] = [];
+    if (labelRows.length > 0) {
+      const labelIds = [...new Set(labelRows.map((r: any) => r.label_id))];
+      const { data: projectLabels } = await service
+        .from('project_labels')
+        .select('id, name, color')
+        .in('id', labelIds);
+      const labelMap = new Map<string, any>();
+      (projectLabels || []).forEach((l: any) => labelMap.set(l.id, l));
+      labels = labelRows.map((row: any) => ({
+        ...row,
+        label: labelMap.get(row.label_id) || null,
+      }));
+    }
+
+    // Assignees / comments / activity with shared user lookup
+    const assigneeRows = assigneesResult.data || [];
+    const commentRows = commentsResult.data || [];
+    const activityRows = activityResult.data || [];
+
+    const userIdSet = new Set<string>();
+    for (const row of assigneeRows) {
+      if (row.user_id) userIdSet.add(row.user_id);
+    }
+    for (const row of commentRows) {
+      if (row.user_id) userIdSet.add(row.user_id);
+    }
+    for (const row of activityRows) {
+      if (row.user_id) userIdSet.add(row.user_id);
+    }
+
+    let users: any[] = [];
+    if (userIdSet.size > 0) {
+      const { data: userRows } = await service
+        .from('users')
+        .select('id, email, full_name, avatar_url')
+        .in('id', Array.from(userIdSet));
+      users = userRows || [];
+    }
+    const userMap = new Map<string, any>();
+    (users || []).forEach((u: any) => userMap.set(u.id, u));
+
+    const assignees =
+      assigneeRows.map((row: any) => ({
+        ...row,
+        user: userMap.get(row.user_id) || null,
+      })) || [];
+
+    const comments =
+      commentRows.map((row: any) => ({
+        ...row,
+        user: userMap.get(row.user_id) || null,
+      })) || [];
+
+    const activity =
+      activityRows.map((row: any) => ({
+        ...row,
+        user: userMap.get(row.user_id) || null,
+      })) || [];
+
+    const commentCount = comments.length;
+
+    return {
+      video: {
+        ...video,
+        checklist_items: checklistItems,
+        attachments,
+        labels,
+        assignees,
+        comments,
+        activity,
+        comment_count: commentCount,
+      },
+    };
+  }
+
   @Patch()
   async updateVideo(
     @Param('projectId') projectId: string,
@@ -867,7 +1016,15 @@ export class VideosController {
     const service = this.supabaseService.getServiceClient();
     const { error } = await service
       .from('videos')
-      .update({ status: 'Completed', completed_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+      .update({
+        status: 'Completed',
+        // Mark as completed/archived so the Kanban board moves the card
+        // from active columns into the "Completed" archive column.
+        is_completed: true,
+        is_archived: true,
+        completed_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
       .eq('id', videoId)
       .eq('project_id', projectId);
     if (error) throw new HttpException(error.message || 'Failed to complete video', HttpStatus.INTERNAL_SERVER_ERROR);

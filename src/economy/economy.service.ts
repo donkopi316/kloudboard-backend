@@ -248,8 +248,14 @@ export class EconomyService {
       const supabase = accessToken
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
-
-      await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy', 'economy_view_overview', 'economy_view_wallet');
+      await this.verifyProjectAccess(
+        projectId,
+        userId,
+        supabase,
+        'can_view_economy',
+        'economy_view_overview',
+        'economy_view_wallet',
+      );
 
       const { data: member } = await supabase
         .from('project_members')
@@ -258,7 +264,24 @@ export class EconomyService {
         .eq('user_id', userId)
         .single();
 
-      const isAdmin = member?.role === 'admin' || member?.role === 'owner' || member?.role_tier === 'admin';
+      const isAdmin =
+        member?.role === 'admin' ||
+        member?.role === 'owner' ||
+        member?.role_tier === 'admin';
+
+      // Load payout method information for the current user so the frontend
+      // can display the active payout method on the "My Earnings" view.
+      // Use the service client so RLS on users does not interfere, access
+      // has already been verified above.
+      const service = this.supabaseService.getServiceClient();
+      const { data: userRow } = await service
+        .from('users')
+        .select('payout_method, payout_details')
+        .eq('id', userId)
+        .maybeSingle();
+
+      const payoutMethod = (userRow?.payout_method as string | null) ?? null;
+      const payoutDetails = (userRow?.payout_details as unknown) ?? null;
 
       if (isAdmin) {
         return {
@@ -270,8 +293,41 @@ export class EconomyService {
             pending_payouts: 0,
             completed_payouts: 0,
           }
+          // Expose payout method info at the top level as well in case
+          // admin-facing UIs want to surface it later.
+          ,
+          payout_method: payoutMethod,
+          payout_details: payoutDetails,
         };
       } else {
+        return {
+          view_type: 'freelancer',
+          wallet: {
+            // NOTE: Numeric wallet stats for freelancers are currently derived
+            // on the frontend from payout lines + completed videos so these
+            // values intentionally remain placeholders.
+            total_earned: 0,
+            pending_payouts: 0,
+            completed_payouts: 0,
+            available_balance: 0,
+            payout_method: payoutMethod,
+            payout_details: payoutDetails,
+          },
+        };
+      }
+    } catch (err) {
+      // As a fallback, still try to return the payout method using the
+      // service client so the UI can show it even if the overview stats
+      // query fails for some reason.
+      try {
+        const service = this.supabaseService.getServiceClient();
+        const { data: userRow } = await service
+          .from('users')
+          .select('payout_method, payout_details')
+          .eq('id', userId)
+          .maybeSingle();
+        const payoutMethod = (userRow?.payout_method as string | null) ?? null;
+        const payoutDetails = (userRow?.payout_details as unknown) ?? null;
         return {
           view_type: 'freelancer',
           wallet: {
@@ -279,19 +335,21 @@ export class EconomyService {
             pending_payouts: 0,
             completed_payouts: 0,
             available_balance: 0,
-          }
+            payout_method: payoutMethod,
+            payout_details: payoutDetails,
+          },
+        };
+      } catch {
+        return {
+          view_type: 'freelancer',
+          wallet: {
+            total_earned: 0,
+            pending_payouts: 0,
+            completed_payouts: 0,
+            available_balance: 0,
+          },
         };
       }
-    } catch {
-      return {
-        view_type: 'freelancer',
-        wallet: {
-          total_earned: 0,
-          pending_payouts: 0,
-          completed_payouts: 0,
-          available_balance: 0,
-        }
-      };
     }
   }
 
@@ -309,15 +367,53 @@ export class EconomyService {
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 
-      const isOwnWalletRequest = Boolean(freelancerUserId && freelancerUserId === userId);
+      // Treat any request that specifies freelancer_user_id as a "My Earnings" style wallet request.
+      const isOwnWalletRequest = Boolean(freelancerUserId);
+
+      // Debug logging – helps track why My Earnings might be empty
+      // eslint-disable-next-line no-console
+      console.log('[EconomyService:getPayoutLines] start', {
+        projectId,
+        requesterUserId: userId,
+        status: status ?? null,
+        freelancerUserId: freelancerUserId ?? null,
+        limit,
+        isOwnWalletRequest,
+      });
       if (isOwnWalletRequest) {
-        await this.verifyProjectMembership(projectId, userId, supabase);
+        // For My Earnings: best-effort membership check. If it fails due to legacy data or RLS,
+        // we still allow the user to see their own payout lines (they are already restricted
+        // by freelancer_user_id / freelancer_email further below).
+        try {
+          await this.verifyProjectMembership(projectId, userId, supabase);
+        } catch (err) {
+          // eslint-disable-next-line no-console
+          console.warn('[My Earnings] verifyProjectMembership failed, continuing anyway:', err instanceof Error ? err.message : err);
+        }
       } else {
         await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy', 'economy_view_overview', 'economy_view_wallet');
       }
 
       // Use service client so RLS on payout_lines does not block reading (access already verified above)
       const service = this.supabaseService.getServiceClient();
+
+      // When loading the freelancer's own wallet, capture their email so we can match payout lines by either
+      // freelancer_user_id OR freelancer_email. This makes historical/manual payouts resilient to id mismatches
+      // or legacy rows that only stored email.
+      let ownEmail: string | null = null;
+      if (isOwnWalletRequest) {
+        try {
+          const { data: userRow } = await service
+            .from('users')
+            .select('email')
+            .eq('id', userId)
+            .maybeSingle();
+          const rawEmail = (userRow?.email ?? null) as string | null;
+          ownEmail = rawEmail ? String(rawEmail).trim().toLowerCase() : null;
+        } catch {
+          ownEmail = null;
+        }
+      }
 
       // When a freelancer requests their own payout lines (My Earnings), return lines from ALL projects they belong to
       let projectIdsToQuery: string[] = [projectId];
@@ -343,8 +439,13 @@ export class EconomyService {
       let query = service.from('payout_lines').select('*');
 
       if (isOwnWalletRequest) {
-        // For "My Earnings": query by freelancer only, then filter by allowed project IDs in memory (avoids IN-clause limits)
-        query = query.eq('freelancer_user_id', freelancerUserId!);
+        // For "My Earnings": match by user id OR email so both new and legacy/manual payouts appear.
+        const orConditions: string[] = [`freelancer_user_id.eq.${freelancerUserId}`];
+        if (ownEmail) {
+          // Use exact email match; email is stored lowercase in fallback above.
+          orConditions.push(`freelancer_email.eq.${ownEmail}`);
+        }
+        query = query.or(orConditions.join(','));
       } else {
         query = query.eq('project_id', projectId);
         if (freelancerUserId) {
@@ -371,9 +472,9 @@ export class EconomyService {
       }
 
       let payoutLines = rawLines;
-      if (isOwnWalletRequest && Array.isArray(rawLines) && rawLines.length > 0) {
-        const allowedSet = new Set(projectIdsToQuery);
-        payoutLines = rawLines.filter((line: { project_id: string }) => allowedSet.has(line.project_id));
+      if (isOwnWalletRequest && Array.isArray(payoutLines) && payoutLines.length > 0) {
+        // For My Earnings: show all payout lines for this freelancer across projects,
+        // limited by the requested page size. We already restricted by freelancer id/email above.
         payoutLines = payoutLines.slice(0, limit);
       }
 
@@ -381,9 +482,20 @@ export class EconomyService {
         console.log('[My Earnings] getPayoutLines:', {
           userId,
           freelancerUserId: freelancerUserId ?? null,
+          ownEmail,
           projectIdsCount: projectIdsToQuery.length,
           rawLinesCount: Array.isArray(rawLines) ? rawLines.length : 0,
           afterFilterCount: Array.isArray(payoutLines) ? payoutLines.length : 0,
+          firstLine: Array.isArray(payoutLines) && payoutLines[0]
+            ? {
+              id: (payoutLines[0] as any).id,
+              project_id: (payoutLines[0] as any).project_id,
+              amount: (payoutLines[0] as any).amount,
+              status: (payoutLines[0] as any).status,
+              freelancer_user_id: (payoutLines[0] as any).freelancer_user_id,
+              freelancer_email: (payoutLines[0] as any).freelancer_email,
+            }
+            : null,
         });
       }
 

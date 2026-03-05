@@ -106,7 +106,11 @@ export class ProjectsController {
   }
 
   @Get(':projectId/videos')
-  async getVideos(@Param('projectId') projectId: string, @Request() req: any) {
+  async getVideos(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Query('board_id') boardId?: string,
+  ) {
     const start = Date.now();
     const url = req.url || req.path || '';
     if (url.includes('/videos/completed')) {
@@ -121,7 +125,12 @@ export class ProjectsController {
       }
 
       const accessToken = extractAccessToken(req);
-      const result = await this.projectsService.getVideos(projectId, req.user.userId, accessToken || undefined);
+      const result = await this.projectsService.getVideos(
+        projectId,
+        req.user.userId,
+        accessToken || undefined,
+        boardId,
+      );
       const duration = Date.now() - start;
       this.logger.log(`[getVideos] projectId=${projectId} durationMs=${duration}`);
       return result;

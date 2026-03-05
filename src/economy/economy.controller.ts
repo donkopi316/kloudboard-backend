@@ -175,8 +175,18 @@ export class EconomyController {
     try {
       const accessToken = extractAccessToken(req);
 
+      // Debug logging for My Earnings issues
+      // eslint-disable-next-line no-console
+      console.log('[EconomyController:getPayoutLines] incoming', {
+        projectId,
+        requesterUserId: req?.user?.userId ?? null,
+        status,
+        freelancerUserId: freelancerUserId ?? null,
+        rawLimit: limit ?? null,
+      });
+
       const limitNum = limit ? parseInt(limit, 10) : 100;
-      return await this.economyService.getPayoutLines(
+      const result = await this.economyService.getPayoutLines(
         projectId,
         req.user.userId,
         accessToken,
@@ -184,6 +194,13 @@ export class EconomyController {
         freelancerUserId,
         limitNum
       );
+      // eslint-disable-next-line no-console
+      console.log('[EconomyController:getPayoutLines] result', {
+        projectId,
+        freelancerUserId: freelancerUserId ?? null,
+        total: result?.total ?? (Array.isArray((result as any)?.payout_lines) ? (result as any).payout_lines.length : null),
+      });
+      return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch payout lines';
       const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;

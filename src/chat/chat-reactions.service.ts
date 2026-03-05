@@ -162,23 +162,19 @@ export class ChatReactionsService {
 
     const emoji = addReactionDto.emoji;
 
-    const { data: existing } = await supabase
+    const { error } = await supabase
       .from('message_reactions')
-      .select('id')
-      .eq('message_id', messageId)
-      .eq('user_id', userId)
-      .eq('emoji', emoji)
-      .maybeSingle();
-
-    if (existing) {
-      return { success: true };
-    }
-
-    const { error } = await supabase.from('message_reactions').insert({
-      message_id: messageId,
-      user_id: userId,
-      emoji,
-    });
+      .upsert(
+        {
+          message_id: messageId,
+          user_id: userId,
+          emoji,
+        },
+        {
+          onConflict: 'message_id,user_id,emoji',
+          ignoreDuplicates: true,
+        },
+      );
 
     if (error) {
       throw new Error(`Failed to add reaction: ${error.message}`);

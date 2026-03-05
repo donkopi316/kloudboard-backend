@@ -20,31 +20,40 @@ export class ChatMetadataService {
     userId: string,
     _accessToken?: string,
   ) {
+    const start = Date.now();
+    const timings: Record<string, number> = {};
+
     const supabase = this.supabaseService.getServiceClient();
 
     if (messageIds.length === 0) {
       return { threads: {}, reactions: {} };
     }
 
+    const channelStart = Date.now();
     const { data: channel, error: channelError } = await supabase
       .from('chat_channels')
       .select('id, project_id')
       .eq('id', channelId)
       .eq('project_id', projectId)
       .maybeSingle();
+    timings.channelLookup = Date.now() - channelStart;
 
     if (channelError || !channel) {
       throw new NotFoundException('Channel not found in this project');
     }
 
+    const accessStart = Date.now();
     await this.chatAccessService.verifyProjectAccess(projectId, userId);
+    timings.projectAccess = Date.now() - accessStart;
 
+    const memberStart = Date.now();
     const { data: member } = await supabase
       .from('channel_members')
       .select('id')
       .eq('channel_id', channelId)
       .eq('user_id', userId)
       .maybeSingle();
+    timings.channelMember = Date.now() - memberStart;
 
     if (!member) {
       throw new ForbiddenException(
@@ -52,22 +61,26 @@ export class ChatMetadataService {
       );
     }
 
+    const repliesStart = Date.now();
     const { data: replies } = await supabase
       .from('channel_messages')
       .select('parent_id, id, created_at, user_id')
       .in('parent_id', messageIds)
       .eq('is_deleted', false)
       .order('created_at', { ascending: false });
+    timings.repliesQuery = Date.now() - repliesStart;
 
     const threadMap: Record<string, any> = {};
     if (replies && replies.length > 0) {
       const userIds = [...new Set(replies.map((r) => r.user_id))];
 
+      const membersStart = Date.now();
       const { data: members } = await supabase
         .from('project_members')
         .select('user_id, full_name')
         .eq('project_id', projectId)
         .in('user_id', userIds);
+      timings.membersQuery = Date.now() - membersStart;
 
       const memberMap = new Map(
         members?.map((m) => [m.user_id, m.full_name]) || [],
@@ -92,10 +105,12 @@ export class ChatMetadataService {
       }
     }
 
+    const reactionsStart = Date.now();
     const { data: reactions } = await supabase
       .from('message_reactions')
       .select('message_id, emoji, user_id')
       .in('message_id', messageIds);
+    timings.reactionsQuery = Date.now() - reactionsStart;
 
     const reactionsMap: Record<string, any[]> = {};
     if (reactions) {
@@ -122,6 +137,16 @@ export class ChatMetadataService {
         }
       }
     }
+
+    const total = Date.now() - start;
+    // eslint-disable-next-line no-console
+    console.log('[ChatMetadataService.getBulkMetadata] timings', {
+      projectId,
+      channelId,
+      messageCount: messageIds.length,
+      totalMs: total,
+      ...timings,
+    });
 
     return {
       threads: threadMap,

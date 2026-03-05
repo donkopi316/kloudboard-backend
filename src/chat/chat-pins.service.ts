@@ -118,22 +118,19 @@ export class ChatPinsService {
       throw new NotFoundException('Message not found in this channel');
     }
 
-    const { data: existing } = await supabase
+    const { error } = await supabase
       .from('pinned_messages')
-      .select('id')
-      .eq('channel_id', channelId)
-      .eq('message_id', messageId)
-      .maybeSingle();
-
-    if (existing) {
-      return { pinned: true };
-    }
-
-    const { error } = await supabase.from('pinned_messages').insert({
-      channel_id: channelId,
-      message_id: messageId,
-      pinned_by: userId,
-    });
+      .upsert(
+        {
+          channel_id: channelId,
+          message_id: messageId,
+          pinned_by: userId,
+        },
+        {
+          onConflict: 'channel_id,message_id',
+          ignoreDuplicates: true,
+        },
+      );
 
     if (error) {
       throw new Error(`Failed to pin message: ${error.message}`);

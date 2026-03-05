@@ -540,14 +540,27 @@ export class ProjectsService {
     return { success: true, data: data?.[0] };
   }
 
-  async getVideos(projectId: string, userId: string, accessToken?: string) {
+  async getVideos(
+    projectId: string,
+    userId: string,
+    accessToken?: string,
+    boardId?: string,
+  ) {
     await this.ensureProjectAccess(projectId, userId, accessToken);
     const service = this.supabaseService.getServiceClient();
 
-    const { data: videos, error } = await service
+    let query = service
       .from('videos')
       .select('*')
-      .eq('project_id', projectId)
+      .eq('project_id', projectId);
+
+    // When a specific board is requested, only include videos explicitly
+    // assigned to that board. Legacy items with NULL board_id are excluded.
+    if (boardId) {
+      query = query.eq('board_id', boardId);
+    }
+
+    const { data: videos, error } = await query
       .order('status')
       .order('order_index', { ascending: true })
       .order('created_at', { ascending: false });
