@@ -25,6 +25,7 @@ import { extractAccessToken } from '../common/utils/request.util';
 import { EconomyService } from '../economy/economy.service';
 import { MeetingsService } from '../meetings/meetings.service';
 import { EventsService } from '../events/events.service';
+import { GoogleTasksService } from '../meetings/google-tasks.service';
 
 @Controller('api/projects')
 @UseGuards(SupabaseAuthGuard)
@@ -36,6 +37,7 @@ export class ProjectsController {
     private economyService: EconomyService,
     private meetingsService: MeetingsService,
     private eventsService: EventsService,
+    private googleTasksService: GoogleTasksService,
   ) { }
 
   @Get(':projectId/videos/completed')
@@ -590,5 +592,25 @@ export class ProjectsController {
         status,
       );
     }
+  }
+
+  @Post(':projectId/tasks/from-chat')
+  async createTaskFromChat(
+    @Param('projectId') projectId: string,
+    @Body() body: { title: string; description?: string; deadline?: string; assignedToUserId?: string; contextMessages?: Array<{ content: string; user_name?: string; created_at?: string }>; sourceMessageId?: string },
+    @Request() req: any,
+  ) {
+    if (!req.user?.userId) {
+      throw new HttpException('User not authenticated', HttpStatus.UNAUTHORIZED);
+    }
+    if (!body?.title || typeof body.title !== 'string') {
+      throw new HttpException('Title is required', HttpStatus.BAD_REQUEST);
+    }
+    const { googleTaskId, googleError } = await this.googleTasksService.createTaskFromChat(
+      req.user.userId,
+      body,
+      projectId,
+    );
+    return { ok: true, googleTaskId, googleError };
   }
 }
