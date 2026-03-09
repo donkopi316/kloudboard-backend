@@ -21,7 +21,12 @@ const OAUTH_CONFIGS: Record<string, { authUrl: string; scopes: string[]; clientI
   },
   google: {
     authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
-    scopes: ['https://www.googleapis.com/auth/calendar', 'https://www.googleapis.com/auth/calendar.events'],
+    scopes: [
+      'https://www.googleapis.com/auth/calendar',
+      'https://www.googleapis.com/auth/calendar.events',
+      // Needed for creating Google Tasks from chat-based tasks
+      'https://www.googleapis.com/auth/tasks',
+    ],
     clientIdEnv: 'GOOGLE_CLIENT_ID',
   },
   instagram: {
