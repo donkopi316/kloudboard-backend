@@ -290,7 +290,7 @@ export class SocialStatsService {
     return Math.round((estimatedMonthlyViews / 1000) * cpm);
   }
 
-  async refreshTwitterStats(userId: string): Promise<void> {
+  async refreshTwitterStats(userId: string, options?: { force?: boolean }): Promise<void> {
     while (true) {
       const existing = this.twitterRefreshLocks.get(userId);
       if (!existing) break;
@@ -300,14 +300,14 @@ export class SocialStatsService {
     const promise = new Promise<void>((r) => { resolve = r; });
     this.twitterRefreshLocks.set(userId, promise);
     try {
-      return await this.doRefreshTwitterStats(userId);
+      return await this.doRefreshTwitterStats(userId, options?.force ?? false);
     } finally {
       this.twitterRefreshLocks.delete(userId);
       resolve();
     }
   }
 
-  private async doRefreshTwitterStats(userId: string): Promise<void> {
+  private async doRefreshTwitterStats(userId: string, forceRetry = false): Promise<void> {
     const supabase = this.supabase.getServiceClient();
     const { data: connection, error: connError } = await supabase
       .from('social_connections')
@@ -330,7 +330,7 @@ export class SocialStatsService {
     const lastSync = connection.last_sync_at
       ? new Date(connection.last_sync_at).getTime()
       : 0;
-    if (already403 && Date.now() - lastSync < TWITTER_403_BACKOFF_MS) {
+    if (!forceRetry && already403 && Date.now() - lastSync < TWITTER_403_BACKOFF_MS) {
       return;
     }
 

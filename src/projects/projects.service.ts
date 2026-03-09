@@ -61,14 +61,43 @@ export class ProjectsService {
   ) { }
 
 
-  async getProjects(userId: string, accessToken?: string) {
-    const supabase = accessToken
-      ? await this.supabaseService.getAuthenticatedClient(accessToken)
-      : this.supabaseService.getClient();
+  async getProjects(userId: string, _accessToken?: string) {
+    // Use service client so we can return projects where the user is owner OR member.
+    // With the user's token, RLS on projects typically allows only rows where user_id = auth.uid(),
+    // so freelancers (in project_members only) would get 0 projects and see the create-project modal.
+    const supabase = this.supabaseService.getServiceClient();
+
+    const { data: memberRows, error: memberError } = await supabase
+      .from('project_members')
+      .select('project_id')
+      .eq('user_id', userId);
+
+    if (memberError) {
+      throw new Error(`Failed to fetch project memberships: ${memberError.message}`);
+    }
+
+    const memberProjectIds = (memberRows || []).map((r) => r.project_id);
+
+    const { data: ownedRows, error: ownedError } = await supabase
+      .from('projects')
+      .select('id')
+      .eq('user_id', userId);
+
+    if (ownedError) {
+      throw new Error(`Failed to fetch owned projects: ${ownedError.message}`);
+    }
+
+    const ownedProjectIds = (ownedRows || []).map((r) => r.id);
+    const allProjectIds = [...new Set([...ownedProjectIds, ...memberProjectIds])];
+
+    if (allProjectIds.length === 0) {
+      return { projects: [] };
+    }
 
     const { data: projects, error } = await supabase
       .from('projects')
       .select('*')
+      .in('id', allProjectIds)
       .order('updated_at', { ascending: false });
 
     if (error) {

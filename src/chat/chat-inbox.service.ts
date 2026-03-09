@@ -60,7 +60,7 @@ export class ChatInboxService {
 
     const { data, error } = await supabase
       .from('chat_inbox')
-      .update({ read: true, updated_at: new Date().toISOString() })
+      .update({ read: true })
       .eq('id', markAsReadDto.inboxId)
       .select();
 
@@ -112,13 +112,18 @@ export class ChatInboxService {
         return { items: (data ?? []) as { channel_id: string; type: string }[] };
       }
 
-      // Use flat select to avoid PostgREST nested relation failures (e.g. message:channel_messages)
-      // so Catch-up view shows the same unread items as the sidebar badge count.
+      // Try single query with JOINs for better performance
       let query = supabase
         .from('chat_inbox')
-        .select('id, message_id, channel_id, type, read, created_at, user_id, project_id')
+        .select(`
+          id, message_id, channel_id, type, read, created_at, user_id, project_id,
+          channel:chat_channels(id, name, type),
+          message:channel_messages(id, content, user_id, created_at)
+        `)
         .eq('user_id', userId)
-        .eq('project_id', projectId);
+        .eq('project_id', projectId)
+        .order('created_at', { ascending: false })
+        .limit(100);
 
       if (status === 'unread') {
         query = query.eq('read', false);
@@ -126,40 +131,23 @@ export class ChatInboxService {
         query = query.eq('read', true);
       }
 
-      const { data: rows, error } = await query.order('created_at', {
-        ascending: false,
-      });
+      const { data: rows, error } = await query;
 
+      // If nested query fails, fall back to separate queries
       if (error) {
-        console.warn('[ChatInbox] getInboxForProject query failed:', error.message);
-        return { items: [] };
+        console.warn('[ChatInbox] getInboxForProject nested query failed, using fallback:', error.message);
+        return this.getInboxForProjectFallback(supabase, projectId, userId, status);
       }
 
       if (!rows?.length) {
         return { items: [] };
       }
 
-      const channelIds = [...new Set(rows.map((r) => r.channel_id).filter(Boolean))];
-      const messageIds = [...new Set(rows.map((r) => r.message_id).filter(Boolean))];
-
-      const [channelRes, messageRes] = await Promise.all([
-        channelIds.length
-          ? supabase.from('chat_channels').select('id, name, type').in('id', channelIds)
-          : { data: [] },
-        messageIds.length
-          ? supabase.from('channel_messages').select('id, content, user_id, created_at').in('id', messageIds)
-          : { data: [] },
-      ]);
-
-      const channelMap = new Map((channelRes.data ?? []).map((c: { id: string; name: string; type?: string }) => [c.id, c]));
-      const messageMap = new Map(
-        (messageRes.data ?? []).map((m: { id: string; content: string | null; user_id: string; created_at: string }) => [m.id, m]),
-      );
-
-      const items = rows.map((r) => ({
+      // Normalize nested results (Supabase returns nested objects or arrays)
+      const items = rows.map((r: any) => ({
         ...r,
-        channel: channelMap.get(r.channel_id) ?? { id: r.channel_id, name: 'Channel', type: 'channel' },
-        message: messageMap.get(r.message_id) ?? {
+        channel: Array.isArray(r.channel) ? r.channel[0] : r.channel ?? { id: r.channel_id, name: 'Channel', type: 'channel' },
+        message: Array.isArray(r.message) ? r.message[0] : r.message ?? {
           id: r.message_id,
           content: '',
           user_id: '',
@@ -172,6 +160,68 @@ export class ChatInboxService {
       console.warn('[ChatInbox] getInboxForProject error:', e instanceof Error ? e.message : e);
       return { items: [] };
     }
+  }
+
+  private async getInboxForProjectFallback(
+    supabase: ReturnType<typeof this.supabaseService.getServiceClient>,
+    projectId: string,
+    userId: string,
+    status?: 'read' | 'unread',
+  ) {
+    let query = supabase
+      .from('chat_inbox')
+      .select('id, message_id, channel_id, type, read, created_at, user_id, project_id')
+      .eq('user_id', userId)
+      .eq('project_id', projectId)
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (status === 'unread') {
+      query = query.eq('read', false);
+    } else if (status === 'read') {
+      query = query.eq('read', true);
+    }
+
+    const { data: rows, error } = await query;
+
+    if (error) {
+      console.warn('[ChatInbox] getInboxForProject fallback query failed:', error.message);
+      return { items: [] };
+    }
+
+    if (!rows?.length) {
+      return { items: [] };
+    }
+
+    const channelIds = [...new Set(rows.map((r) => r.channel_id).filter(Boolean))];
+    const messageIds = [...new Set(rows.map((r) => r.message_id).filter(Boolean))];
+
+    const [channelRes, messageRes] = await Promise.all([
+      channelIds.length
+        ? supabase.from('chat_channels').select('id, name, type').in('id', channelIds)
+        : { data: [] },
+      messageIds.length
+        ? supabase.from('channel_messages').select('id, content, user_id, created_at').in('id', messageIds)
+        : { data: [] },
+    ]);
+
+    const channelMap = new Map((channelRes.data ?? []).map((c: { id: string; name: string; type?: string }) => [c.id, c]));
+    const messageMap = new Map(
+      (messageRes.data ?? []).map((m: { id: string; content: string | null; user_id: string; created_at: string }) => [m.id, m]),
+    );
+
+    const items = rows.map((r) => ({
+      ...r,
+      channel: channelMap.get(r.channel_id) ?? { id: r.channel_id, name: 'Channel', type: 'channel' },
+      message: messageMap.get(r.message_id) ?? {
+        id: r.message_id,
+        content: '',
+        user_id: '',
+        created_at: r.created_at,
+      },
+    }));
+
+    return { items };
   }
 
   private async getUnreadFromMessages(
@@ -226,7 +276,7 @@ export class ChatInboxService {
 
     const { data, error } = await supabase
       .from('chat_inbox')
-      .update({ read: true, updated_at: new Date().toISOString() })
+      .update({ read: true })
       .in('id', markInboxReadBulkDto.item_ids)
       .eq('user_id', userId)
       .eq('project_id', projectId)
@@ -260,7 +310,7 @@ export class ChatInboxService {
 
     const { data, error } = await supabase
       .from('chat_inbox')
-      .update({ read: true, updated_at: new Date().toISOString() })
+      .update({ read: true })
       .eq('user_id', userId)
       .eq('project_id', projectId)
       .eq('channel_id', dto.channel_id)

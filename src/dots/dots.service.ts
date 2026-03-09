@@ -967,10 +967,20 @@ export class DotsService {
       last_name: params.lastName.trim(),
       email: params.email.trim(),
     };
-    const digitsOnly = params.phoneNumber?.replace(/\D/g, '').slice(0, 20);
-    if (digitsOnly) {
-      body.phone_number = digitsOnly;
+
+    // Dots expects phone_number WITHOUT the country dial code; country_code is sent separately.
+    // Frontend formats as E.164-like (+47 406 12 345), so strip the dial code when present.
+    const rawDigits = params.phoneNumber?.replace(/\D/g, '').slice(0, 20);
+    const alpha2 = params.countryCode?.trim().toUpperCase();
+    const dialFromAlpha2 = alpha2 && ALPHA2_TO_DIAL_CODE[alpha2];
+    let nationalDigits = rawDigits;
+    if (nationalDigits && dialFromAlpha2 && nationalDigits.startsWith(dialFromAlpha2)) {
+      nationalDigits = nationalDigits.slice(dialFromAlpha2.length);
     }
+    if (nationalDigits) {
+      body.phone_number = nationalDigits;
+    }
+
     const dotsCountryCode = toDotsCountryCode(params.countryCode);
     if (dotsCountryCode) {
       body.country_code = dotsCountryCode;

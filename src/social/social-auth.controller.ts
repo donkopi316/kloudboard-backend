@@ -1,4 +1,4 @@
-import { Controller, Delete, Get, Post, Param, UseGuards, Request, HttpException, HttpStatus } from '@nestjs/common';
+import { Controller, Delete, Get, Post, Param, Query, UseGuards, Request, HttpException, HttpStatus } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SocialStatsService } from './social-stats.service';
@@ -189,14 +189,19 @@ export class SocialAuthController {
   }
 
   @Post('stats/:platform')
-  async refreshStats(@Param('platform') platform: string, @Request() req: any) {
+  async refreshStats(
+    @Param('platform') platform: string,
+    @Request() req: any,
+    @Query('force') force?: string,
+  ) {
     const p = platform.toLowerCase();
     const userId = req.user?.userId;
     if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    const forceRetry = force === 'true' || force === '1';
     if (p === 'youtube') {
       await this.statsService.refreshYouTubeStats(userId);
     } else if (p === 'twitter') {
-      await this.statsService.refreshTwitterStats(userId);
+      await this.statsService.refreshTwitterStats(userId, { force: forceRetry });
     } else if (p === 'tiktok') {
       await this.statsService.refreshTikTokStats(userId);
     } else if (p === 'instagram') {
