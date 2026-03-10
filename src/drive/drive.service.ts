@@ -52,12 +52,13 @@ export class DriveService {
         return Math.min(Math.max(1, Math.trunc(n)), MAX_LIMIT);
       })();
 
-      // Shared: return folders that have explicit permissions in drive_folder_permissions
+      // Shared: return only folders that are shared WITH the current user
       if (sharedOnly) {
         const { data: permRows, error: permError } = await serviceClient
           .from('drive_folder_permissions')
           .select('folder_id')
-          .eq('project_id', projectId);
+          .eq('project_id', projectId)
+          .or(`user_id.eq.${userId},user_id.is.null`);
 
         if (permError || !permRows || permRows.length === 0) {
           return { files: [] };
@@ -91,7 +92,38 @@ export class DriveService {
         return { files: enriched };
       }
 
-      let query = supabase
+      // When listing a specific folder, verify the current user can access it
+      if (parentId) {
+        const { data: parentFolder } = await serviceClient
+          .from('drive_files')
+          .select('id, uploaded_by')
+          .eq('id', parentId)
+          .eq('project_id', projectId)
+          .eq('type', 'folder')
+          .maybeSingle();
+
+        if (!parentFolder) {
+          return { files: [] };
+        }
+
+        const isOwnerOfFolder = parentFolder.uploaded_by === userId;
+        if (!isOwnerOfFolder) {
+          const { data: permRow } = await serviceClient
+            .from('drive_folder_permissions')
+            .select('id')
+            .eq('folder_id', parentId)
+            .eq('project_id', projectId)
+            .or(`user_id.eq.${userId},user_id.is.null`)
+            .limit(1)
+            .maybeSingle();
+
+          if (!permRow) {
+            return { files: [] };
+          }
+        }
+      }
+
+      let query = serviceClient
         .from('drive_files')
         .select(
           'id, project_id, name, type, mime_type, size, storage_path, uploaded_by, parent_id, starred, trashed, metadata, created_at, updated_at',
@@ -99,20 +131,21 @@ export class DriveService {
         .eq('project_id', projectId);
 
       if (trashedOnly) {
-        query = query.eq('trashed', true);
+        query = query.eq('trashed', true).eq('uploaded_by', userId);
       } else if (allFilesOnly) {
-        query = query.eq('type', 'file').eq('trashed', false);
+        query = query.eq('type', 'file').eq('trashed', false).eq('uploaded_by', userId);
       } else if (starredOnly) {
-        query = query.eq('starred', true).eq('type', 'file').eq('trashed', false);
+        query = query.eq('starred', true).eq('type', 'file').eq('trashed', false).eq('uploaded_by', userId);
       } else if (searchQuery) {
         query = query
           .eq('trashed', false)
+          .eq('uploaded_by', userId)
           .ilike('name', `%${searchQuery}%`);
       } else {
         if (parentId) {
           query = query.eq('parent_id', parentId).eq('trashed', false);
         } else {
-          query = query.is('parent_id', null).eq('trashed', false);
+          query = query.is('parent_id', null).eq('trashed', false).eq('uploaded_by', userId);
         }
       }
 
@@ -234,18 +267,47 @@ export class DriveService {
       throw new BadRequestException('Not a project member');
     }
 
-    const { data: folders, error } = await serviceClient
-      .from('drive_files')
-      .select('id, name, parent_id')
+    // Only return folders the user can access: own + shared with them
+    const { data: permRows } = await serviceClient
+      .from('drive_folder_permissions')
+      .select('folder_id')
       .eq('project_id', projectId)
-      .eq('type', 'folder')
-      .eq('trashed', false)
-      .order('name', { ascending: true });
+      .or(`user_id.eq.${userId},user_id.is.null`);
+    const sharedFolderIds = [...new Set((permRows || []).map((r: any) => r.folder_id).filter(Boolean))];
 
-    if (error) {
-      return { folders: [] };
+    const [ownResult, sharedResult] = await Promise.all([
+      serviceClient
+        .from('drive_files')
+        .select('id, name, parent_id')
+        .eq('project_id', projectId)
+        .eq('type', 'folder')
+        .eq('trashed', false)
+        .eq('uploaded_by', userId)
+        .order('name', { ascending: true }),
+      sharedFolderIds.length > 0
+        ? serviceClient
+            .from('drive_files')
+            .select('id, name, parent_id')
+            .eq('project_id', projectId)
+            .eq('type', 'folder')
+            .eq('trashed', false)
+            .in('id', sharedFolderIds)
+            .order('name', { ascending: true })
+        : { data: [] as any[] },
+    ]);
+
+    const own = ownResult.data ?? [];
+    const shared = sharedResult.data ?? [];
+    const seen = new Set<string>();
+    const merged: { id: string; name: string; parent_id: string | null }[] = [];
+    for (const f of [...own, ...shared]) {
+      if (seen.has(f.id)) continue;
+      seen.add(f.id);
+      merged.push(f);
     }
-    return { folders: folders ?? [] };
+    merged.sort((a, b) => a.name.localeCompare(b.name));
+
+    return { folders: merged };
   }
 
   /** Copy a file from a chat-attachment URL into drive. */
@@ -400,11 +462,9 @@ export class DriveService {
     userId: string,
     accessToken?: string,
   ) {
-    const supabase = accessToken
-      ? await this.supabase.getAuthenticatedClient(accessToken)
-      : this.supabase.getClient();
+    const serviceClient = this.supabase.getServiceClient();
 
-    const { data: file, error } = await supabase
+    const { data: file, error } = await serviceClient
       .from('drive_files')
       .select('*')
       .eq('id', fileId)
@@ -413,6 +473,26 @@ export class DriveService {
 
     if (error || !file) {
       throw new NotFoundException('File not found');
+    }
+
+    // Restrict access: only uploader or users with folder access may see the file
+    const isOwner = file.uploaded_by === userId;
+    if (!isOwner) {
+      const parentId = file.parent_id ?? null;
+      if (!parentId) {
+        throw new NotFoundException('File not found');
+      }
+      const { data: permRow } = await serviceClient
+        .from('drive_folder_permissions')
+        .select('id')
+        .eq('folder_id', parentId)
+        .eq('project_id', projectId)
+        .or(`user_id.eq.${userId},user_id.is.null`)
+        .limit(1)
+        .maybeSingle();
+      if (!permRow) {
+        throw new NotFoundException('File not found');
+      }
     }
 
     let url: string | null = null;
