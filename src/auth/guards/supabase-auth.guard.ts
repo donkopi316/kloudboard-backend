@@ -3,6 +3,8 @@ import {
   CanActivate,
   ExecutionContext,
   UnauthorizedException,
+  ServiceUnavailableException,
+  InternalServerErrorException,
 } from '@nestjs/common';
 import { SupabaseService } from '../../supabase/supabase.service';
 
@@ -115,13 +117,21 @@ export class SupabaseAuthGuard implements CanActivate {
           continue;
         }
 
-        if (!isNetworkError && process.env.NODE_ENV === 'development') {
-          console.warn(`[SupabaseAuthGuard] Non-network auth error (attempt ${attempt + 1}/${maxRetries + 1}):`, error?.message || error);
+        if (isNetworkError) {
+          throw new ServiceUnavailableException('Authentication service temporarily unavailable');
         }
-        throw new UnauthorizedException('Authentication failed: Unable to verify token');
+
+        if (process.env.NODE_ENV === 'development') {
+          console.warn(
+            `[SupabaseAuthGuard] Non-network auth error (attempt ${attempt + 1}/${maxRetries + 1}):`,
+            error?.message || error,
+          );
+        }
+
+        throw new InternalServerErrorException('Authentication failed: Unable to verify token');
       }
     }
 
-    throw new UnauthorizedException('Authentication failed');
+    throw new InternalServerErrorException('Authentication failed');
   }
 }
