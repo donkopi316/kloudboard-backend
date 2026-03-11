@@ -35,6 +35,7 @@ export class DriveService {
     trashedOnly?: boolean,
     allFilesOnly?: boolean,
     limit?: number,
+    userEmail?: string | null,
   ) {
     try {
       const supabase = accessToken
@@ -54,41 +55,92 @@ export class DriveService {
 
       // Shared: return only folders that are shared WITH the current user
       if (sharedOnly) {
-        const { data: permRows, error: permError } = await serviceClient
+        // 1) Folders shared with the user via drive_folder_permissions
+        const { data: permRows } = await serviceClient
           .from('drive_folder_permissions')
           .select('folder_id')
           .eq('project_id', projectId)
           .or(`user_id.eq.${userId},user_id.is.null`);
 
-        if (permError || !permRows || permRows.length === 0) {
+        const folderIds = [...new Set((permRows as any[] || []).map((r: any) => r.folder_id).filter(Boolean))];
+
+        let sharedFolders: any[] = [];
+        if (folderIds.length > 0) {
+          const { data: sharedFolderFiles } = await serviceClient
+            .from('drive_files')
+            .select(
+              'id, project_id, name, type, mime_type, size, storage_path, uploaded_by, parent_id, starred, trashed, metadata, created_at, updated_at',
+            )
+            .eq('project_id', projectId)
+            .eq('type', 'folder')
+            .eq('trashed', false)
+            .in('id', folderIds)
+            .order('created_at', { ascending: false });
+
+          sharedFolders = sharedFolderFiles || [];
+        }
+
+        // Use the current user's email (when available) to also match email-based shares
+        const userEmailLower: string | null =
+          userEmail && typeof userEmail === 'string'
+            ? String(userEmail).toLowerCase()
+            : null;
+
+        // 2) Documents shared with or by the user via document_shares
+        const { data: docShareRows } = await serviceClient
+          .from('document_shares')
+          .select('document_id, invited_by, user_id, email');
+
+        const docIds = new Set<string>();
+        (docShareRows || []).forEach((row: any) => {
+          if (!row?.document_id) return;
+          const rowEmailLower =
+            row.email && typeof row.email === 'string'
+              ? (row.email as string).toLowerCase()
+              : null;
+          // Show documents either shared with the user, shared by the user,
+          // or invited to the user's email address.
+          if (
+            row.user_id === userId ||
+            row.invited_by === userId ||
+            (userEmailLower && rowEmailLower === userEmailLower)
+          ) {
+            docIds.add(row.document_id as string);
+          }
+        });
+
+        let sharedDocs: any[] = [];
+        if (docIds.size > 0) {
+          const { data: sharedDocFiles } = await serviceClient
+            .from('drive_files')
+            .select(
+              'id, project_id, name, type, mime_type, size, storage_path, uploaded_by, parent_id, starred, trashed, metadata, created_at, updated_at',
+            )
+            .eq('project_id', projectId)
+            .eq('trashed', false)
+            .in('id', Array.from(docIds));
+
+          sharedDocs = (sharedDocFiles || []).map((file: any) => ({
+            ...file,
+            // Ensure docs are treated as files (no signed URL needed here)
+            url: null,
+          }));
+        }
+
+        const combined = [...sharedFolders, ...sharedDocs];
+        if (combined.length === 0) {
           return { files: [] };
         }
 
-        const folderIds = [...new Set((permRows as any[]).map((r: any) => r.folder_id).filter(Boolean))];
-        if (folderIds.length === 0) {
-          return { files: [] };
-        }
+        const filesMarkedShared = combined.map((file: any) => ({
+          ...file,
+          url: file.url ?? null,
+          shared: true,
+        }));
 
-        const { data: sharedFiles, error } = await serviceClient
-          .from('drive_files')
-          .select(
-            'id, project_id, name, type, mime_type, size, storage_path, uploaded_by, parent_id, starred, trashed, metadata, created_at, updated_at',
-          )
-          .eq('project_id', projectId)
-          .eq('type', 'folder')
-          .eq('trashed', false)
-          .in('id', folderIds)
-          .order('created_at', { ascending: false })
-          .limit(safeLimit);
-
-        if (error || !sharedFiles) {
-          return { files: [] };
-        }
-
-        const filesWithUrls = (sharedFiles || []).map((file: any) =>
-          file.type === 'folder' ? { ...file, url: null, shared: true } : { ...file, url: null, shared: true },
-        );
-        const enriched = await this.enrichFilesWithUploaderNames(serviceClient, filesWithUrls);
+        // Apply overall limit after combining folders + docs
+        const limited = filesMarkedShared.slice(0, safeLimit);
+        const enriched = await this.enrichFilesWithUploaderNames(serviceClient, limited);
         return { files: enriched };
       }
 

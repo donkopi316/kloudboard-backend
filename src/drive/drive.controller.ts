@@ -66,6 +66,7 @@ export class DriveController {
         trashedOnly,
         allFilesOnly,
         limit,
+        req.user.email ?? null,
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
