@@ -24,11 +24,42 @@ export class DocumentsService {
     private b2Service: B2Service,
   ) { }
 
+  private async enrichCommentsWithUsers<T extends { user_id?: string; replies?: Array<{ user_id?: string }> }>(
+    serviceClient: ReturnType<SupabaseService['getServiceClient']>,
+    items: T[],
+  ): Promise<T[]> {
+    const userIds = new Set<string>();
+    for (const c of items) {
+      if (c.user_id) userIds.add(c.user_id);
+      for (const r of c.replies || []) {
+        if (r.user_id) userIds.add(r.user_id);
+      }
+    }
+    if (userIds.size === 0) return items;
+    const { data: users } = await serviceClient
+      .from('users')
+      .select('id, full_name, avatar_url')
+      .in('id', Array.from(userIds));
+    const userMap = new Map<string, { user_id: string; full_name?: string; avatar_url?: string }>();
+    for (const u of users || []) {
+      userMap.set(u.id, { user_id: u.id, full_name: u.full_name ?? undefined, avatar_url: u.avatar_url ?? undefined });
+    }
+    return items.map((c) => {
+      const user = c.user_id ? userMap.get(c.user_id) : undefined;
+      const commentWithUser = { ...c, user: user ?? { user_id: c.user_id ?? '', full_name: undefined, avatar_url: undefined } };
+      const replies = (c.replies || []).map((r) => {
+        const replyUser = r.user_id ? userMap.get(r.user_id) : undefined;
+        return { ...r, user: replyUser ?? { user_id: r.user_id ?? '', full_name: undefined, avatar_url: undefined } };
+      });
+      return { ...commentWithUser, replies };
+    }) as T[];
+  }
 
   async getComments(documentId: string, markId?: string) {
+    const serviceClient = this.supabaseService.getServiceClient();
     const supabase = this.supabaseService.getClient();
 
-    const { data: document, error: docError } = await supabase
+    const { data: document, error: docError } = await serviceClient
       .from('drive_files')
       .select('id, project_id')
       .eq('id', documentId)
@@ -39,7 +70,7 @@ export class DocumentsService {
     }
 
     if (markId) {
-      const { data: comment, error } = await supabase
+      const { data: comment, error } = await serviceClient
         .from('document_comments')
         .select(
           `
@@ -66,9 +97,10 @@ export class DocumentsService {
         throw new NotFoundException('Comment not found');
       }
 
-      return { comment };
+      const [enrichedComment] = await this.enrichCommentsWithUsers(serviceClient, [comment]);
+      return { comment: enrichedComment };
     } else {
-      const { data: comments, error } = await supabase
+      const { data: comments, error } = await serviceClient
         .from('document_comments')
         .select(
           `
@@ -90,7 +122,8 @@ export class DocumentsService {
         throw new Error(`Failed to fetch comments: ${error.message}`);
       }
 
-      return { comments: comments || [] };
+      const enriched = await this.enrichCommentsWithUsers(serviceClient, comments || []);
+      return { comments: enriched };
     }
   }
 
@@ -100,9 +133,9 @@ export class DocumentsService {
     documentId: string,
     createCommentDto: CreateCommentDto,
   ) {
-    const supabase = this.supabaseService.getClient();
+    const serviceClient = this.supabaseService.getServiceClient();
 
-    const { data: document, error: docError } = await supabase
+    const { data: document, error: docError } = await serviceClient
       .from('drive_files')
       .select('id, project_id')
       .eq('id', documentId)
@@ -112,7 +145,7 @@ export class DocumentsService {
       throw new NotFoundException('Document not found');
     }
 
-    const { data, error } = await supabase
+    const { data, error } = await serviceClient
       .from('document_comments')
       .insert({
         document_id: documentId,
@@ -127,7 +160,17 @@ export class DocumentsService {
       throw new Error(`Failed to create comment: ${error.message}`);
     }
 
-    return { success: true, data: data?.[0] };
+    const row = data?.[0];
+    if (!row) return { success: true, data: undefined };
+    const { data: userRow } = await serviceClient
+      .from('users')
+      .select('id, full_name, avatar_url')
+      .eq('id', userId)
+      .single();
+    const user = userRow
+      ? { user_id: userRow.id, full_name: userRow.full_name ?? undefined, avatar_url: userRow.avatar_url ?? undefined }
+      : { user_id: userId, full_name: undefined as string | undefined, avatar_url: undefined as string | undefined };
+    return { success: true, data: { ...row, user } };
   }
 
 
@@ -137,9 +180,9 @@ export class DocumentsService {
     commentId: string,
     createReplyDto: CreateCommentReplyDto,
   ) {
-    const supabase = this.supabaseService.getClient();
+    const serviceClient = this.supabaseService.getServiceClient();
 
-    const { data: comment, error: commentError } = await supabase
+    const { data: comment, error: commentError } = await serviceClient
       .from('document_comments')
       .select('id, document_id')
       .eq('id', commentId)
@@ -155,7 +198,7 @@ export class DocumentsService {
       );
     }
 
-    const { data, error } = await supabase
+    const { data, error } = await serviceClient
       .from('document_comment_replies')
       .insert({
         comment_id: commentId,
@@ -169,9 +212,67 @@ export class DocumentsService {
       throw new Error(`Failed to create reply: ${error.message}`);
     }
 
-    return { success: true, data: data?.[0] };
+    const row = data?.[0];
+    if (!row) return { success: true, data: undefined };
+    const { data: userRow } = await serviceClient
+      .from('users')
+      .select('id, full_name, avatar_url')
+      .eq('id', userId)
+      .single();
+    const user = userRow
+      ? { user_id: userRow.id, full_name: userRow.full_name ?? undefined, avatar_url: userRow.avatar_url ?? undefined }
+      : { user_id: userId, full_name: undefined as string | undefined, avatar_url: undefined as string | undefined };
+    return { success: true, data: { ...row, user } };
   }
 
+  async deleteComment(documentId: string, commentId: string) {
+    const serviceClient = this.supabaseService.getServiceClient();
+    const { data: comment, error: commentError } = await serviceClient
+      .from('document_comments')
+      .select('id, document_id')
+      .eq('id', commentId)
+      .eq('document_id', documentId)
+      .single();
+
+    if (commentError || !comment) {
+      throw new NotFoundException('Comment not found');
+    }
+
+    await serviceClient.from('document_comment_replies').delete().eq('comment_id', commentId);
+    const { error: deleteError } = await serviceClient
+      .from('document_comments')
+      .delete()
+      .eq('id', commentId)
+      .eq('document_id', documentId);
+
+    if (deleteError) {
+      throw new Error(`Failed to delete comment: ${deleteError.message}`);
+    }
+    return { success: true };
+  }
+
+  async updateComment(
+    documentId: string,
+    commentId: string,
+    updates: { content: string },
+  ) {
+    const serviceClient = this.supabaseService.getServiceClient();
+    const { data, error } = await serviceClient
+      .from('document_comments')
+      .update({ content: updates.content })
+      .eq('id', commentId)
+      .eq('document_id', documentId)
+      .select()
+      .single();
+
+    if (error) {
+      if (error.code === 'PGRST116') {
+        throw new NotFoundException('Comment not found');
+      }
+      throw new Error(`Failed to update comment: ${error.message}`);
+    }
+    return { success: true, data };
+  }
 
   async uploadImage(userId: string, file: any, documentId: string) {
     if (!file) {

@@ -527,9 +527,54 @@ export class DriveService {
       throw new NotFoundException('File not found');
     }
 
-    // Restrict access: only uploader or users with folder access may see the file
+    /**
+     * Access control for a single file:
+     * - Always allow the uploader (owner)
+     * - Otherwise, allow when:
+     *   - The document is shared with / by the user via `document_shares`
+     *   - OR the user has access to the parent folder via `drive_folder_permissions`
+     *
+     * This mirrors the logic used when listing "Shared" items in `getFiles`,
+     * so that a user who sees a shared doc in the Drive UI can also open it.
+     */
     const isOwner = file.uploaded_by === userId;
-    if (!isOwner) {
+    let hasAccess = isOwner;
+
+    if (!hasAccess) {
+      // Resolve current user's email for email-based shares
+      let userEmailLower: string | null = null;
+      const { data: userRow } = await serviceClient
+        .from('users')
+        .select('email')
+        .eq('id', userId)
+        .maybeSingle();
+      if (userRow?.email && typeof userRow.email === 'string') {
+        userEmailLower = (userRow.email as string).toLowerCase();
+      }
+
+      // Check if document is shared with or by the user
+      const { data: docShares } = await serviceClient
+        .from('document_shares')
+        .select('user_id, invited_by, email')
+        .eq('document_id', fileId);
+
+      if (docShares && docShares.length > 0) {
+        hasAccess = docShares.some((row: any) => {
+          const rowEmailLower =
+            row.email && typeof row.email === 'string'
+              ? (row.email as string).toLowerCase()
+              : null;
+          return (
+            row.user_id === userId ||
+            row.invited_by === userId ||
+            (userEmailLower && rowEmailLower === userEmailLower)
+          );
+        });
+      }
+    }
+
+    // If not owner and not shared with/by the user, fall back to folder permissions
+    if (!hasAccess) {
       const parentId = file.parent_id ?? null;
       if (!parentId) {
         throw new NotFoundException('File not found');

@@ -1,4 +1,4 @@
-import { IsString } from 'class-validator';
+import { IsString, IsOptional } from 'class-validator';
 
 export class CreateCommentDto {
   @IsString()
@@ -6,4 +6,8 @@ export class CreateCommentDto {
 
   @IsString()
   content!: string;
+
+  @IsOptional()
+  @IsString()
+  quotedText?: string;
 }
