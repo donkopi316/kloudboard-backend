@@ -474,6 +474,9 @@ export class ProjectsController {
         accessToken || undefined,
       );
     } catch (error) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
       const message = error instanceof Error ? error.message : '';
       if (message.includes('not have access') || message.includes('admin')) {
         throw new HttpException(message, HttpStatus.FORBIDDEN);

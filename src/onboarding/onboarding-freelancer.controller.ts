@@ -175,12 +175,28 @@ export class OnboardingFreelancerController {
     }
     const existingDotsUserId = (userRow?.dots_user_id as string)?.trim();
     const storedCountry = (userRow?.dots_recipient_country as string)?.trim()?.toUpperCase() || null;
-    // Create a new Dots user when: they request a different country, or we never stored country (legacy).
-    const shouldCreateNew =
-      existingDotsUserId &&
-      requestedCountry &&
-      (storedCountry === null || storedCountry !== requestedCountry);
-    if (existingDotsUserId && !shouldCreateNew) {
+
+    // If we already have a Dots user id, treat this as an idempotent "ensure" call.
+    // Dots does not allow creating a second user with the same email, so we should
+    // never attempt to create a new recipient when one already exists. If the user
+    // changes their country, we simply update our own stored country so the UI can
+    // reflect it, while continuing to use the same Dots user.
+    if (existingDotsUserId) {
+      if (requestedCountry && requestedCountry !== storedCountry) {
+        const { error: countryUpdateError } = await supabase
+          .from('users')
+          .update({
+            dots_recipient_country: requestedCountry,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', userId);
+        if (countryUpdateError) {
+          throw new HttpException(
+            countryUpdateError.message || 'Failed to update recipient country',
+            HttpStatus.INTERNAL_SERVER_ERROR,
+          );
+        }
+      }
       return { ok: true, dotsUserId: existingDotsUserId };
     }
     const meta = (req.user as { user_metadata?: { full_name?: string } })?.user_metadata;
@@ -218,6 +234,46 @@ export class OnboardingFreelancerController {
       return { ok: true, dotsUserId };
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to create recipient';
+
+      // If Dots reports that the email is already in use, try to look up the
+      // existing Dots user by email and link it to this Supabase user instead
+      // of treating it as a hard error. This situation commonly occurs when
+      // the user previously completed onboarding in another flow or test
+      // environment but our local users.dots_user_id column was never set.
+      if (message && /email is already in use/i.test(message)) {
+        try {
+          const existingId = await this.dotsService.findUserIdByEmail(email);
+          if (existingId) {
+            const updatePayload: { dots_user_id: string; dots_recipient_country?: string } = {
+              dots_user_id: existingId,
+            };
+            if (requestedCountry) {
+              updatePayload.dots_recipient_country = requestedCountry;
+            }
+            const { error: linkError } = await supabase
+              .from('users')
+              .update({
+                ...updatePayload,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', userId);
+            if (linkError) {
+              throw new HttpException(
+                linkError.message || 'Failed to link existing Dots user',
+                HttpStatus.INTERNAL_SERVER_ERROR,
+              );
+            }
+            return { ok: true, dotsUserId: existingId };
+          }
+        } catch (linkErr) {
+          const linkMsg =
+            linkErr instanceof Error ? linkErr.message : 'Failed to link existing Dots user';
+          throw new HttpException(linkMsg, HttpStatus.BAD_REQUEST, {
+            cause: linkErr as any,
+          });
+        }
+      }
+
       throw new HttpException(message, HttpStatus.BAD_REQUEST, { cause: err });
     }
   }

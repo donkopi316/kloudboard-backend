@@ -926,8 +926,7 @@ export class DotsService {
           // If the response shape is successful but contains no ACH accounts,
           // treat this as "not linked" so the UI does not show a false positive.
           this.logger.warn(
-            `Dots get app ACH account returned 200 but no accounts found for path=${path}: ${
-              text || '[empty body]'
+            `Dots get app ACH account returned 200 but no accounts found for path=${path}: ${text || '[empty body]'
             }`,
           );
           return null;
@@ -1014,6 +1013,68 @@ export class DotsService {
       throw new Error('Dots API returned no user id: ' + JSON.stringify(data));
     }
     return dotsUserId;
+  }
+
+  /**
+   * Best-effort lookup of an existing Dots user id by email.
+   * Dots supports querying users by email; we use this when a create call
+   * fails with "email is already in use" so we can link the pre-existing
+   * Dots user to our local Supabase user record.
+   */
+  async findUserIdByEmail(email: string): Promise<string | null> {
+    if (!this.authHeader) {
+      throw new Error(
+        'Dots is not configured: set DOTS_CLIENT_ID and DOTS_API_KEY in .env',
+      );
+    }
+    const trimmed = email?.trim();
+    if (!trimmed) return null;
+
+    const url = `${this.baseUrl.replace(/\/$/, '')}/users?email=${encodeURIComponent(
+      trimmed,
+    )}`;
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: this.authHeader,
+        'Content-Type': 'application/json',
+      },
+    });
+
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      // Log but don't throw; caller can fall back to original error.
+      this.logger.warn(
+        `Dots findUserIdByEmail failed (${response.status}): ${text || response.statusText}`,
+      );
+      return null;
+    }
+
+    const text = await response.text();
+    if (!text) return null;
+
+    try {
+      const json: any = JSON.parse(text);
+      // Handle common response shapes defensively:
+      // 1) { data: [{ id: '...' }, ...] }
+      // 2) { users: [{ id: '...' }, ...] }
+      // 3) [{ id: '...' }, ...]
+      const candidates: any[] =
+        Array.isArray(json)
+          ? json
+          : Array.isArray(json.data)
+            ? json.data
+            : Array.isArray(json.users)
+              ? json.users
+              : [];
+      const first = candidates.find((u) => typeof u?.id === 'string');
+      return first?.id ?? null;
+    } catch (err: any) {
+      this.logger.warn(
+        `Dots findUserIdByEmail parse failed: ${err?.message ?? String(err)}`,
+      );
+      return null;
+    }
   }
 
   /**

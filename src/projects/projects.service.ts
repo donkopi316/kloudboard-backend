@@ -51,6 +51,28 @@ function sanitizeEconomyPermissionsForTier(
   return out;
 }
 
+/** Returns a deep copy with undefined removed and only JSON-serializable values (for jsonb columns). */
+function jsonSafeObject(obj: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined) continue;
+    if (v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)) {
+      out[k] = jsonSafeObject(v as Record<string, unknown>);
+    } else if (Array.isArray(v)) {
+      out[k] = v.map((item) =>
+        item !== null && typeof item === 'object' && !(item instanceof Date)
+          ? jsonSafeObject(item as Record<string, unknown>)
+          : item,
+      );
+    } else if (typeof v === 'number' && (Number.isNaN(v) || !Number.isFinite(v))) {
+      out[k] = null;
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 @Injectable()
 export class ProjectsService {
   constructor(
@@ -528,6 +550,35 @@ export class ProjectsService {
       }
     }
 
+    // Resolve the project_members row: frontend may send project_members.id or (for synthetic owner) user_id
+    const { data: byId } = await service
+      .from('project_members')
+      .select('id, user_id')
+      .eq('id', memberId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+
+    let rowId: string;
+    if (byId) {
+      rowId = byId.id;
+    } else {
+      const { data: byUserId } = await service
+        .from('project_members')
+        .select('id, user_id')
+        .eq('user_id', memberId)
+        .eq('project_id', projectId)
+        .maybeSingle();
+      if (byUserId) {
+        rowId = byUserId.id;
+      } else if (memberId === project.user_id) {
+        throw new BadRequestException(
+          'Project owner cannot be updated via team settings. The owner is not stored in project_members.',
+        );
+      } else {
+        throw new NotFoundException('Team member not found');
+      }
+    }
+
     const roleMapping: Record<string, string> = {
       admin: 'Team Member',
       freelancer: 'Freelancer',
@@ -543,22 +594,25 @@ export class ProjectsService {
         permissionsToSave as Record<string, unknown>,
         roleTier,
       );
+      // Ensure JSON-serializable: strip undefined and non-serializable values for jsonb column
+      permissionsToSave = jsonSafeObject(permissionsToSave);
     }
 
+    // Only update role_tier and permissions; role column may not exist (add_project_members_role_column adds it)
     const updatePayload: Record<string, unknown> = {
       role_tier: roleTier,
-      role,
       ...(permissionsToSave !== undefined && { permissions: permissionsToSave }),
     };
 
     const { data, error } = await service
       .from('project_members')
       .update(updatePayload)
-      .eq('id', memberId)
+      .eq('id', rowId)
       .eq('project_id', projectId)
       .select();
 
     if (error) {
+      console.error('[updateMember] Supabase error:', error.message, error.details, error.hint);
       throw new Error(`Failed to update member: ${error.message}`);
     }
 
