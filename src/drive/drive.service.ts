@@ -605,7 +605,84 @@ export class DriveService {
       }
     }
 
-    return { file: { ...file, url } };
+    // Rewrite B2 document-image URLs to signed URLs so img tags load (bucket is private)
+    const documentContent = await this.rewriteDocumentImageUrlsToSigned(
+      file.document_content,
+      fileId,
+    );
+
+    return { file: { ...file, url, document_content: documentContent } };
+  }
+
+  private static readonly B2_DOCUMENT_IMAGES_BUCKET = 'kloudboard-document-images';
+  private static readonly SIGNED_URL_EXPIRY_SEC = 604800; // 7 days
+
+  private async rewriteDocumentImageUrlsToSigned(
+    content: any,
+    documentId: string,
+  ): Promise<any> {
+    if (!content || !documentId) return content;
+
+    // Tabbed format: { version: 2, tabs: [...], activeTabId }
+    if (content.version === 2 && Array.isArray(content.tabs)) {
+      const tabs = await Promise.all(
+        content.tabs.map(async (tab: any) => {
+          const rewrittenContent = await this.rewriteDocumentImageUrlsToSigned(
+            tab.content,
+            documentId,
+          );
+          const children = Array.isArray(tab.children)
+            ? await Promise.all(
+                tab.children.map(async (child: any) => ({
+                  ...child,
+                  content: await this.rewriteDocumentImageUrlsToSigned(child.content, documentId),
+                })),
+              )
+            : tab.children;
+          return {
+            ...tab,
+            content: rewrittenContent,
+            children: children ?? tab.children,
+          };
+        }),
+      );
+      return { ...content, tabs };
+    }
+
+    // TipTap/ProseMirror node: image or doc with content array
+    if (content.type === 'image' && content.attrs?.src) {
+      const src = content.attrs.src as string;
+      if (
+        src.includes('backblazeb2.com') &&
+        src.includes(`${DriveService.B2_DOCUMENT_IMAGES_BUCKET}/`)
+      ) {
+        const keyMatch = src.split(`${DriveService.B2_DOCUMENT_IMAGES_BUCKET}/`)[1];
+        if (keyMatch) {
+          const key = decodeURIComponent(keyMatch.split('?')[0].replace(/\/$/, ''));
+          try {
+            const signed = await this.b2.getSignedDownloadUrl(
+              B2_BUCKETS.DOCUMENT_IMAGES,
+              key,
+              DriveService.SIGNED_URL_EXPIRY_SEC,
+            );
+            return { ...content, attrs: { ...content.attrs, src: signed } };
+          } catch {
+            return content;
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(content.content)) {
+      const rewritten = await Promise.all(
+        content.content.map((node: any) =>
+          this.rewriteDocumentImageUrlsToSigned(node, documentId),
+        ),
+      );
+      return { ...content, content: rewritten };
+    }
+
+    return content;
   }
 
 

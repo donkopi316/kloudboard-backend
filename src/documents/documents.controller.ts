@@ -14,6 +14,8 @@ import {
   BadRequestException,
   HttpException,
   HttpStatus,
+  StreamableFile,
+  NotFoundException,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { AuthGuard } from '@nestjs/passport';
@@ -135,6 +137,31 @@ export class DocumentsController {
         message || 'Failed to delete comment',
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
+    }
+  }
+
+  @Get('images/serve')
+  async serveImage(
+    @Request() req: any,
+    @Query('documentId') documentId: string,
+    @Query('key') key: string,
+  ) {
+    if (!documentId || !key) {
+      throw new BadRequestException('documentId and key query parameters are required');
+    }
+    try {
+      const { buffer, contentType } = await this.documentsService.getImage(
+        documentId,
+        key,
+        req.user.userId,
+      );
+      return new StreamableFile(buffer, { type: contentType });
+    } catch (error) {
+      if (error instanceof BadRequestException || error instanceof NotFoundException) {
+        throw error;
+      }
+      const message = error instanceof Error ? error.message : 'Failed to load image';
+      throw new HttpException(message, HttpStatus.INTERNAL_SERVER_ERROR);
     }
   }
 

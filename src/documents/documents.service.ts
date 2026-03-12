@@ -299,10 +299,45 @@ export class DocumentsService {
       file.mimetype,
     );
 
+    // Return a signed URL so the browser can load the image without sending auth headers
+    const signedUrl = await this.b2Service.getSignedDownloadUrl(
+      B2_BUCKETS.DOCUMENT_IMAGES,
+      result.key,
+      604800, // 7 days
+    );
+
     return {
       success: true,
-      url: result.url,
+      url: signedUrl,
       key: result.key,
+    };
+  }
+
+  /** Stream a document image from B2 (used when signed URL has expired or for legacy content). */
+  async getImage(documentId: string, key: string, userId: string): Promise<{ buffer: Buffer; contentType: string }> {
+    if (!key.startsWith(`documents/${documentId}/`)) {
+      throw new BadRequestException('Invalid image key for document');
+    }
+
+    const serviceClient = this.supabaseService.getServiceClient();
+    const { data: document, error: docError } = await serviceClient
+      .from('drive_files')
+      .select('id')
+      .eq('id', documentId)
+      .single();
+
+    if (docError || !document) {
+      throw new NotFoundException('Document not found');
+    }
+
+    const { buffer, contentType } = await this.b2Service.getObjectBuffer(
+      B2_BUCKETS.DOCUMENT_IMAGES,
+      key,
+    );
+
+    return {
+      buffer,
+      contentType: contentType || 'image/png',
     };
   }
 }
