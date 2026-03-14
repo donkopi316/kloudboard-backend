@@ -38,7 +38,7 @@ export class BoardsController {
     const service = this.supabaseService.getServiceClient();
     const { data: boards, error } = await service
       .from('boards')
-      .select('id, project_id, name, description, order_index, created_at, updated_at')
+      .select('id, project_id, name, description, color, image_url, order_index, created_at, updated_at')
       .eq('project_id', projectId)
       .order('order_index', { ascending: true });
     if (error) return { boards: [] };
@@ -49,7 +49,7 @@ export class BoardsController {
   async createBoard(
     @Param('projectId') projectId: string,
     @Request() req: any,
-    @Body() body: { name?: string; description?: string },
+    @Body() body: { name?: string; description?: string; color?: string; image_url?: string },
   ) {
     const accessToken = extractAccessToken(req);
     await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
@@ -63,6 +63,12 @@ export class BoardsController {
     };
     if (typeof body.description === 'string' && body.description.trim()) {
       insertData.description = body.description.trim();
+    }
+    if (typeof body.color === 'string' && body.color.trim()) {
+      insertData.color = body.color.trim();
+    }
+    if (typeof body.image_url === 'string' && body.image_url.trim()) {
+      insertData.image_url = body.image_url.trim();
     }
     const { data: board, error } = await service
       .from('boards')
@@ -187,7 +193,7 @@ export class BoardsController {
     @Param('projectId') projectId: string,
     @Param('boardId') boardId: string,
     @Request() req: any,
-    @Body() body: { name?: string; order_index?: number },
+    @Body() body: { name?: string; order_index?: number; color?: string | null; image_url?: string | null },
   ) {
     const accessToken = extractAccessToken(req);
     await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
@@ -195,6 +201,20 @@ export class BoardsController {
     const updates: Record<string, unknown> = {};
     if (typeof body.name === 'string') updates.name = body.name.trim();
     if (typeof body.order_index === 'number') updates.order_index = body.order_index;
+    if (body && 'color' in body) {
+      if (typeof body.color === 'string' && body.color.trim()) {
+        updates.color = body.color.trim();
+      } else if (body.color === null) {
+        updates.color = null;
+      }
+    }
+    if (body && 'image_url' in body) {
+      if (typeof body.image_url === 'string' && body.image_url.trim()) {
+        updates.image_url = body.image_url.trim();
+      } else if (body.image_url === null) {
+        updates.image_url = null;
+      }
+    }
     if (Object.keys(updates).length === 0) throw new HttpException('No valid fields to update', HttpStatus.BAD_REQUEST);
     const { data: board, error } = await service
       .from('boards')
@@ -216,8 +236,96 @@ export class BoardsController {
     const accessToken = extractAccessToken(req);
     await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
-    const { error } = await service.from('boards').delete().eq('id', boardId).eq('project_id', projectId);
-    if (error) throw new HttpException(error.message || 'Failed to delete board', HttpStatus.INTERNAL_SERVER_ERROR);
+
+    // Clean up related data first to avoid foreign key issues on older schemas
+    // where ON DELETE CASCADE / SET NULL may not be fully configured.
+    const { error: stagesError } = await service
+      .from('kanban_stages')
+      .delete()
+      .eq('project_id', projectId)
+      .eq('board_id', boardId);
+    if (stagesError) {
+      // Log the underlying error for easier debugging while returning a generic message
+      // eslint-disable-next-line no-console
+      console.error('[BoardsController] Failed to delete kanban_stages for board', {
+        projectId,
+        boardId,
+        error: stagesError,
+      });
+      throw new HttpException(
+        stagesError.message || 'Failed to delete board stages. Ensure kanban migrations are applied.',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    const { error: checklistError } = await service
+      .from('video_checklist_items')
+      .delete()
+      .eq('video_id', boardId as any)
+      .limit(0); // no-op for schemas without this relation; avoid scan
+    if (checklistError && checklistError.code !== '42P01') {
+      // 42P01 = relation does not exist – safe to ignore if table is missing
+      // eslint-disable-next-line no-console
+      console.error('[BoardsController] Failed to delete checklist items for board', {
+        projectId,
+        boardId,
+        error: checklistError,
+      });
+    }
+
+    // Unlink videos from this board instead of deleting them
+    const { error: videosError } = await service
+      .from('videos')
+      .update({ board_id: null })
+      .eq('project_id', projectId)
+      .eq('board_id', boardId);
+    if (videosError) {
+      // eslint-disable-next-line no-console
+      console.error('[BoardsController] Failed to unlink videos for board', {
+        projectId,
+        boardId,
+        error: videosError,
+      });
+      throw new HttpException(
+        videosError.message || 'Failed to unlink cards from board before deletion.',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    // Remove board members explicitly (even though FK is ON DELETE CASCADE in latest schema)
+    const { error: membersError } = await service
+      .from('board_members')
+      .delete()
+      .eq('board_id', boardId);
+    if (membersError && membersError.code !== '42P01') {
+      // 42P01 = relation does not exist – indicates board_members migration not applied
+      // eslint-disable-next-line no-console
+      console.error('[BoardsController] Failed to delete board_members for board', {
+        projectId,
+        boardId,
+        error: membersError,
+      });
+      throw new HttpException(
+        membersError.message ||
+          'Failed to delete board members. Run kloudboard-backend/supabase/migrations/create_board_members.sql in Supabase.',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    const { error } = await service
+      .from('boards')
+      .delete()
+      .eq('id', boardId)
+      .eq('project_id', projectId);
+    if (error) {
+      // eslint-disable-next-line no-console
+      console.error('[BoardsController] Failed to delete board', {
+        projectId,
+        boardId,
+        error,
+      });
+      throw new HttpException(error.message || 'Failed to delete board', HttpStatus.INTERNAL_SERVER_ERROR);
+    }
     return { success: true };
   }
 
@@ -425,6 +533,14 @@ export class BoardsController {
 
     if (typeof sourceBoard.description === 'string' && sourceBoard.description.trim()) {
       insertData.description = sourceBoard.description.trim();
+    }
+
+    if (typeof sourceBoard.color === 'string' && sourceBoard.color.trim()) {
+      insertData.color = sourceBoard.color.trim();
+    }
+
+    if (typeof sourceBoard.image_url === 'string' && sourceBoard.image_url.trim()) {
+      insertData.image_url = sourceBoard.image_url.trim();
     }
 
     const { data: newBoard, error: insertError } = await service

@@ -115,43 +115,78 @@ export class DriveController {
         ? authHeader.slice(7)
         : null;
 
-    const contentType: string = req.headers?.['content-type'] || '';
+    const contentType: string = (req.headers?.['content-type'] ||
+      req.headers?.['Content-Type'] ||
+      '') as string;
 
-    if (contentType.includes('multipart/form-data')) {
-      const upload = multer({ storage: multer.memoryStorage() }).single('file');
+    /**
+     * If the request is clearly NOT multipart (e.g. standard JSON body used for
+     * creating folders) skip Multer entirely and go straight to the folder
+     * creation path. This avoids Multer throwing "Content-Type was not one of
+     * \"multipart/form-data\" or \"application/x-www-form-urlencoded\"" for
+     * JSON requests.
+     */
+    const isMultipart =
+      typeof contentType === 'string' &&
+      contentType.toLowerCase().includes('multipart/form-data');
 
-      const { file, fields } = await new Promise<{
-        file: any;
-        fields: Record<string, any>;
-      }>((resolve, reject) => {
-        upload(req, {} as any, (err: any) => {
-          if (err) return reject(err);
-          resolve({ file: (req as any).file, fields: (req as any).body || {} });
+    if (isMultipart) {
+      try {
+        const upload = multer({ storage: multer.memoryStorage() }).single('file');
+
+        const { file, fields } = await new Promise<{
+          file: any;
+          fields: Record<string, any>;
+        }>((resolve, reject) => {
+          upload(req, {} as any, (err: any) => {
+            if (err) return reject(err);
+            resolve({ file: (req as any).file, fields: (req as any).body || {} });
+          });
         });
-      });
 
-      if (!file) {
-        throw new HttpException('No file provided', HttpStatus.BAD_REQUEST);
+        if (!file) {
+          throw new HttpException('No file provided', HttpStatus.BAD_REQUEST);
+        }
+
+        const parentId =
+          typeof fields?.parent_id === 'string' ? fields.parent_id : null;
+
+        const result = await this.driveService.uploadFile({
+          projectId,
+          userId: req.user.userId,
+          accessToken,
+          file,
+          parentId,
+        });
+
+        if ((result as any)?.code === 'STORAGE_LIMIT_EXCEEDED') {
+          throw new HttpException(result, HttpStatus.PAYLOAD_TOO_LARGE);
+        }
+
+        return result;
+      } catch (error: any) {
+        // If Multer rejects because the Content-Type is not actually multipart,
+        // fall through and treat this as a standard folder-creation request.
+        if (
+          error instanceof TypeError &&
+          typeof error.message === 'string' &&
+          error.message.includes(
+            'Content-Type was not one of "multipart/form-data" or "application/x-www-form-urlencoded"',
+          )
+        ) {
+          // no-op: we'll handle below as JSON folder creation
+        } else if (error instanceof HttpException) {
+          // Re-throw rich HTTP exceptions (e.g. storage limit exceeded, bad file)
+          throw error;
+        } else {
+          const message =
+            error instanceof Error ? error.message : 'File upload failed';
+          throw new HttpException(message, HttpStatus.BAD_REQUEST);
+        }
       }
-
-      const parentId =
-        typeof fields?.parent_id === 'string' ? fields.parent_id : null;
-
-      const result = await this.driveService.uploadFile({
-        projectId,
-        userId: req.user.userId,
-        accessToken,
-        file,
-        parentId,
-      });
-
-      if ((result as any)?.code === 'STORAGE_LIMIT_EXCEEDED') {
-        throw new HttpException(result, HttpStatus.PAYLOAD_TOO_LARGE);
-      }
-
-      return result;
     }
 
+    // Default: treat as "create folder" JSON request.
     return this.driveService.createFolder(
       projectId,
       body,
