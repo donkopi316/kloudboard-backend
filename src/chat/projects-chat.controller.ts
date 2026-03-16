@@ -944,4 +944,24 @@ export class ProjectsChatController {
       );
     }
   }
+
+  @Get('gifs/search')
+  async searchGifs(
+    @Param('projectId') _projectId: string,
+    @Request() _req: any,
+    @Query('q') q?: string,
+    @Query('limit') limit?: string,
+  ) {
+    try {
+      const n = limit ? parseInt(limit, 10) : undefined;
+      const safeLimit = Number.isNaN(n as number) ? undefined : n;
+      return await this.chatService.searchGifs(q, safeLimit);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      throw new HttpException(
+        message || 'Failed to search GIFs',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
 }

@@ -14,4 +14,8 @@ export class CreateMessageDto {
   @IsOptional()
   @IsString()
   parent_id?: string;
+
+  @IsOptional()
+  @IsString()
+  client_id?: string;
 }

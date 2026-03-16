@@ -542,6 +542,27 @@ export class EconomyService {
         }
       }
 
+      // Enrich each payout line with freelancer avatar_url for UI display
+      const freelancerUserIds = [...new Set(
+        (payoutLines || [])
+          .filter((l: { freelancer_user_id?: string | null }) => l.freelancer_user_id)
+          .map((l: { freelancer_user_id: string }) => l.freelancer_user_id),
+      )];
+      if (freelancerUserIds.length > 0) {
+        const { data: avatarUsers } = await service
+          .from('users')
+          .select('id, avatar_url')
+          .in('id', freelancerUserIds);
+        const avatarByUserId = new Map(
+          (avatarUsers || []).map((u: { id: string; avatar_url?: string | null }) => [u.id, u.avatar_url ?? null]),
+        );
+        for (const line of payoutLines || []) {
+          if (line.freelancer_user_id) {
+            line.avatar_url = avatarByUserId.get(line.freelancer_user_id) ?? null;
+          }
+        }
+      }
+
       return { payout_lines: payoutLines || [], total: payoutLines?.length ?? 0 };
     } catch (err) {
       console.warn('[My Earnings] getPayoutLines error:', err instanceof Error ? err.message : err);

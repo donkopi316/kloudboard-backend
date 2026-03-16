@@ -14,6 +14,8 @@ import { UpdateMessageDto } from './dto/update-message.dto';
 import { MarkInboxReadBulkDto } from './dto/mark-inbox-read-bulk.dto';
 import { MarkInboxChannelReadDto } from './dto/mark-inbox-channel-read.dto';
 import { AddReactionDto } from './dto/add-reaction.dto';
+import { ConfigService } from '@nestjs/config';
+import { Logger } from '@nestjs/common';
 
 /**
  * Facade over chat sub-services. Keeps the same public API as before
@@ -35,7 +37,10 @@ export class ChatService {
     private readonly chatPinsService: ChatPinsService,
     private readonly chatReactionsService: ChatReactionsService,
     private readonly chatMetadataService: ChatMetadataService,
+    private readonly configService: ConfigService,
   ) { }
+
+  private readonly logger = new Logger(ChatService.name);
 
   async getInbox(userId: string) {
     return this.chatInboxService.getInbox(userId);
@@ -368,5 +373,104 @@ export class ChatService {
       emoji,
       accessToken,
     );
+  }
+
+  /**
+   * Search GIFs via an external provider (currently Giphy) and normalize the
+   * response into a compact payload for the frontend. When GIPHY_API_KEY is
+   * not configured, returns an empty list so the UI can show a friendly
+   * message without failing.
+   */
+  async searchGifs(query: string | undefined, limit = 24) {
+    const apiKey = this.configService.get<string>('GIPHY_API_KEY');
+    if (!apiKey) {
+      this.logger.warn(
+        'GIPHY_API_KEY is not set; returning empty GIF search results.',
+      );
+      return { gifs: [] };
+    }
+
+    const safeLimit = Math.min(Math.max(limit || 1, 1), 50);
+    const trimmed = query?.trim() ?? '';
+    const baseUrl = 'https://api.giphy.com/v1/gifs';
+    const params = new URLSearchParams({
+      api_key: apiKey,
+      limit: String(safeLimit),
+      rating: 'pg',
+    });
+
+    const endpoint = trimmed ? 'search' : 'trending';
+    if (trimmed) {
+      params.set('q', trimmed);
+    }
+
+    const url = `${baseUrl}/${endpoint}?${params.toString()}`;
+    const controller = new AbortController();
+    const timeoutMs = 8000;
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+    } catch (err: any) {
+      clearTimeout(timeoutId);
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`GIF search failed: ${msg}`);
+      return { gifs: [] };
+    }
+    clearTimeout(timeoutId);
+
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      this.logger.warn(
+        `GIF search failed with status ${response.status}: ${text}`,
+      );
+      return { gifs: [] };
+    }
+
+    const json: any = await response
+      .json()
+      .catch(() => ({ data: [] as any[] }));
+    const items: any[] = Array.isArray(json?.data) ? json.data : [];
+
+    const gifs = items.map((item) => {
+      const images = item.images ?? {};
+      const original = images.original ?? {};
+      const preview =
+        images.preview_gif ??
+        images.fixed_height_small ??
+        images.fixed_width_small ??
+        original;
+      const url: string =
+        typeof original.url === 'string'
+          ? original.url
+          : typeof item.url === 'string'
+            ? item.url
+            : '';
+      const previewUrl: string =
+        typeof preview.url === 'string'
+          ? preview.url
+          : url;
+      const width = Number(original.width ?? preview.width);
+      const height = Number(original.height ?? preview.height);
+
+      return {
+        id: String(item.id ?? ''),
+        url,
+        width: Number.isFinite(width) ? width : undefined,
+        height: Number.isFinite(height) ? height : undefined,
+        previewUrl,
+        provider: 'giphy',
+        title:
+          typeof item.title === 'string' && item.title.trim()
+            ? item.title.trim()
+            : null,
+      };
+    });
+
+    return { gifs };
   }
 }

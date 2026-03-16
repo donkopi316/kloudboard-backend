@@ -38,7 +38,7 @@ export class BoardsController {
     const service = this.supabaseService.getServiceClient();
     const { data: boards, error } = await service
       .from('boards')
-      .select('id, project_id, name, description, color, image_url, order_index, created_at, updated_at')
+      .select('id, project_id, name, description, color, image_url, emoji, order_index, created_at, updated_at')
       .eq('project_id', projectId)
       .order('order_index', { ascending: true });
     if (error) return { boards: [] };
@@ -49,7 +49,7 @@ export class BoardsController {
   async createBoard(
     @Param('projectId') projectId: string,
     @Request() req: any,
-    @Body() body: { name?: string; description?: string; color?: string; image_url?: string },
+    @Body() body: { name?: string; description?: string; color?: string; image_url?: string; emoji?: string },
   ) {
     const accessToken = extractAccessToken(req);
     await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
@@ -69,6 +69,9 @@ export class BoardsController {
     }
     if (typeof body.image_url === 'string' && body.image_url.trim()) {
       insertData.image_url = body.image_url.trim();
+    }
+    if (typeof body.emoji === 'string' && body.emoji.trim()) {
+      insertData.emoji = body.emoji.trim();
     }
     const { data: board, error } = await service
       .from('boards')
@@ -193,7 +196,7 @@ export class BoardsController {
     @Param('projectId') projectId: string,
     @Param('boardId') boardId: string,
     @Request() req: any,
-    @Body() body: { name?: string; order_index?: number; color?: string | null; image_url?: string | null },
+    @Body() body: { name?: string; order_index?: number; color?: string | null; image_url?: string | null; emoji?: string | null },
   ) {
     const accessToken = extractAccessToken(req);
     await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
@@ -213,6 +216,13 @@ export class BoardsController {
         updates.image_url = body.image_url.trim();
       } else if (body.image_url === null) {
         updates.image_url = null;
+      }
+    }
+    if (body && 'emoji' in body) {
+      if (typeof body.emoji === 'string' && body.emoji.trim()) {
+        updates.emoji = body.emoji.trim();
+      } else if (body.emoji === null) {
+        updates.emoji = null;
       }
     }
     if (Object.keys(updates).length === 0) throw new HttpException('No valid fields to update', HttpStatus.BAD_REQUEST);
@@ -541,6 +551,10 @@ export class BoardsController {
 
     if (typeof sourceBoard.image_url === 'string' && sourceBoard.image_url.trim()) {
       insertData.image_url = sourceBoard.image_url.trim();
+    }
+
+    if (typeof sourceBoard.emoji === 'string' && sourceBoard.emoji.trim()) {
+      insertData.emoji = sourceBoard.emoji.trim();
     }
 
     const { data: newBoard, error: insertError } = await service

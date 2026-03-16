@@ -99,6 +99,7 @@ export class ChatMessagesService {
         attachments: createMessageDto.attachments,
         parent_id: createMessageDto.parent_id || null,
         created_at: new Date().toISOString(),
+        client_id: createMessageDto.client_id || null,
       })
       .select();
 
@@ -273,21 +274,21 @@ export class ChatMessagesService {
       .eq('channel_id', channelId)
       .eq('is_deleted', false)
       .is('parent_id', null)
-      .order('created_at', { ascending: false })
+      .order('sort_index', { ascending: false })
       .limit(fetchLimit);
 
     if (options?.before_id) {
       const { data: cursorMsg, error: cursorError } = await supabase
         .from('channel_messages')
-        .select('created_at')
+        .select('sort_index')
         .eq('id', options.before_id)
         .eq('channel_id', channelId)
         .maybeSingle();
 
-      if (cursorError || !cursorMsg) {
+      if (cursorError || !cursorMsg || cursorMsg.sort_index == null) {
         return { messages: [], hasMore: false };
       }
-      query = query.lt('created_at', cursorMsg.created_at);
+      query = query.lt('sort_index', cursorMsg.sort_index);
     }
 
     const { data: rawMessages, error } = await query;
