@@ -5,6 +5,7 @@ import {
   Patch,
   Delete,
   Body,
+  Query,
   UseGuards,
   Request,
   Param,
@@ -23,16 +24,18 @@ export class StagesController {
   constructor(private stagesService: StagesService) { }
 
   @Get()
-  async getStages(@Param('projectId') projectId: string, @Request() req: any) {
+  async getStages(
+    @Param('projectId') projectId: string,
+    @Query('board_id') boardId: string | undefined,
+    @Request() req: any,
+  ) {
     try {
       if (!req.user?.userId) {
         throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
       }
 
       const accessToken = extractAccessToken(req);
-      console.log('req.user.userId :>> ', req.user.userId);
-      console.log('projectId :>> ', projectId);
-      return await this.stagesService.getStages(projectId, req.user.userId, accessToken);
+      return await this.stagesService.getStages(projectId, req.user.userId, accessToken, boardId);
     } catch (error) {
       if (error instanceof HttpException) {
         throw error;

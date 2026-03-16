@@ -49,21 +49,31 @@ export class StagesService {
   }
 
 
-  async getStages(projectId: string, userId: string, _accessToken?: string) {
+  async getStages(
+    projectId: string,
+    userId: string,
+    _accessToken?: string,
+    boardId?: string,
+  ) {
     await this.verifyProjectAccess(projectId, userId);
     const supabase = this.supabaseService.getServiceClient();
 
-    const { data: stages, error } = await supabase
+    let query = supabase
       .from('kanban_stages')
       .select('*')
-      .eq('project_id', projectId)
-      .order('order_index', { ascending: true });
+      .eq('project_id', projectId);
+
+    if (boardId != null && boardId.trim() !== '') {
+      query = query.eq('board_id', boardId.trim());
+    }
+
+    const { data: stages, error } = await query.order('order_index', { ascending: true });
 
     if (error) {
       throw new Error('Failed to fetch stages');
     }
 
-    return { stages };
+    return { stages: stages ?? [] };
   }
 
 
@@ -81,6 +91,7 @@ export class StagesService {
       .from('kanban_stages')
       .select('order_index')
       .eq('project_id', projectId)
+      .eq('board_id', createStageDto.board_id ?? null)
       .order('order_index', { ascending: false })
       .limit(1);
 
@@ -89,14 +100,20 @@ export class StagesService {
         ? existingStages[0].order_index + 1
         : 1;
 
+    const insertPayload: Record<string, unknown> = {
+      project_id: projectId,
+      name: createStageDto.name,
+      color: createStageDto.color || '#6366f1',
+      order_index: nextOrderIndex,
+    };
+
+    if (createStageDto.board_id) {
+      insertPayload.board_id = createStageDto.board_id;
+    }
+
     const { data: stage, error } = await supabase
       .from('kanban_stages')
-      .insert({
-        project_id: projectId,
-        name: createStageDto.name,
-        color: createStageDto.color || '#6366f1',
-        order_index: nextOrderIndex,
-      })
+      .insert(insertPayload)
       .select()
       .single();
 

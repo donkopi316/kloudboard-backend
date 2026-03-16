@@ -8,4 +8,8 @@ export class CreateStageDto {
   @IsString()
   @IsOptional()
   color?: string;
+
+  @IsString()
+  @IsOptional()
+  board_id?: string;
 }
