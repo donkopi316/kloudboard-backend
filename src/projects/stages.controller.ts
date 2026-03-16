@@ -30,6 +30,8 @@ export class StagesController {
       }
 
       const accessToken = extractAccessToken(req);
+      console.log('req.user.userId :>> ', req.user.userId);
+      console.log('projectId :>> ', projectId);
       return await this.stagesService.getStages(projectId, req.user.userId, accessToken);
     } catch (error) {
       if (error instanceof HttpException) {
