@@ -46,7 +46,7 @@ export class VideosController {
     private readonly economyService: EconomyService,
     private readonly notificationsService: NotificationsService,
     private readonly projectsService: ProjectsService,
-  ) {}
+  ) { }
 
   private async ensureVideoAccess(projectId: string, videoId: string, userId: string, accessToken?: string) {
     // Reuse centralized project permission checks
@@ -856,7 +856,7 @@ export class VideosController {
   @UseInterceptors(
     FileInterceptor('file', {
       storage: multer.memoryStorage(),
-      limits: { fileSize: 50 * 1024 * 1024 }, // 50MB
+      limits: { fileSize: 100 * 1024 * 1024 }, // 100MB (match frontend/drive limits)
     }),
   )
   async createAttachment(
@@ -1014,6 +1014,7 @@ export class VideosController {
     const accessToken = extractAccessToken(req);
     await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
+
     const { error } = await service
       .from('videos')
       .update({
@@ -1027,17 +1028,37 @@ export class VideosController {
       })
       .eq('id', videoId)
       .eq('project_id', projectId);
-    if (error) throw new HttpException(error.message || 'Failed to complete video', HttpStatus.INTERNAL_SERVER_ERROR);
+
+    if (error) {
+      throw new HttpException(
+        error.message || 'Failed to complete video',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
     const contributors = body.contributors || [];
-    for (const c of contributors) {
-      if (c.user_id) {
-        await service.from('video_payout_contributors').upsert({
-          video_id: videoId,
-          user_id: c.user_id,
-          amount: c.amount ?? 0,
-        }, { onConflict: 'video_id,user_id' }).select();
+    if (contributors.length > 0) {
+      const upsertPromises = contributors
+        .filter((c) => c.user_id)
+        .map((c) =>
+          service
+            .from('video_payout_contributors')
+            .upsert(
+              {
+                video_id: videoId,
+                user_id: c.user_id!,
+                amount: c.amount ?? 0,
+              },
+              { onConflict: 'video_id,user_id' },
+            )
+            .select(),
+        );
+
+      if (upsertPromises.length > 0) {
+        await Promise.all(upsertPromises);
       }
     }
+
     const { data: video } = await service.from('videos').select('*').eq('id', videoId).single();
     const contributorsWithAmount = contributors.filter(
       (c) => c.user_id && typeof c.amount === 'number' && c.amount > 0,
