@@ -716,7 +716,8 @@ export class SocialStatsService {
     const supabase = this.supabase.getServiceClient();
     const { data: rows, error } = await supabase
       .from('social_connections')
-      .select('user_id, platform, access_token, refresh_token')
+      // Select connection `id` so we can write a fallback snapshot even when refresh fails.
+      .select('id, user_id, platform, access_token, refresh_token')
       .in('platform', ['youtube', 'twitter', 'tiktok', 'instagram']);
 
     if (error) {
@@ -724,20 +725,24 @@ export class SocialStatsService {
       return;
     }
 
-    const byUser = new Map<string, string[]>();
+    type RefreshTarget = { platform: string; connectionId: string };
+    const byUser = new Map<string, RefreshTarget[]>();
     for (const row of rows ?? []) {
       const uid = row?.user_id;
       const platform = typeof row?.platform === 'string' ? row.platform.toLowerCase() : '';
+      const connectionId = row?.id;
       const hasToken = row?.access_token != null || row?.refresh_token != null;
-      if (!uid || !platform || !hasToken) continue;
+      if (!uid || !platform || !hasToken || !connectionId) continue;
       if (!byUser.has(uid)) byUser.set(uid, []);
-      if (!byUser.get(uid)!.includes(platform)) byUser.get(uid)!.push(platform);
+      if (!byUser.get(uid)!.some((t) => t.platform === platform)) {
+        byUser.get(uid)!.push({ platform, connectionId });
+      }
     }
 
     let done = 0;
     let failed = 0;
     for (const [userId, platforms] of byUser) {
-      for (const platform of platforms) {
+      for (const { platform, connectionId } of platforms) {
         try {
           if (platform === 'youtube') await this.refreshYouTubeStats(userId);
           else if (platform === 'twitter') await this.refreshTwitterStats(userId);
@@ -746,8 +751,62 @@ export class SocialStatsService {
           done++;
         } catch (e) {
           failed++;
+          const now = new Date().toISOString();
+          const err = e as any;
+          const errCode = err?.response?.error ?? 'refresh_failed';
+          const errMsg = err?.response?.message ?? err?.message ?? 'Social stats refresh failed';
+          const connectionError = `${errCode}: ${String(errMsg)}`.slice(0, 1000);
+
+          // Prevent analytics from showing a blank window by storing a fallback snapshot row
+          // stamped with `fetched_at=now`.
+          try {
+            const { data: latest } = await supabase
+              .from('social_channel_stats')
+              .select('subscribers_count,total_views,total_watch_hours,total_videos,estimated_revenue,ad_revenue,likes_count,comments_count,shares_count')
+              .eq('connection_id', connectionId)
+              .order('fetched_at', { ascending: false })
+              .limit(1)
+              .maybeSingle();
+
+            await supabase.from('social_channel_stats').insert({
+              connection_id: connectionId,
+              subscribers_count: latest?.subscribers_count ?? 0,
+              total_views: latest?.total_views ?? 0,
+              total_watch_hours: latest?.total_watch_hours ?? 0,
+              total_videos: latest?.total_videos ?? 0,
+              estimated_revenue: latest?.estimated_revenue ?? 0,
+              ad_revenue: latest?.ad_revenue ?? 0,
+              likes_count: latest?.likes_count ?? 0,
+              comments_count: latest?.comments_count ?? 0,
+              shares_count: latest?.shares_count ?? 0,
+              period_start: null,
+              period_end: null,
+              fetched_at: now,
+            });
+          } catch (fallbackErr) {
+            this.logger.warn(
+              `[refreshAllUsersSocialStats] ${platform} fallback snapshot failed for user ${userId} (${connectionId}): ${(fallbackErr as Error)?.message}`,
+            );
+          }
+
+          // Record the refresh failure for visibility, even if the snapshot insert failed.
+          try {
+            await supabase
+              .from('social_connections')
+              .update({
+                last_sync_at: now,
+                connection_error: connectionError,
+                updated_at: now,
+              })
+              .eq('id', connectionId);
+          } catch (updateErr) {
+            this.logger.warn(
+              `[refreshAllUsersSocialStats] ${platform} connection_error update failed for user ${userId} (${connectionId}): ${(updateErr as Error)?.message}`,
+            );
+          }
+
           this.logger.warn(
-            `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${(e as Error)?.message}`,
+            `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${String((e as Error)?.message ?? e)}`,
           );
         }
       }

@@ -10,6 +10,11 @@ import { GoogleCalendarService } from './google-calendar.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CreateMeetingDto } from './dto/create-meeting.dto';
 import { UpdateMeetingDto } from './dto/update-meeting.dto';
+import {
+  expandRecurringSeries,
+  parseSeriesIdFromVirtualId,
+  type RecurrenceRule,
+} from '../common/recurrence-utils';
 
 @Injectable()
 export class MeetingsService {
@@ -20,6 +25,81 @@ export class MeetingsService {
     private googleCalendarService: GoogleCalendarService,
     private notificationsService: NotificationsService,
   ) { }
+
+  private normalizeRecurrenceRule(raw: any): RecurrenceRule | null {
+    if (!raw || typeof raw !== 'object') return null;
+
+    const frequency = String(raw.frequency ?? '').toUpperCase();
+    if (!['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'].includes(frequency)) return null;
+
+    const interval = Number.isFinite(raw.interval) ? Number(raw.interval) : 1;
+    if (interval < 1) return null;
+
+    const endType = String(raw.endType ?? 'NEVER').toUpperCase();
+    if (!['NEVER', 'ON_DATE', 'AFTER_OCCURRENCES'].includes(endType)) return null;
+
+    const byWeekday = Array.isArray(raw.byWeekday)
+      ? this.uniqAndFilterWeekdays(raw.byWeekday)
+      : undefined;
+    const byMonthDay = Array.isArray(raw.byMonthDay)
+      ? this.uniqAndFilterMonthDays(raw.byMonthDay)
+      : undefined;
+
+    if (endType === 'ON_DATE') {
+      if (!raw.endDate || typeof raw.endDate !== 'string') return null;
+      return {
+        frequency: frequency as RecurrenceRule['frequency'],
+        interval,
+        endType: endType as RecurrenceRule['endType'],
+        endDate: raw.endDate,
+        ...(byWeekday ? { byWeekday } : {}),
+        ...(byMonthDay ? { byMonthDay } : {}),
+      };
+    }
+
+    if (endType === 'AFTER_OCCURRENCES') {
+      const occurrenceCount = Number.isFinite(raw.occurrenceCount)
+        ? Number(raw.occurrenceCount)
+        : null;
+      if (!occurrenceCount || occurrenceCount < 1) return null;
+      return {
+        frequency: frequency as RecurrenceRule['frequency'],
+        interval,
+        endType: endType as RecurrenceRule['endType'],
+        occurrenceCount,
+        ...(byWeekday ? { byWeekday } : {}),
+        ...(byMonthDay ? { byMonthDay } : {}),
+      };
+    }
+
+    return {
+      frequency: frequency as RecurrenceRule['frequency'],
+      interval,
+      endType: 'NEVER',
+      ...(byWeekday ? { byWeekday } : {}),
+      ...(byMonthDay ? { byMonthDay } : {}),
+    };
+  }
+
+  private uniqAndFilterWeekdays(input: unknown): number[] {
+    if (!Array.isArray(input)) return [];
+    const nums = input
+      .map((n) => Number(n))
+      .filter((n) => Number.isFinite(n))
+      .map((n) => Math.trunc(n));
+    const filtered = nums.filter((n) => n >= 0 && n <= 6);
+    return Array.from(new Set(filtered)).sort((a, b) => a - b);
+  }
+
+  private uniqAndFilterMonthDays(input: unknown): number[] {
+    if (!Array.isArray(input)) return [];
+    const nums = input
+      .map((n) => Number(n))
+      .filter((n) => Number.isFinite(n))
+      .map((n) => Math.trunc(n));
+    const filtered = nums.filter((n) => n >= 1 && n <= 31);
+    return Array.from(new Set(filtered)).sort((a, b) => a - b);
+  }
 
 
   async getMeetings(projectId: string, userId: string, accessToken?: string) {
@@ -82,8 +162,51 @@ export class MeetingsService {
       }
 
       const list = meetings ?? [];
-      this.logger.log(`[getMeetings] projectId=${projectId} returning ${list.length} meeting(s)`);
-      return { meetings: list };
+
+      const now = new Date();
+      const horizonStart = new Date(now.getTime() - 6 * 30 * 24 * 60 * 60 * 1000);
+      const horizonEnd = new Date(now.getTime() + 12 * 30 * 24 * 60 * 60 * 1000);
+
+      const expanded: any[] = [];
+      for (const row of list) {
+        const isRecurring = Boolean((row as any).is_recurring);
+        const recurrenceRule = isRecurring ? this.normalizeRecurrenceRule((row as any).recurrence_rule) : null;
+
+        const startIso = (row as any).start_time ?? (row as any).scheduled_for;
+        const endIso = (row as any).end_time;
+
+        if (recurrenceRule && startIso && endIso) {
+          const occurrences = expandRecurringSeries({
+            seriesId: String((row as any).id),
+            recurrenceRule,
+            startIso: String(startIso),
+            endIso: String(endIso),
+            horizonStart,
+            horizonEnd,
+          });
+
+          expanded.push(
+            ...occurrences.map((o) => ({
+              ...row,
+              id: o.id,
+              scheduled_for: o.startIso,
+              start_time: o.startIso,
+              end_time: o.endIso,
+              _virtual: o._virtual,
+              _parentId: o._parentId,
+              _occurrenceNumber: o.occurrenceNumber,
+            })),
+          );
+        } else {
+          expanded.push(row);
+        }
+      }
+
+      // Keep order stable for UI filtering.
+      expanded.sort((a, b) => new Date(a.start_time ?? a.scheduled_for).getTime() - new Date(b.start_time ?? b.scheduled_for).getTime());
+
+      this.logger.log(`[getMeetings] projectId=${projectId} returning ${expanded.length} meeting(s)`);
+      return { meetings: expanded };
     } catch (err) {
       this.logger.error(`[getMeetings] exception: ${err instanceof Error ? err.message : String(err)}`, err instanceof Error ? err.stack : undefined);
       return { meetings: [] };
@@ -196,6 +319,20 @@ export class MeetingsService {
       insertRow.google_event_id = googleEventId;
     }
 
+    if (createMeetingDto.recurrence !== undefined) {
+      if (createMeetingDto.recurrence.enabled) {
+        const recurrenceRule = this.normalizeRecurrenceRule(createMeetingDto.recurrence);
+        if (!recurrenceRule) {
+          throw new NotFoundException('Invalid recurrence rule');
+        }
+        insertRow.is_recurring = true;
+        insertRow.recurrence_rule = recurrenceRule;
+      } else {
+        insertRow.is_recurring = false;
+        insertRow.recurrence_rule = null;
+      }
+    }
+
     const { data, error } = await supabase
       .from('meetings')
       .insert(insertRow)
@@ -244,6 +381,7 @@ export class MeetingsService {
 
 
   async getMeeting(meetingId: string) {
+    const seriesMeetingId = parseSeriesIdFromVirtualId(meetingId);
     const supabase = this.supabaseService.getServiceClient();
 
     const { data: meeting, error } = await supabase
@@ -258,7 +396,7 @@ export class MeetingsService {
         )
       `,
       )
-      .eq('id', meetingId)
+      .eq('id', seriesMeetingId)
       .single();
 
     if (error || !meeting) {
@@ -275,10 +413,12 @@ export class MeetingsService {
   ) {
     const supabase = this.supabaseService.getServiceClient();
 
+    const seriesMeetingId = parseSeriesIdFromVirtualId(meetingId);
+
     const { data: meeting, error: fetchError } = await supabase
       .from('meetings')
       .select('id, project_id')
-      .eq('id', meetingId)
+      .eq('id', seriesMeetingId)
       .single();
 
     if (fetchError || !meeting) {
@@ -329,11 +469,25 @@ export class MeetingsService {
       updateRow.google_meet_url = meetLink || null;
     }
 
+    if (updateMeetingDto.recurrence !== undefined) {
+      if (updateMeetingDto.recurrence.enabled) {
+        const recurrenceRule = this.normalizeRecurrenceRule(updateMeetingDto.recurrence);
+        if (!recurrenceRule) {
+          throw new NotFoundException('Invalid recurrence rule');
+        }
+        updateRow.is_recurring = true;
+        updateRow.recurrence_rule = recurrenceRule;
+      } else {
+        updateRow.is_recurring = false;
+        updateRow.recurrence_rule = null;
+      }
+    }
+
     if (Object.keys(updateRow).length === 0) {
       const { data: existing } = await supabase
         .from('meetings')
         .select()
-        .eq('id', meetingId)
+        .eq('id', seriesMeetingId)
         .single();
       return { success: true, data: existing };
     }
@@ -341,7 +495,7 @@ export class MeetingsService {
     const { data, error } = await supabase
       .from('meetings')
       .update(updateRow)
-      .eq('id', meetingId)
+      .eq('id', seriesMeetingId)
       .select();
 
     if (error) {
@@ -354,10 +508,11 @@ export class MeetingsService {
   async deleteMeeting(meetingId: string, userId: string) {
     const supabase = this.supabaseService.getServiceClient();
 
+    const seriesMeetingId = parseSeriesIdFromVirtualId(meetingId);
     const { data: meeting, error: fetchError } = await supabase
       .from('meetings')
       .select('id, project_id, organizer_id, google_event_id')
-      .eq('id', meetingId)
+      .eq('id', seriesMeetingId)
       .single();
 
     if (fetchError || !meeting) {
@@ -401,7 +556,7 @@ export class MeetingsService {
     const { error } = await supabase
       .from('meetings')
       .delete()
-      .eq('id', meetingId);
+      .eq('id', seriesMeetingId);
 
     if (error) {
       throw new Error(`Failed to delete meeting: ${error.message}`);

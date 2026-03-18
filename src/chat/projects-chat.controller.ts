@@ -30,7 +30,7 @@ import { MarkInboxChannelReadDto } from './dto/mark-inbox-channel-read.dto';
 import { AddReactionDto } from './dto/add-reaction.dto';
 import { extractAccessToken } from '../common/utils/request.util';
 import { SupabaseService } from '../supabase/supabase.service';
-import { B2Service, B2_BUCKETS } from '../storage/b2.service';
+import { B2Service, B2Bucket, B2_BUCKETS } from '../storage/b2.service';
 
 @Controller('api/projects/:projectId/chat')
 @UseGuards(SupabaseAuthGuard)
@@ -454,21 +454,61 @@ export class ProjectsChatController {
         throw new BadRequestException('Origin not allowed');
       }
       const pathParts = parsed.pathname.replace(/^\//, '').split('/').filter(Boolean);
-      const bucket = B2_BUCKETS.CHAT_ATTACHMENTS;
+      const allowedBuckets: B2Bucket[] = [
+        B2_BUCKETS.CHAT_ATTACHMENTS,
+        B2_BUCKETS.DRIVE_FILES,
+        B2_BUCKETS.DOCUMENT_IMAGES,
+      ];
+
+      let bucket: B2Bucket;
       let key: string;
-      if (pathParts[0] === 'file' && pathParts[1] === bucket && pathParts.length >= 3) {
+
+      // Supported pathname formats:
+      // - /<bucket>/<key...>
+      // - /file/<bucket>/<key...>
+      if (pathParts[0] === 'file') {
+        const candidateBucket = pathParts[1] as B2Bucket | undefined;
+        if (!candidateBucket || !allowedBuckets.includes(candidateBucket)) {
+          throw new BadRequestException('Origin not allowed');
+        }
+        if (pathParts.length < 3) {
+          throw new BadRequestException('Invalid attachment path');
+        }
+        bucket = candidateBucket;
         key = pathParts.slice(2).join('/');
-      } else if (pathParts[0] === bucket && pathParts.length >= 2) {
-        key = pathParts.slice(1).join('/');
       } else {
-        throw new BadRequestException('Invalid attachment path');
+        const candidateBucket = pathParts[0] as B2Bucket | undefined;
+        if (!candidateBucket || !allowedBuckets.includes(candidateBucket)) {
+          throw new BadRequestException('Origin not allowed');
+        }
+        if (pathParts.length < 2) {
+          throw new BadRequestException('Invalid attachment path');
+        }
+        bucket = candidateBucket;
+        key = pathParts.slice(1).join('/');
       }
 
       await this.chatAccessService.verifyProjectAccess(projectId, req.user.userId);
 
       const { buffer, contentType } = await this.b2Service.getObjectBuffer(bucket, key);
+
+      // Ensure we serve the right type even if B2 didn't return one.
+      const fallbackContentType = (() => {
+        const lower = key.toLowerCase();
+        if (lower.endsWith('.mp4')) return 'video/mp4';
+        if (lower.endsWith('.webm')) return 'video/webm';
+        if (lower.endsWith('.mov')) return 'video/quicktime';
+        if (lower.endsWith('.avi')) return 'video/x-msvideo';
+        if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+        if (lower.endsWith('.png')) return 'image/png';
+        if (lower.endsWith('.gif')) return 'image/gif';
+        if (lower.endsWith('.webp')) return 'image/webp';
+        if (lower.endsWith('.svg')) return 'image/svg+xml';
+        return 'application/octet-stream';
+      })();
+      const resolvedContentType = contentType || fallbackContentType;
       return new StreamableFile(buffer, {
-        type: contentType || 'image/jpeg',
+        type: resolvedContentType,
         disposition: 'inline',
       });
     } catch (error) {

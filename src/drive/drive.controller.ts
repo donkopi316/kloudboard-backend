@@ -220,6 +220,24 @@ export class DriveController {
     }
   }
 
+  @Delete('trash')
+  async emptyTrash(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+  ) {
+    try {
+      if (!req.user || !req.user.userId) {
+        throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+      }
+
+      return await this.driveService.emptyTrash(projectId, req.user.userId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message || 'Failed to empty trash', status);
+    }
+  }
+
   @Delete(':fileId')
   async deleteFile(
     @Param('projectId') projectId: string,

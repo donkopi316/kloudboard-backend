@@ -1,4 +1,6 @@
-import { IsString, IsDateString, IsOptional, IsBoolean } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsBoolean, IsDateString, IsOptional, IsString, ValidateNested } from 'class-validator';
+import { RecurrenceInputDto } from '../../common/recurrence.dto';
 
 export class UpdateEventDto {
   @IsOptional()
@@ -32,4 +34,14 @@ export class UpdateEventDto {
   @IsOptional()
   @IsBoolean()
   allDay?: boolean;
+
+  /**
+   * Optional recurrence update.
+   * - If omitted: leave existing recurrence unchanged.
+   * - If provided: enables/disables and updates recurrence rule.
+   */
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => RecurrenceInputDto)
+  recurrence?: RecurrenceInputDto;
 }

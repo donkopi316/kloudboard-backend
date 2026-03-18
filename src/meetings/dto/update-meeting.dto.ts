@@ -1,4 +1,6 @@
-import { IsString, IsDateString, IsOptional } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsDateString, IsOptional, IsString, ValidateNested } from 'class-validator';
+import { RecurrenceInputDto } from '../../common/recurrence.dto';
 
 export class UpdateMeetingDto {
   @IsOptional()
@@ -20,4 +22,9 @@ export class UpdateMeetingDto {
   @IsOptional()
   @IsString()
   googleMeetUrl?: string;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => RecurrenceInputDto)
+  recurrence?: RecurrenceInputDto;
 }

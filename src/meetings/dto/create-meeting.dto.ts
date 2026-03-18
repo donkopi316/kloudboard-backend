@@ -1,5 +1,6 @@
-import { IsString, IsEmail, IsDateString, IsOptional, IsArray, ValidateNested } from 'class-validator';
+import { IsArray, IsDateString, IsEmail, IsOptional, IsString, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
+import { RecurrenceInputDto } from '../../common/recurrence.dto';
 
 export class CreateMeetingAttendeeDto {
   @IsEmail()
@@ -34,4 +35,9 @@ export class CreateMeetingDto {
   @ValidateNested({ each: true })
   @Type(() => CreateMeetingAttendeeDto)
   attendees?: CreateMeetingAttendeeDto[];
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => RecurrenceInputDto)
+  recurrence?: RecurrenceInputDto;
 }

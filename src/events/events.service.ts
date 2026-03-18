@@ -1,15 +1,100 @@
 import {
   Injectable,
+  BadRequestException,
   NotFoundException,
   ForbiddenException,
 } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
 import { CreateEventDto } from './dto/create-event.dto';
 import { UpdateEventDto } from './dto/update-event.dto';
+import {
+  expandRecurringSeries,
+  parseSeriesIdFromVirtualId,
+  type RecurrenceRule,
+} from '../common/recurrence-utils';
 
 @Injectable()
 export class EventsService {
   constructor(private supabaseService: SupabaseService) { }
+
+  private normalizeRecurrenceRule(raw: any): RecurrenceRule | null {
+    if (!raw || typeof raw !== 'object') return null;
+
+    const frequency = String(raw.frequency ?? '').toUpperCase();
+    if (!['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'].includes(frequency)) return null;
+
+    const interval = Number.isFinite(raw.interval) ? Number(raw.interval) : 1;
+    if (interval < 1) return null;
+
+    const endType = String(raw.endType ?? 'NEVER').toUpperCase();
+    if (!['NEVER', 'ON_DATE', 'AFTER_OCCURRENCES'].includes(endType)) return null;
+
+    const byWeekday = Array.isArray(raw.byWeekday)
+      ? this.uniqAndFilterWeekdays(raw.byWeekday)
+      : undefined;
+    const byMonthDay = Array.isArray(raw.byMonthDay)
+      ? this.uniqAndFilterMonthDays(raw.byMonthDay)
+      : undefined;
+
+    if (endType === 'ON_DATE') {
+      if (!raw.endDate || typeof raw.endDate !== 'string') return null;
+      return {
+        frequency: frequency as RecurrenceRule['frequency'],
+        interval,
+        endType: endType as RecurrenceRule['endType'],
+        endDate: raw.endDate,
+        ...(byWeekday ? { byWeekday } : {}),
+        ...(byMonthDay ? { byMonthDay } : {}),
+      };
+    }
+
+    if (endType === 'AFTER_OCCURRENCES') {
+      const occurrenceCount = Number.isFinite(raw.occurrenceCount)
+        ? Number(raw.occurrenceCount)
+        : null;
+      if (!occurrenceCount || occurrenceCount < 1) return null;
+      return {
+        frequency: frequency as RecurrenceRule['frequency'],
+        interval,
+        endType: endType as RecurrenceRule['endType'],
+        occurrenceCount,
+        ...(byWeekday ? { byWeekday } : {}),
+        ...(byMonthDay ? { byMonthDay } : {}),
+      };
+    }
+
+    return {
+      frequency: frequency as RecurrenceRule['frequency'],
+      interval,
+      endType: 'NEVER',
+      ...(byWeekday ? { byWeekday } : {}),
+      ...(byMonthDay ? { byMonthDay } : {}),
+    };
+  }
+
+  /**
+   * Validate/sanitize recurrence lists coming from the client.
+   * We keep this local to avoid exporting more helpers.
+   */
+  private uniqAndFilterWeekdays(input: unknown): number[] {
+    if (!Array.isArray(input)) return [];
+    const nums = input
+      .map((n) => Number(n))
+      .filter((n) => Number.isFinite(n))
+      .map((n) => Math.trunc(n));
+    const filtered = nums.filter((n) => n >= 0 && n <= 6);
+    return Array.from(new Set(filtered)).sort((a, b) => a - b);
+  }
+
+  private uniqAndFilterMonthDays(input: unknown): number[] {
+    if (!Array.isArray(input)) return [];
+    const nums = input
+      .map((n) => Number(n))
+      .filter((n) => Number.isFinite(n))
+      .map((n) => Math.trunc(n));
+    const filtered = nums.filter((n) => n >= 1 && n <= 31);
+    return Array.from(new Set(filtered)).sort((a, b) => a - b);
+  }
 
   /** Returns true if user is owner or has the given permission in project_members.permissions. */
   private async hasCalendarPermission(
@@ -51,7 +136,50 @@ export class EventsService {
         return { events: [] };
       }
 
-      return { events: events || [] };
+      const now = new Date();
+      const horizonStart = new Date(now.getTime() - 6 * 30 * 24 * 60 * 60 * 1000);
+      const horizonEnd = new Date(now.getTime() + 12 * 30 * 24 * 60 * 60 * 1000);
+
+      const expanded: any[] = [];
+      for (const row of events || []) {
+        const isRecurring = Boolean((row as any).is_recurring);
+        const rawRule = (row as any).recurrence_rule;
+        const recurrenceRule = isRecurring ? this.normalizeRecurrenceRule(rawRule) : null;
+
+        if (recurrenceRule && (row as any).event_date && (row as any).end_time) {
+          const occurrences = expandRecurringSeries({
+            seriesId: String((row as any).id),
+            recurrenceRule,
+            startIso: String((row as any).event_date),
+            endIso: String((row as any).end_time),
+            horizonStart,
+            horizonEnd,
+          });
+
+          expanded.push(
+            ...occurrences.map((o) => ({
+              ...row,
+              id: o.id,
+              event_date: o.startIso,
+              end_time: o.endIso,
+              _virtual: o._virtual,
+              _parentId: o._parentId,
+              _occurrenceNumber: o.occurrenceNumber,
+            })),
+          );
+        } else {
+          expanded.push(row);
+        }
+      }
+
+      // Keep order stable for UI filtering.
+      expanded.sort((a, b) => {
+        const ad = new Date(a.event_date ?? a.start_time ?? a.due_date ?? 0).getTime();
+        const bd = new Date(b.event_date ?? b.start_time ?? b.due_date ?? 0).getTime();
+        return ad - bd;
+      });
+
+      return { events: expanded };
     } catch {
       return { events: [] };
     }
@@ -115,6 +243,20 @@ export class EventsService {
       eventData.location = createEventDto.location;
     }
 
+    if (createEventDto.recurrence !== undefined) {
+      if (createEventDto.recurrence.enabled) {
+        const recurrenceRule = this.normalizeRecurrenceRule(createEventDto.recurrence);
+        if (!recurrenceRule) {
+          throw new BadRequestException('Invalid recurrence rule');
+        }
+        eventData.is_recurring = true;
+        eventData.recurrence_rule = recurrenceRule;
+      } else {
+        eventData.is_recurring = false;
+        eventData.recurrence_rule = null;
+      }
+    }
+
     const { data, error } = await supabase
       .from('calendar_events')
       .insert(eventData)
@@ -137,6 +279,7 @@ export class EventsService {
     updateEventDto: UpdateEventDto,
     accessToken?: string,
   ) {
+    const seriesEventId = parseSeriesIdFromVirtualId(eventId);
     const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
@@ -144,7 +287,7 @@ export class EventsService {
     const { data: event, error: eventError } = await supabase
       .from('calendar_events')
       .select('user_id, project_id')
-      .eq('id', eventId)
+      .eq('id', seriesEventId)
       .maybeSingle();
 
     if (eventError || !event) {
@@ -172,10 +315,24 @@ export class EventsService {
     if (updateEventDto.color !== undefined) updateData.color = updateEventDto.color;
     if (updateEventDto.allDay !== undefined) updateData.all_day = updateEventDto.allDay;
 
+    if (updateEventDto.recurrence !== undefined) {
+      if (updateEventDto.recurrence.enabled) {
+        const recurrenceRule = this.normalizeRecurrenceRule(updateEventDto.recurrence);
+        if (!recurrenceRule) {
+          throw new BadRequestException('Invalid recurrence rule');
+        }
+        updateData.is_recurring = true;
+        updateData.recurrence_rule = recurrenceRule;
+      } else {
+        updateData.is_recurring = false;
+        updateData.recurrence_rule = null;
+      }
+    }
+
     const { data, error } = await supabase
       .from('calendar_events')
       .update(updateData)
-      .eq('id', eventId)
+      .eq('id', seriesEventId)
       .select();
 
     if (error) {
@@ -187,6 +344,7 @@ export class EventsService {
 
 
   async deleteEvent(eventId: string, userId: string, accessToken?: string) {
+    const seriesEventId = parseSeriesIdFromVirtualId(eventId);
     const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
       : this.supabaseService.getClient();
@@ -194,7 +352,7 @@ export class EventsService {
     const { data: event, error: eventError } = await supabase
       .from('calendar_events')
       .select('user_id, project_id')
-      .eq('id', eventId)
+      .eq('id', seriesEventId)
       .maybeSingle();
 
     if (eventError || !event) {
@@ -213,7 +371,7 @@ export class EventsService {
     const { error } = await supabase
       .from('calendar_events')
       .delete()
-      .eq('id', eventId);
+      .eq('id', seriesEventId);
 
     if (error) {
       throw new Error(`Failed to delete event: ${error.message}`);

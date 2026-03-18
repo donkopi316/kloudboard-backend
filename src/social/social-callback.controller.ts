@@ -231,9 +231,9 @@ export class SocialCallbackController {
 
         if (updateError) {
           console.warn('[SocialCallback] Supabase update error:', updateError.message);
-          return this.redirectWithError(res, 'save_failed', '/dashboard/calendar');
+          return this.redirectWithError(res, 'save_failed', '/calendar');
         }
-        const redirectTo = `${frontendBase}/dashboard/calendar?google_connected=true`;
+        const redirectTo = `${frontendBase}/calendar?google_connected=true`;
         res.redirect(302, redirectTo);
       }
     } catch (e: any) {
@@ -243,7 +243,7 @@ export class SocialCallbackController {
   }
 
   private getDefaultPath(platform: string): string {
-    if (platform === 'google') return '/dashboard/calendar';
+    if (platform === 'google') return '/calendar';
     return '/dashboard';
   }
 

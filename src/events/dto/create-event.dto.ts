@@ -1,4 +1,6 @@
-import { IsString, IsDateString, IsOptional, IsBoolean } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsBoolean, IsDateString, IsOptional, IsString, ValidateNested } from 'class-validator';
+import { RecurrenceInputDto } from '../../common/recurrence.dto';
 
 export class CreateEventDto {
   @IsString()
@@ -29,4 +31,13 @@ export class CreateEventDto {
   @IsOptional()
   @IsBoolean()
   allDay?: boolean;
+
+  /**
+   * When enabled, the backend will treat the event as a recurring series and
+   * expand virtual occurrences in list endpoints.
+   */
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => RecurrenceInputDto)
+  recurrence?: RecurrenceInputDto;
 }

@@ -1003,6 +1003,63 @@ export class DriveService {
     return { success: true };
   }
 
+  /**
+   * Permanently delete all trashed items for a project that belong to the user.
+   * This is used by the "Empty Trash" action in the Drive UI.
+   */
+  async emptyTrash(
+    projectId: string,
+    userId: string,
+  ) {
+    const serviceClient = this.supabase.getServiceClient();
+
+    // Fetch all trashed items for this user in the project
+    const { data: trashedFiles, error: listError } = await serviceClient
+      .from('drive_files')
+      .select('id, type, storage_path')
+      .eq('project_id', projectId)
+      .eq('uploaded_by', userId)
+      .eq('trashed', true);
+
+    if (listError) {
+      throw new Error(listError.message || 'Failed to list trashed files');
+    }
+
+    const files = trashedFiles || [];
+
+    // Best-effort cleanup of underlying storage for file objects
+    await Promise.all(
+      files.map(async (file: any) => {
+        if (file.type !== 'folder' && file.storage_path) {
+          try {
+            await this.b2.deleteFile(B2_BUCKETS.DRIVE_FILES, file.storage_path);
+          } catch {
+            // Ignore storage deletion errors; DB delete will still proceed
+          }
+        }
+      }),
+    );
+
+    if (files.length === 0) {
+      return { success: true, deletedCount: 0 };
+    }
+
+    const idsToDelete = files.map((f: any) => f.id);
+    const { error: deleteError } = await serviceClient
+      .from('drive_files')
+      .delete()
+      .eq('project_id', projectId)
+      .eq('uploaded_by', userId)
+      .eq('trashed', true)
+      .in('id', idsToDelete);
+
+    if (deleteError) {
+      throw new Error(deleteError.message || 'Failed to empty trash');
+    }
+
+    return { success: true, deletedCount: idsToDelete.length };
+  }
+
 
   /** Get folder permissions. */
   async getFolderPermissions(
