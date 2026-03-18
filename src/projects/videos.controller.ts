@@ -852,6 +852,41 @@ export class VideosController {
     });
   }
 
+  @Get('attachments/:attachmentId/file')
+  @Header('Cache-Control', 'private, max-age=300')
+  async getAttachmentFile(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('attachmentId') attachmentId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+
+    const service = this.supabaseService.getServiceClient();
+    const { data: row, error } = await service
+      .from('video_attachments')
+      .select('storage_bucket, storage_key, file_type')
+      .eq('id', attachmentId)
+      .eq('video_id', videoId)
+      .single();
+
+    if (error || !row || !row.storage_bucket || !row.storage_key) {
+      throw new HttpException('Attachment not found', HttpStatus.NOT_FOUND);
+    }
+
+    const { buffer, contentType } = await this.b2Service.getObjectBuffer(
+      row.storage_bucket as any,
+      row.storage_key,
+    );
+
+    const type = contentType || row.file_type || 'application/octet-stream';
+    return new StreamableFile(buffer, {
+      type,
+      disposition: 'inline',
+    });
+  }
+
   @Post('attachments')
   @UseInterceptors(
     FileInterceptor('file', {
