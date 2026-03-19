@@ -656,10 +656,22 @@ export class ProjectsService {
     if (list.length === 0) return { videos: list };
 
     const videoIds = list.map((v: any) => v.id);
-    const { data: assigneesRows } = await service
-      .from('video_assignees')
-      .select('id, video_id, user_id')
-      .in('video_id', videoIds);
+
+    const [
+      { data: assigneesRows },
+      { data: attachmentRows },
+    ] = await Promise.all([
+      service
+        .from('video_assignees')
+        .select('id, video_id, user_id')
+        .in('video_id', videoIds),
+      service
+        .from('video_attachments')
+        .select('id, video_id, name, storage_bucket, storage_key, file_type, is_cover, created_at')
+        .in('video_id', videoIds)
+        .order('created_at', { ascending: false }),
+    ]);
+
     const assigneesByVideo = new Map<string, any[]>();
     const userIds = new Set<string>();
     for (const row of assigneesRows || []) {
@@ -685,11 +697,6 @@ export class ProjectsService {
       return { ...v, assignees };
     });
 
-    const { data: attachmentRows } = await service
-      .from('video_attachments')
-      .select('id, video_id, name, storage_bucket, storage_key, file_type, is_cover, created_at')
-      .in('video_id', videoIds)
-      .order('created_at', { ascending: false });
     const attachmentsByVideo = new Map<string, any[]>();
     for (const row of attachmentRows || []) {
       if (!attachmentsByVideo.has(row.video_id)) attachmentsByVideo.set(row.video_id, []);

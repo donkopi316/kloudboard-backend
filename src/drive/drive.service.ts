@@ -834,9 +834,23 @@ export class DriveService {
       throw new BadRequestException('No file provided');
     }
 
-    const MAX_FILE_SIZE = 100 * 1024 * 1024;
-    if (file.size > MAX_FILE_SIZE) {
-      throw new BadRequestException('File too large. Maximum size is 100MB.');
+    const ONE_GB = 1024 * 1024 * 1024;
+    const DEFAULT_MAX_FILE_SIZE_BYTES = ONE_GB;
+    const rawLimit =
+      process.env.DRIVE_MAX_FILE_SIZE_BYTES ||
+      process.env.NEXT_PUBLIC_DRIVE_MAX_FILE_SIZE_BYTES;
+    const parsedLimit = rawLimit ? Number(rawLimit) : NaN;
+    const maxFileSizeBytes =
+      Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? Math.min(parsedLimit, 5 * ONE_GB)
+        : DEFAULT_MAX_FILE_SIZE_BYTES;
+
+    if (file.size > maxFileSizeBytes) {
+      throw new BadRequestException(
+        `File too large. Maximum size is ${Math.floor(
+          maxFileSizeBytes / (1024 * 1024),
+        )}MB.`,
+      );
     }
 
     // Use service client so RLS does not block valid project members (e.g. invited users).

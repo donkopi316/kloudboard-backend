@@ -45,6 +45,193 @@ export class BoardsController {
     return { boards: boards || [] };
   }
 
+  @Get('summary')
+  async getBoardSummaries(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+
+    const [{ data: boards, error: boardsError }] = await Promise.all([
+      service
+        .from('boards')
+        .select('id, project_id, name, description, color, image_url, emoji, order_index, created_at, updated_at')
+        .eq('project_id', projectId)
+        .order('order_index', { ascending: true }),
+    ]);
+
+    if (boardsError || !boards || boards.length === 0) {
+      return {
+        boards: boards || [],
+        stats: [],
+        recentActivity: [],
+        boardMembers: [],
+        unassignedCount: 0,
+      };
+    }
+
+    const boardIds = boards.map((b: any) => b.id);
+
+    const [
+      { data: videos, error: videosError },
+      { data: stages, error: stagesError },
+      { data: boardMembers, error: membersError },
+    ] = await Promise.all([
+      service
+        .from('videos')
+        .select('id, project_id, board_id, title, status, due_date, is_archived, completed_at, created_at, updated_at')
+        .eq('project_id', projectId),
+      service
+        .from('kanban_stages')
+        .select('id, project_id, board_id, name, color, order_index')
+        .eq('project_id', projectId),
+      service
+        .from('board_members')
+        .select('board_id, user_id')
+        .in('board_id', boardIds),
+    ]);
+
+    if (videosError) {
+      // eslint-disable-next-line no-console
+      console.error('[BoardsController] Failed to load videos for summaries', {
+        projectId,
+        error: videosError,
+      });
+    }
+    if (stagesError) {
+      // eslint-disable-next-line no-console
+      console.error('[BoardsController] Failed to load stages for summaries', {
+        projectId,
+        error: stagesError,
+      });
+    }
+    if (membersError) {
+      // eslint-disable-next-line no-console
+      console.error('[BoardsController] Failed to load board_members for summaries', {
+        projectId,
+        error: membersError,
+      });
+    }
+
+    const allVideos = (videos || []) as any[];
+    const allStages = (stages || []) as any[];
+    const allBoardMembers = (boardMembers || []) as any[];
+
+    const videosByBoard = new Map<string, any[]>();
+    let unassignedCount = 0;
+    for (const v of allVideos) {
+      if (!v.board_id) {
+        unassignedCount++;
+        continue;
+      }
+      if (!videosByBoard.has(v.board_id)) {
+        videosByBoard.set(v.board_id, []);
+      }
+      videosByBoard.get(v.board_id)!.push(v);
+    }
+
+    const stagesByBoard = new Map<string, any[]>();
+    for (const s of allStages) {
+      const bid = s.board_id || '';
+      if (!stagesByBoard.has(bid)) {
+        stagesByBoard.set(bid, []);
+      }
+      stagesByBoard.get(bid)!.push(s);
+    }
+
+    const stats = boards.map((board: any) => {
+      const boardVideos = videosByBoard.get(board.id) || [];
+      const total = boardVideos.length;
+      const completedCount = boardVideos.filter((v) =>
+        v.is_archived ||
+        v.completed_at ||
+        (typeof v.status === 'string' && v.status.toLowerCase() === 'completed'),
+      ).length;
+      const activeCount = total - completedCount;
+      const overdueCount = boardVideos.filter((v) =>
+        v.due_date &&
+        new Date(v.due_date) < new Date() &&
+        !(v.is_archived || v.completed_at),
+      ).length;
+      const completionPercent = total > 0 ? Math.round((completedCount / total) * 100) : 0;
+
+      const boardStages = stagesByBoard.get(board.id) || stagesByBoard.get('') || [];
+      const stageCounts = new Map<string, number>();
+      for (const v of boardVideos) {
+        if (v.status && !(v.is_archived || v.completed_at)) {
+          stageCounts.set(v.status, (stageCounts.get(v.status) || 0) + 1);
+        }
+      }
+      const stageBreakdown = boardStages
+        .filter((s: any) => stageCounts.has(s.name))
+        .map((s: any) => ({
+          name: s.name,
+          color: s.color,
+          count: stageCounts.get(s.name) || 0,
+        }));
+
+      let lastActivity: string | null = null;
+      for (const v of boardVideos) {
+        const dates = [v.updated_at, v.completed_at].filter(Boolean) as string[];
+        for (const d of dates) {
+          if (!lastActivity || d > lastActivity) lastActivity = d;
+        }
+      }
+
+      return {
+        boardId: board.id,
+        boardName: board.name,
+        boardColor: board.color || '#9ca3af',
+        total,
+        active: activeCount,
+        completed: completedCount,
+        overdue: overdueCount,
+        completionPercent,
+        stageBreakdown,
+        lastActivity,
+      };
+    });
+
+    const boardMap = new Map(boards.map((b: any) => [b.id, b]));
+    const events: any[] = [];
+    for (const v of allVideos) {
+      const b = v.board_id ? boardMap.get(v.board_id) : undefined;
+      if (!b) continue;
+      const boardName = b.name;
+      const boardColor = b.color || '#9ca3af';
+      events.push({
+        id: `${v.id}-created`,
+        title: v.title,
+        type: 'created',
+        date: v.created_at,
+        boardName,
+        boardColor,
+      });
+      if (v.completed_at) {
+        events.push({
+          id: `${v.id}-completed`,
+          title: v.title,
+          type: 'completed',
+          date: v.completed_at,
+          boardName,
+          boardColor,
+        });
+      }
+    }
+    events.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    const recentActivity = events.slice(0, 20);
+
+    return {
+      boards: boards || [],
+      stats,
+      recentActivity,
+      boardMembers: allBoardMembers,
+      unassignedCount,
+    };
+  }
+
   @Post()
   async createBoard(
     @Param('projectId') projectId: string,
@@ -80,6 +267,34 @@ export class BoardsController {
       .single();
     if (error) throw new HttpException(error.message || 'Failed to create board', HttpStatus.INTERNAL_SERVER_ERROR);
     return { board };
+  }
+
+  @Get(':boardId/kanban')
+  async getBoardKanban(
+    @Param('projectId') projectId: string,
+    @Param('boardId') boardId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: board, error: boardError } = await service
+      .from('boards')
+      .select('id')
+      .eq('id', boardId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+    if (boardError || !board) {
+      throw new HttpException('Board not found', HttpStatus.NOT_FOUND);
+    }
+    const [stagesResult, videosResult] = await Promise.all([
+      this.stagesService.getStages(projectId, req.user.userId, accessToken, boardId),
+      this.projectsService.getVideos(projectId, req.user.userId, accessToken, boardId),
+    ]);
+    return {
+      stages: stagesResult.stages,
+      videos: videosResult.videos,
+    };
   }
 
   @Get(':boardId/stages')
