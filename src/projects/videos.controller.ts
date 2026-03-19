@@ -806,6 +806,98 @@ export class VideosController {
     }
   }
 
+  @Post('attachments/from-drive')
+  async createAttachmentFromDrive(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @Body() body: {
+      storagePath: string;
+      fileName: string;
+      fileSize: number;
+      contentType?: string;
+    },
+  ) {
+    const storagePath = body?.storagePath?.trim();
+    const fileName = body?.fileName?.trim();
+    const fileSize = body?.fileSize;
+    const contentType = body?.contentType;
+
+    if (!storagePath) throw new BadRequestException('storagePath is required');
+    if (!fileName) throw new BadRequestException('fileName is required');
+    if (typeof fileSize !== 'number' || Number.isNaN(fileSize)) {
+      throw new BadRequestException('fileSize is required');
+    }
+    if (storagePath.includes('..') || storagePath.startsWith('/')) {
+      throw new BadRequestException('Invalid storagePath');
+    }
+
+    const normalizedContentType =
+      typeof contentType === 'string' && contentType.trim()
+        ? contentType.split(';')[0].trim()
+        : 'application/octet-stream';
+
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    const userId = req.user.userId;
+
+    const bucket = B2_BUCKETS.DRIVE_FILES;
+    const fileUrl = this.b2Service.getPublicUrl(bucket as any, storagePath);
+
+    const service = this.supabaseService.getServiceClient();
+    const { data: row, error } = await service
+      .from('video_attachments')
+      .insert({
+        video_id: videoId,
+        uploaded_by: userId,
+        name: fileName,
+        storage_bucket: bucket,
+        storage_key: storagePath,
+        file_url: fileUrl,
+        file_type: normalizedContentType || null,
+        file_size: fileSize ?? null,
+        is_cover: false,
+      })
+      .select()
+      .single();
+
+    if (error) {
+      console.error('[VideosController] createAttachmentFromDrive insert error:', error);
+      throw new HttpException(
+        error.message || 'Failed to save attachment',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await this.insertActivity(
+      service,
+      videoId,
+      userId,
+      'add_attachment',
+      'video_attachments',
+      (row as any)?.id ?? null,
+      { name: (row as any)?.name ?? fileName },
+    );
+
+    return { ...row, file_url: fileUrl };
+  }
+
+  @Post('attachments/from-drive/finalize')
+  async createAttachmentFromDriveFinalize(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Request() req: any,
+    @Body() body: {
+      storagePath: string;
+      fileName: string;
+      fileSize: number;
+      contentType?: string;
+    },
+  ) {
+    // Delegate to the existing handler for `/attachments/from-drive`.
+    return this.createAttachmentFromDrive(projectId, videoId, req, body);
+  }
+
   @Get('attachments/:attachmentId/image')
   @Header('Cache-Control', 'private, max-age=300')
   async getAttachmentImage(
