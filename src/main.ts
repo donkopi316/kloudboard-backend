@@ -67,6 +67,7 @@ async function bootstrap() {
       "X-Frontend-Origin",
       "X-Callback-Base",
       "Content-Length",
+      "X-Review-Share-Token",
     ],
     exposedHeaders: ["Authorization"],
     optionsSuccessStatus: 204,
