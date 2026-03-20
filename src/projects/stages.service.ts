@@ -137,6 +137,24 @@ export class StagesService {
 
     const supabase = this.supabaseService.getServiceClient();
 
+    // If we're renaming the stage, cards depend on the stage name stored in
+    // `videos.status`. We must migrate that string to prevent cards from
+    // disappearing immediately after rename.
+    const shouldMigrateVideoStatus =
+      typeof updateStageDto.name === 'string' &&
+      updateStageDto.name.trim().length > 0;
+
+    const { data: existingStage } = shouldMigrateVideoStatus
+      ? await supabase
+        .from('kanban_stages')
+        .select('id, name, board_id')
+        .eq('id', stageId)
+        .eq('project_id', projectId)
+        .maybeSingle()
+      : { data: null };
+
+    const oldStageName = existingStage?.name ?? null;
+
     const { data: stage, error } = await supabase
       .from('kanban_stages')
       .update(updateStageDto)
@@ -153,6 +171,28 @@ export class StagesService {
       throw new Error('Failed to update stage');
     }
 
+    // Migrate card status only after stage update succeeds.
+    if (
+      shouldMigrateVideoStatus &&
+      oldStageName &&
+      typeof stage?.name === 'string' &&
+      stage.name !== oldStageName
+    ) {
+      const newStageName = stage.name;
+      const query = supabase
+        .from('videos')
+        .update({ status: newStageName })
+        .eq('project_id', projectId)
+        .eq('status', oldStageName);
+
+      // Keep board-scoping consistent; for legacy stages, both columns can be NULL.
+      if (existingStage?.board_id) {
+        await query.eq('board_id', existingStage.board_id);
+      } else {
+        await query.is('board_id', null);
+      }
+    }
+
     return { stage };
   }
 
@@ -163,11 +203,27 @@ export class StagesService {
 
     const supabase = this.supabaseService.getServiceClient();
 
-    const { data: videos } = await supabase
+    // Cards are stored with `videos.status` equal to the stage *name*, not the stage id.
+    // Guard deletes by checking videos that currently match this stage name.
+    const { data: stage } = await supabase
+      .from('kanban_stages')
+      .select('id, name, board_id')
+      .eq('id', stageId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+
+    const stageName = stage?.name ?? null;
+    const shouldScopeToBoard = stage?.board_id ? stage.board_id : null;
+
+    const videosQuery = supabase
       .from('videos')
       .select('id')
-      .eq('status', stageId)
+      .eq('status', stageName ?? '__missing_stage_name__')
       .limit(1);
+
+    const { data: videos } = shouldScopeToBoard
+      ? await videosQuery.eq('board_id', shouldScopeToBoard)
+      : await videosQuery.is('board_id', null);
 
     if (videos && videos.length > 0) {
       throw new BadRequestException(

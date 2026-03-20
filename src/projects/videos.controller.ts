@@ -48,17 +48,26 @@ export class VideosController {
     private readonly projectsService: ProjectsService,
   ) { }
 
-  private async ensureVideoAccess(projectId: string, videoId: string, userId: string, accessToken?: string) {
+  private async ensureVideoAccess(
+    projectId: string,
+    videoId: string,
+    userId: string,
+    accessToken?: string,
+    selectFields: string = '*',
+  ) {
     // Reuse centralized project permission checks
     await this.projectsService.ensureProjectAccess(projectId, userId, accessToken);
 
     const service = this.supabaseService.getServiceClient();
-    const { data: video, error } = await service
+    const { data: videoData, error: videoError } = (await service
       .from('videos')
-      .select('*')
+      .select(selectFields)
       .eq('id', videoId)
       .eq('project_id', projectId)
-      .single();
+      .single()) as any;
+
+    const video = videoData as any;
+    const error = videoError as any;
 
     if (error || !video) {
       throw new HttpException('Video not found', HttpStatus.NOT_FOUND);
@@ -112,14 +121,59 @@ export class VideosController {
     @Param('projectId') projectId: string,
     @Param('videoId') videoId: string,
     @Request() req: any,
+    @Query('includeComments') includeComments?: string,
+    @Query('includeActivity') includeActivity?: string,
+    @Query('fast') fast?: string,
   ) {
+    const timingEnabled = process.env.NEXT_PUBLIC_API_TIMING === '1';
+    const shouldFast =
+      fast === '1' || fast === 'true' || fast === 'yes';
+    const shouldIncludeComments =
+      includeComments === '1' || includeComments === 'true' || includeComments === 'yes';
+    const shouldIncludeActivity =
+      includeActivity === '1' || includeActivity === 'true' || includeActivity === 'yes';
+    const timed = async (label: string, promise: any) => {
+      const start = Date.now();
+      const result = await promise;
+      if (timingEnabled) {
+        // eslint-disable-next-line no-console
+        console.debug('[Perf][getVideoDetails]', { videoId, label, ms: Date.now() - start });
+      }
+      return result;
+    };
+    const overallStart = timingEnabled ? Date.now() : 0;
+
     const accessToken = extractAccessToken(req);
+    // In fast mode we only need the base `videos` fields to render the modal instantly.
+    const selectFields = shouldFast
+      ? 'id, project_id, board_id, title, description, status, due_date, is_archived, archived_at, completed_at, created_at, updated_at, order_index'
+      : '*';
     const { service, video } = await this.ensureVideoAccess(
       projectId,
       videoId,
       req.user.userId,
       accessToken,
+      selectFields,
     );
+
+    if (shouldFast) {
+      // Skip heavy fan-out queries (attachments/labels/assignees/comments/activity), but keep
+      // checklist items because the modal main content needs them immediately.
+      const { data: checklistItems } = await service
+        .from('video_checklist_items')
+        .select(
+          'id, video_id, title, description, is_completed, order_index, is_header, stage_name, created_at, updated_at',
+        )
+        .eq('video_id', videoId)
+        .order('order_index');
+
+      return {
+        video: {
+          ...video,
+          checklist_items: checklistItems || [],
+        },
+      };
+    }
 
     const [
       checklistResult,
@@ -130,35 +184,59 @@ export class VideosController {
       activityResult,
     ] =
       await Promise.all([
-        service
-          .from('video_checklist_items')
-          .select('*')
-          .eq('video_id', videoId)
-          .order('order_index'),
-        service
-          .from('video_attachments')
-          .select('*')
-          .eq('video_id', videoId)
-          .order('created_at', { ascending: false }),
-        service
-          .from('video_labels')
-          .select('id, video_id, label_id, created_at')
-          .eq('video_id', videoId),
-        service
-          .from('video_assignees')
-          .select('id, video_id, user_id, created_at')
-          .eq('video_id', videoId),
-        service
-          .from('video_comments')
-          .select('*')
-          .eq('video_id', videoId)
-          .order('created_at', { ascending: true }),
-        service
-          .from('video_activity')
-          .select('*')
-          .eq('video_id', videoId)
-          .order('created_at', { ascending: false })
-          .limit(50),
+        timed(
+          'checklist',
+          service
+            .from('video_checklist_items')
+            .select('*')
+            .eq('video_id', videoId)
+            .order('order_index'),
+        ),
+        timed(
+          'attachments',
+          service
+            .from('video_attachments')
+            .select('*')
+            .eq('video_id', videoId)
+            .order('created_at', { ascending: false }),
+        ),
+        timed(
+          'labels',
+          service
+            .from('video_labels')
+            .select('id, video_id, label_id, created_at')
+            .eq('video_id', videoId),
+        ),
+        timed(
+          'assignees',
+          service
+            .from('video_assignees')
+            .select('id, video_id, user_id, created_at')
+            .eq('video_id', videoId),
+        ),
+        shouldIncludeComments
+          ? timed(
+            'comments',
+            // Limit initial modal load. Chat tab can fetch more if needed.
+            service
+              .from('video_comments')
+              .select('*')
+              .eq('video_id', videoId)
+              .order('created_at', { ascending: false })
+              .limit(50),
+          )
+          : Promise.resolve({ data: null, error: null } as any),
+        timed(
+          'activity',
+          shouldIncludeActivity
+            ? service
+              .from('video_activity')
+              .select('*')
+              .eq('video_id', videoId)
+              .order('created_at', { ascending: false })
+              .limit(50)
+            : Promise.resolve({ data: null, error: null } as any),
+        ),
       ]);
 
     const checklistItems = checklistResult.data || [];
@@ -223,19 +301,25 @@ export class VideosController {
         user: userMap.get(row.user_id) || null,
       })) || [];
 
-    const comments =
-      commentRows.map((row: any) => ({
-        ...row,
-        user: userMap.get(row.user_id) || null,
-      })) || [];
-
     const activity =
       activityRows.map((row: any) => ({
         ...row,
         user: userMap.get(row.user_id) || null,
       })) || [];
 
-    const commentCount = comments.length;
+    const comments = shouldIncludeComments
+      ? commentRows.map((row: any) => ({
+        ...row,
+        user: userMap.get(row.user_id) || null,
+      })) || []
+      : undefined;
+
+    const commentCount = shouldIncludeComments ? comments?.length ?? 0 : undefined;
+
+    if (timingEnabled) {
+      // eslint-disable-next-line no-console
+      console.debug('[Perf][getVideoDetails] total', { videoId, ms: Date.now() - overallStart });
+    }
 
     return {
       video: {
@@ -244,9 +328,10 @@ export class VideosController {
         attachments,
         labels,
         assignees,
-        comments,
-        activity,
-        comment_count: commentCount,
+        ...(shouldIncludeComments
+          ? { comments, comment_count: commentCount }
+          : {}),
+        ...(shouldIncludeActivity ? { activity } : {}),
       },
     };
   }
@@ -640,25 +725,18 @@ export class VideosController {
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
-    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    // Activity is shown in a tight UI loop; keep the access check lightweight.
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken, 'id');
     const service = this.supabaseService.getServiceClient();
     const { data: activity, error } = await service
       .from('video_activity')
-      .select('*')
+      .select('id, video_id, user_id, action_type, entity_type, entity_id, details, created_at')
       .eq('video_id', videoId)
       .order('created_at', { ascending: false })
       .limit(50);
     if (error) return { activity: [] };
-    const rows = activity || [];
-    const userIds = [...new Set(rows.map((r: any) => r.user_id).filter(Boolean))];
-    let users: any[] = [];
-    if (userIds.length > 0) {
-      const { data: u } = await service.from('users').select('id, email, full_name, avatar_url').in('id', userIds);
-      users = u || [];
-    }
-    const userMap = new Map(users.map((u: any) => [u.id, u]));
-    const activityWithUser = rows.map((r: any) => ({ ...r, user: userMap.get(r.user_id) || null }));
-    return { activity: activityWithUser };
+    // UI can resolve user info from `teamMembers` on the client. Avoid an extra round-trip.
+    return { activity: activity || [] };
   }
 
   @Get('attachments')
@@ -1101,7 +1179,24 @@ export class VideosController {
     if (!body.labelId) throw new HttpException('labelId is required', HttpStatus.BAD_REQUEST);
     const service = this.supabaseService.getServiceClient();
     const { data: row, error } = await service.from('video_labels').insert({ video_id: videoId, label_id: body.labelId }).select().single();
-    if (error) throw new HttpException(error.message || 'Failed to add label', HttpStatus.INTERNAL_SERVER_ERROR);
+    if (error) {
+      const anyErr = error as any;
+      const message: string = anyErr?.message || '';
+      const code: string | undefined = anyErr?.code;
+      const missingVideoLabels = /video_labels/i.test(message) || code === '42P01';
+      const missingProjectLabels = /project_labels/i.test(message);
+
+      if (missingVideoLabels || missingProjectLabels) {
+        throw new HttpException(
+          {
+            error: 'Labels feature requires database migration. Run supabase-migrations/apply-labels.sql in Supabase SQL Editor.',
+          },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+
+      throw new HttpException(anyErr?.message || 'Failed to add label', HttpStatus.INTERNAL_SERVER_ERROR);
+    }
     const { data: labelRow } = await service.from('project_labels').select('name').eq('id', body.labelId).single();
     await this.insertActivity(service, videoId, req.user.userId, 'add_label', 'video_labels', (row as any)?.id ?? null, {
       label_name: (labelRow as any)?.name ?? null,
@@ -1123,7 +1218,24 @@ export class VideosController {
     const service = this.supabaseService.getServiceClient();
     const { data: labelRow } = await service.from('project_labels').select('name').eq('id', labelId).single();
     const { error } = await service.from('video_labels').delete().eq('video_id', videoId).eq('label_id', labelId);
-    if (error) throw new HttpException(error.message || 'Failed to remove label', HttpStatus.INTERNAL_SERVER_ERROR);
+    if (error) {
+      const anyErr = error as any;
+      const message: string = anyErr?.message || '';
+      const code: string | undefined = anyErr?.code;
+      const missingVideoLabels = /video_labels/i.test(message) || code === '42P01';
+      const missingProjectLabels = /project_labels/i.test(message);
+
+      if (missingVideoLabels || missingProjectLabels) {
+        throw new HttpException(
+          {
+            error: 'Labels feature requires database migration. Run supabase-migrations/apply-labels.sql in Supabase SQL Editor.',
+          },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+
+      throw new HttpException(anyErr?.message || 'Failed to remove label', HttpStatus.INTERNAL_SERVER_ERROR);
+    }
     await this.insertActivity(service, videoId, req.user.userId, 'remove_label', 'video_labels', null, {
       label_name: (labelRow as any)?.name ?? null,
       label_id: labelId,

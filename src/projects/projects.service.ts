@@ -660,6 +660,7 @@ export class ProjectsService {
     const [
       { data: assigneesRows },
       { data: attachmentRows },
+      { data: labelRows },
     ] = await Promise.all([
       service
         .from('video_assignees')
@@ -670,6 +671,10 @@ export class ProjectsService {
         .select('id, video_id, name, storage_bucket, storage_key, file_type, is_cover, created_at')
         .in('video_id', videoIds)
         .order('created_at', { ascending: false }),
+      service
+        .from('video_labels')
+        .select('id, video_id, label_id, created_at')
+        .in('video_id', videoIds),
     ]);
 
     const assigneesByVideo = new Map<string, any[]>();
@@ -716,7 +721,42 @@ export class ProjectsService {
       attachments: attachmentsByVideo.get(v.id) || [],
     }));
 
-    return { videos: videosWithAttachments };
+    // Labels: join video_labels -> project_labels so the frontend can render label pills.
+    const labelsByVideo = new Map<string, any[]>();
+    if (labelRows && labelRows.length > 0) {
+      const labelIds = [...new Set(labelRows.map((r: any) => r.label_id))].filter(Boolean);
+      let projectLabels: any[] = [];
+      if (labelIds.length > 0) {
+        const { data } = await service
+          .from('project_labels')
+          .select('id, name, color')
+          .in('id', labelIds);
+        projectLabels = data || [];
+      }
+
+      const labelMap = new Map<string, any>();
+      for (const l of projectLabels) {
+        labelMap.set(l.id, l);
+      }
+
+      for (const row of labelRows || []) {
+        if (!labelsByVideo.has(row.video_id)) labelsByVideo.set(row.video_id, []);
+        labelsByVideo.get(row.video_id)!.push({
+          id: row.id,
+          video_id: row.video_id,
+          label_id: row.label_id,
+          created_at: row.created_at,
+          label: labelMap.get(row.label_id) || null,
+        });
+      }
+    }
+
+    const videosWithLabels = videosWithAttachments.map((v: any) => ({
+      ...v,
+      labels: labelsByVideo.get(v.id) || [],
+    }));
+
+    return { videos: videosWithLabels };
   }
 
   async createVideo(
