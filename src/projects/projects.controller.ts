@@ -200,13 +200,13 @@ export class ProjectsController {
 
       promises.push(
         includeExpenses
-          ? this.economyService.getRecurringCosts(projectId, userId, accessToken)
+          ? this.economyService.getRecurringCosts(projectId, userId, accessToken).catch(() => null)
           : Promise.resolve(null),
       );
 
       promises.push(
         includeExpenses
-          ? this.economyService.getExpenses(projectId, userId, accessToken)
+          ? this.economyService.getExpenses(projectId, userId, accessToken).catch(() => null)
           : Promise.resolve(null),
       );
 
@@ -237,8 +237,8 @@ export class ProjectsController {
         error instanceof HttpException
           ? error.getResponse()
           : error instanceof Error
-          ? error.message
-          : 'Unknown error';
+            ? error.message
+            : 'Unknown error';
       this.logger.error(
         `[getCalendarSummary] projectId=${projectId} failed after ${duration}ms: ${JSON.stringify(message)}`,
       );
