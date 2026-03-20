@@ -532,7 +532,7 @@ export class BoardsController {
       });
       throw new HttpException(
         membersError.message ||
-          'Failed to delete board members. Run kloudboard-backend/supabase/migrations/create_board_members.sql in Supabase.',
+        'Failed to delete board members. Run kloudboard-backend/supabase/migrations/create_board_members.sql in Supabase.',
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
