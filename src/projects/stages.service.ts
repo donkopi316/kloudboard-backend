@@ -10,18 +10,34 @@ import { UpdateStageDto } from './dto/update-stage.dto';
 
 @Injectable()
 export class StagesService {
+  private accessCache = new Map<string, { expiresAt: number }>();
+  private static readonly CACHE_TTL = 30_000;
+
   constructor(private supabaseService: SupabaseService) { }
 
 
   private async verifyProjectAccess(projectId: string, userId: string, _supabase?: Awaited<ReturnType<SupabaseService['getAuthenticatedClient']>>) {
-    // Always use service client for access check so RLS does not block valid members
+    const cacheKey = `${projectId}:${userId}`;
+    const cached = this.accessCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { role: 'cached' };
+    }
+
     const client = this.supabaseService.getServiceClient();
 
-    const { data: project } = await client
-      .from('projects')
-      .select('user_id')
-      .eq('id', projectId)
-      .single();
+    const [{ data: project }, { data: member, error }] = await Promise.all([
+      client
+        .from('projects')
+        .select('user_id')
+        .eq('id', projectId)
+        .single(),
+      client
+        .from('project_members')
+        .select('*')
+        .eq('project_id', projectId)
+        .eq('user_id', userId)
+        .single(),
+    ]);
 
     if (!project) {
       throw new NotFoundException('Project not found');
@@ -30,22 +46,14 @@ export class StagesService {
     const isOwner =
       project.user_id != null &&
       String(project.user_id).toLowerCase().trim() === String(userId).toLowerCase().trim();
-    if (isOwner) {
-      return { role: 'owner' };
-    }
 
-    const { data: member, error } = await client
-      .from('project_members')
-      .select('*')
-      .eq('project_id', projectId)
-      .eq('user_id', userId)
-      .single();
-
-    if (error || !member) {
+    if (!isOwner && (error || !member)) {
       throw new ForbiddenException('You do not have access to this project');
     }
 
-    return member;
+    this.accessCache.set(cacheKey, { expiresAt: Date.now() + StagesService.CACHE_TTL });
+
+    return isOwner ? { role: 'owner' } : member;
   }
 
 

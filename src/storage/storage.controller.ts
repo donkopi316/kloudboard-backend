@@ -6,6 +6,7 @@ import {
   Request,
   HttpException,
   HttpStatus,
+  Header,
 } from '@nestjs/common';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { StorageService, StorageQuota, TeamCounts } from './storage.service';
@@ -16,6 +17,7 @@ export class StorageController {
   constructor(private readonly storageService: StorageService) {}
 
   @Get()
+  @Header('Cache-Control', 'private, max-age=60, stale-while-revalidate=120')
   async getStorageQuota(
     @Param('projectId') projectId: string,
     @Request() req: any,

@@ -821,34 +821,53 @@ export class ProjectsService {
     return { video: result.data };
   }
 
+  private projectAccessCache = new Map<string, { expiresAt: number }>();
+  private static readonly ACCESS_CACHE_TTL = 30_000; // 30 seconds
+
   /**
    * Ensure the given user has access to the project as owner or member.
    * Uses the service client so RLS does not block valid project members.
    * Throws NotFoundException when the project does not exist and
    * ForbiddenException when the user is not a member/owner.
+   *
+   * Results are cached in-memory for 30 s so that concurrent requests
+   * from the same user don't each hit the database.
    */
   async ensureProjectAccess(projectId: string, userId: string, _accessToken?: string) {
+    const cacheKey = `${projectId}:${userId}`;
+    const cached = this.projectAccessCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return;
+    }
+
     const service = this.supabaseService.getServiceClient();
-    const { data: project } = await service
-      .from('projects')
-      .select('user_id')
-      .eq('id', projectId)
-      .single();
+
+    const [{ data: project }, { data: membership }] = await Promise.all([
+      service
+        .from('projects')
+        .select('user_id')
+        .eq('id', projectId)
+        .single(),
+      service
+        .from('project_members')
+        .select('id')
+        .eq('project_id', projectId)
+        .eq('user_id', userId)
+        .maybeSingle(),
+    ]);
+
     if (!project) {
       throw new NotFoundException('Project not found');
     }
 
     const isOwner = project.user_id === userId;
-    const { data: membership } = await service
-      .from('project_members')
-      .select('id')
-      .eq('project_id', projectId)
-      .eq('user_id', userId)
-      .maybeSingle();
-
     if (!isOwner && !membership) {
       throw new ForbiddenException('Not a project member');
     }
+
+    this.projectAccessCache.set(cacheKey, {
+      expiresAt: Date.now() + ProjectsService.ACCESS_CACHE_TTL,
+    });
   }
 
 
@@ -927,89 +946,25 @@ export class ProjectsService {
 
   async getTeam(projectId: string, userId: string, accessToken?: string) {
     try {
+      await this.ensureProjectAccess(projectId, userId, accessToken);
       const supabase = this.supabaseService.getServiceClient();
-
-      let project;
-      try {
-        const projectResult = await supabase
-          .from('projects')
-          .select('user_id')
-          .eq('id', projectId)
-          .single();
-
-        project = projectResult.data;
-
-        if (projectResult.error) {
-          const isNetworkError =
-            projectResult.error.message?.includes('timeout') ||
-            projectResult.error.message?.includes('fetch failed');
-
-          if (isNetworkError) {
-            return { members: [], invitations: [] };
-          }
-        }
-      } catch (queryError: any) {
-        const isNetworkError =
-          queryError?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
-          queryError?.cause?.code === 'EAI_AGAIN' ||
-          queryError?.message?.includes('timeout') ||
-          queryError?.message?.includes('fetch failed');
-
-        if (isNetworkError) {
-          return { members: [], invitations: [] };
-        }
-        throw queryError;
-      }
-
-      if (!project) {
-        throw new NotFoundException('Project not found');
-      }
-
-      const isOwner = project.user_id === userId;
-      if (!isOwner) {
-        try {
-          const { data: member, error: memberError } = await supabase
-            .from('project_members')
-            .select('id')
-            .eq('project_id', projectId)
-            .eq('user_id', userId)
-            .single();
-          if (memberError) {
-            const isNetworkError =
-              memberError.message?.includes('timeout') ||
-              memberError.message?.includes('fetch failed');
-
-            if (isNetworkError) {
-              return { members: [], invitations: [] };
-            }
-          }
-
-          if (!member) {
-            throw new ForbiddenException('You do not have access to this project');
-          }
-        } catch (memberError: any) {
-          if (memberError instanceof ForbiddenException) {
-            throw memberError;
-          }
-          const isNetworkError =
-            memberError?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
-            memberError?.message?.includes('timeout') ||
-            memberError?.message?.includes('fetch failed');
-
-          if (isNetworkError) {
-            return { members: [], invitations: [] };
-          }
-          throw memberError;
-        }
-      }
 
       let members = [];
       try {
-        const { data: membersData, error: membersError } = await supabase
-          .from('project_members')
-          .select('id, project_id, user_id, role, role_tier, permissions, created_at, is_owner')
-          .eq('project_id', projectId)
-          .order('created_at', { ascending: true });
+        // Fetch project owner info and member list in parallel
+        const [{ data: project }, { data: membersData, error: membersError }] = await Promise.all([
+          supabase
+            .from('projects')
+            .select('user_id')
+            .eq('id', projectId)
+            .single(),
+          supabase
+            .from('project_members')
+            .select('id, project_id, user_id, role, role_tier, permissions, created_at, is_owner')
+            .eq('project_id', projectId)
+            .order('created_at', { ascending: true }),
+        ]);
+
         if (membersError) {
           const isNetworkError =
             membersError.message?.includes('timeout') ||
@@ -1021,9 +976,8 @@ export class ProjectsService {
           return { members: [], invitations: [] };
         }
 
-        // Include project owner so they can be selected as attendee; fetch all needed users (members + owner)
         const memberUserIds = (membersData || []).map((m: any) => m.user_id).filter(Boolean);
-        const userIds = [...new Set([...memberUserIds, project.user_id])].filter(Boolean);
+        const userIds = [...new Set([...memberUserIds, project?.user_id])].filter(Boolean);
         let userMap = new Map();
 
         if (userIds.length > 0) {
@@ -1035,9 +989,11 @@ export class ProjectsService {
           userMap = new Map((users || []).map((u: any) => [u.id, u]));
         }
 
+        const ownerUserId = project?.user_id ?? null;
+
         members = (membersData || []).map((member: any) => {
           const user = userMap.get(member.user_id);
-          const isProjectOwner = member.user_id === project.user_id;
+          const isProjectOwner = ownerUserId != null && member.user_id === ownerUserId;
           return {
             ...member,
             email: user?.email ?? null,
@@ -1049,12 +1005,12 @@ export class ProjectsService {
         });
 
         // Prepend project owner if not already in list so team dropdown always has accurate email/name
-        const ownerInList = members.some((m: any) => m.user_id === project.user_id);
-        if (!ownerInList && project.user_id) {
-          const ownerUser = userMap.get(project.user_id);
+        const ownerInList = ownerUserId != null && members.some((m: any) => m.user_id === ownerUserId);
+        if (!ownerInList && ownerUserId) {
+          const ownerUser = userMap.get(ownerUserId);
           members.unshift({
-            id: project.user_id,
-            user_id: project.user_id,
+            id: ownerUserId,
+            user_id: ownerUserId,
             project_id: projectId,
             email: ownerUser?.email ?? null,
             full_name: ownerUser?.full_name ?? null,

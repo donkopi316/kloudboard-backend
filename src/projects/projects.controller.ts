@@ -435,6 +435,7 @@ export class ProjectsController {
   }
 
   @Get(':projectId/team')
+  @Header('Cache-Control', 'private, max-age=30, stale-while-revalidate=60')
   async getTeam(@Param('projectId') projectId: string, @Request() req: any) {
     try {
       if (!req.user || !req.user.userId) {

@@ -10,6 +10,7 @@ import {
   Request,
   HttpException,
   HttpStatus,
+  Header,
 } from '@nestjs/common';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SupabaseService } from '../supabase/supabase.service';
@@ -29,6 +30,7 @@ export class BoardsController {
   ) { }
 
   @Get()
+  @Header('Cache-Control', 'private, max-age=15, stale-while-revalidate=30')
   async getBoards(
     @Param('projectId') projectId: string,
     @Request() req: any,
@@ -270,27 +272,34 @@ export class BoardsController {
   }
 
   @Get(':boardId/kanban')
+  @Header('Cache-Control', 'private, max-age=10, stale-while-revalidate=20')
   async getBoardKanban(
     @Param('projectId') projectId: string,
     @Param('boardId') boardId: string,
     @Request() req: any,
   ) {
     const accessToken = extractAccessToken(req);
+    // Single access check covers all sub-queries; getStages/getVideos will
+    // hit the in-memory cache on their own ensureProjectAccess calls.
     await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
-    const { data: board, error: boardError } = await service
-      .from('boards')
-      .select('id')
-      .eq('id', boardId)
-      .eq('project_id', projectId)
-      .maybeSingle();
-    if (boardError || !board) {
-      throw new HttpException('Board not found', HttpStatus.NOT_FOUND);
-    }
-    const [stagesResult, videosResult] = await Promise.all([
+
+    // Verify board + fetch stages + fetch videos in parallel instead of sequentially.
+    const [boardResult, stagesResult, videosResult] = await Promise.all([
+      service
+        .from('boards')
+        .select('id')
+        .eq('id', boardId)
+        .eq('project_id', projectId)
+        .maybeSingle(),
       this.stagesService.getStages(projectId, req.user.userId, accessToken, boardId),
       this.projectsService.getVideos(projectId, req.user.userId, accessToken, boardId),
     ]);
+
+    if (boardResult.error || !boardResult.data) {
+      throw new HttpException('Board not found', HttpStatus.NOT_FOUND);
+    }
+
     return {
       stages: stagesResult.stages,
       videos: videosResult.videos,

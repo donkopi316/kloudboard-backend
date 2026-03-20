@@ -67,7 +67,7 @@ export class SupabaseAuthGuard implements CanActivate {
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
-        const supabase = await this.supabaseService.getAuthenticatedClient(token);
+        const supabase = this.supabaseService.getClient();
 
         const getUserPromise = supabase.auth.getUser(token);
         const timeoutPromise = new Promise<never>((_, reject) => {
