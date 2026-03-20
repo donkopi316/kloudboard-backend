@@ -345,11 +345,60 @@ export class VideosController {
   ) {
     const accessToken = extractAccessToken(req);
     const { service, video: currentVideo } = await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
-    const allowed = ['title', 'description', 'status', 'due_date', 'template_id', 'updated_at', 'order_index'];
     const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
-    for (const key of allowed) {
+
+    const stageIdRaw =
+      typeof body.kanban_stage_id === 'string' ? body.kanban_stage_id.trim() : '';
+    const scalarKeys = ['title', 'description', 'due_date', 'template_id', 'updated_at', 'order_index'] as const;
+
+    if (stageIdRaw) {
+      const { data: st, error: stErr } = await service
+        .from('kanban_stages')
+        .select('id, name, board_id')
+        .eq('id', stageIdRaw)
+        .eq('project_id', projectId)
+        .maybeSingle();
+      if (stErr || !st) {
+        throw new BadRequestException('Stage not found');
+      }
+      if (
+        currentVideo.board_id &&
+        st.board_id &&
+        String(st.board_id) !== String(currentVideo.board_id)
+      ) {
+        throw new BadRequestException('Stage does not belong to this card’s board');
+      }
+      updates.kanban_stage_id = st.id;
+      updates.status = st.name;
+    } else if (body.status !== undefined) {
+      updates.status = body.status;
+      if (currentVideo.board_id) {
+        const { data: nameMatches } = await service
+          .from('kanban_stages')
+          .select('id')
+          .eq('project_id', projectId)
+          .eq('board_id', currentVideo.board_id)
+          .eq('name', String(body.status));
+        if (nameMatches?.length === 1) {
+          updates.kanban_stage_id = nameMatches[0].id;
+        }
+      } else {
+        const { data: nameMatches } = await service
+          .from('kanban_stages')
+          .select('id')
+          .eq('project_id', projectId)
+          .is('board_id', null)
+          .eq('name', String(body.status));
+        if (nameMatches?.length === 1) {
+          updates.kanban_stage_id = nameMatches[0].id;
+        }
+      }
+    }
+
+    for (const key of scalarKeys) {
       if (body[key] !== undefined) updates[key] = body[key];
     }
+
     const userId = req.user.userId;
     if (updates.status !== undefined && String(updates.status) !== String(currentVideo?.status)) {
       await this.insertActivity(service, videoId, userId, 'update_status', 'video', null, {

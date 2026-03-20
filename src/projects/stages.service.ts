@@ -187,17 +187,16 @@ export class StagesService {
       stage.name !== oldStageName
     ) {
       const newStageName = stage.name;
-      const query = supabase
+      const { error: videoUpdateError } = await supabase
         .from('videos')
         .update({ status: newStageName })
         .eq('project_id', projectId)
-        .eq('status', oldStageName);
-
-      // Keep board-scoping consistent; for legacy stages, both columns can be NULL.
-      if (existingStage?.board_id) {
-        await query.eq('board_id', existingStage.board_id);
-      } else {
-        await query.is('board_id', null);
+        .eq('kanban_stage_id', stageId);
+      if (videoUpdateError) {
+        console.error(
+          '[StagesService] Failed to migrate video status after rename',
+          videoUpdateError,
+        );
       }
     }
 

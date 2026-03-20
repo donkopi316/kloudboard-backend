@@ -785,13 +785,31 @@ export class ProjectsService {
     }
     const finalStatus = status || 'add';
 
+    let stagesForIdQuery = service
+      .from('kanban_stages')
+      .select('id')
+      .eq('project_id', projectId)
+      .eq('name', finalStatus);
+    if (boardId) {
+      stagesForIdQuery = stagesForIdQuery.eq('board_id', boardId);
+    } else {
+      stagesForIdQuery = stagesForIdQuery.is('board_id', null);
+    }
+    const { data: stageIdMatches } = await stagesForIdQuery;
+    const resolvedStageId =
+      stageIdMatches?.length === 1 ? stageIdMatches[0].id : null;
+
     let maxOrderQuery = service
       .from('videos')
       .select('order_index')
-      .eq('project_id', projectId)
-      .eq('status', finalStatus);
+      .eq('project_id', projectId);
     if (boardId) {
       maxOrderQuery = maxOrderQuery.eq('board_id', boardId);
+    }
+    if (resolvedStageId) {
+      maxOrderQuery = maxOrderQuery.eq('kanban_stage_id', resolvedStageId);
+    } else {
+      maxOrderQuery = maxOrderQuery.eq('status', finalStatus);
     }
     const { data: maxRow } = await maxOrderQuery
       .order('order_index', { ascending: false })
@@ -811,6 +829,7 @@ export class ProjectsService {
     if (body.template_id) insertPayload.template_id = body.template_id;
     if (body.due_date) insertPayload.due_date = body.due_date;
     if (boardId) insertPayload.board_id = boardId;
+    if (resolvedStageId) insertPayload.kanban_stage_id = resolvedStageId;
 
     let result = await service.from('videos').insert(insertPayload).select().single();
     if (result.error && boardId && result.error.message?.includes('board_id')) {
