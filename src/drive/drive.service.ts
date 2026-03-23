@@ -1167,7 +1167,7 @@ export class DriveService {
       await Promise.all([
         serviceClient
           .from('project_members')
-          .select('id, role')
+          .select('id, role, role_tier')
           .eq('project_id', projectId)
           .eq('user_id', userId)
           .maybeSingle(),
@@ -1189,9 +1189,9 @@ export class DriveService {
     }
 
     const isOwner = project.user_id === userId;
-    const isAdmin = membership?.role === 'admin' || membership?.role === 'owner';
+    const isAdmin = membership?.role_tier === 'owner' || membership?.role_tier === 'member';
     if (!isOwner && (!membership || !isAdmin)) {
-      throw new BadRequestException('Only project admins can manage folder permissions');
+      throw new BadRequestException('Only project owners and members can manage folder permissions');
     }
 
     const permLevel = (body.permission_level || 'view') as string;
@@ -1252,7 +1252,7 @@ export class DriveService {
       await Promise.all([
         serviceClient
           .from('project_members')
-          .select('id, role')
+          .select('id, role, role_tier')
           .eq('project_id', projectId)
           .eq('user_id', userId)
           .maybeSingle(),
@@ -1264,9 +1264,9 @@ export class DriveService {
     }
 
     const isOwner = project.user_id === userId;
-    const isAdmin = membership?.role === 'admin' || membership?.role === 'owner';
+    const isAdmin = membership?.role_tier === 'owner' || membership?.role_tier === 'member';
     if (!isOwner && (!membership || !isAdmin)) {
-      throw new BadRequestException('Only project admins can manage folder permissions');
+      throw new BadRequestException('Only project owners and members can manage folder permissions');
     }
 
     const { error } = await serviceClient

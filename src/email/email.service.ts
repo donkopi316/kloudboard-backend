@@ -59,33 +59,103 @@ export class EmailService {
         from: `${fromName} <${fromEmail}>`,
         to: [to],
         subject: `You've been invited to join ${projectName}`,
-        html: `
-        <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
-        <html style="height:100%" dir="ltr" lang="en">
-          <head>
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
-          </head>
-          <body style="font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,'Noto Sans',sans-serif;margin:0;display:flex;height:100%;justify-content:center;background-color:#ffffff;padding-top:2rem">
-            <table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="max-width:37.5em;margin:0 auto;height:100%">
-              <tbody><tr><td>
-                <table align="center" width="100%" border="0" cellPadding="0" cellSpacing="0" role="presentation" style="display:flex;height:100%;justify-content:center;background-color:#ffffff;padding:2rem 1.5rem;font-size:1rem;line-height:1.5rem">
-                  <tbody><tr><td>
-                    <div style="width:100%;text-align:center">
-                      <h1 style="font-size:1.5rem;line-height:2rem;margin-bottom:1rem">You've been invited to join ${projectName}</h1>
-                      <p style="font-size:14px;line-height:24px;margin:16px 0">${inviterEmail} has invited you to join as a <strong>${role}</strong>.</p>
-                      <p style="font-size:14px;line-height:24px;margin:16px 0;color:#666">This invitation will expire in 7 days.</p>
-                    </div>
-                    <div style="width:100%;text-align:center;margin-top:2rem">
-                      <a href="${inviteLink}" style="color:#000000;text-decoration:underline;font-weight:500">Accept invitation</a>
-                    </div>
-                  </td></tr></tbody>
-                </table>
-              </td></tr></tbody>
-            </table>
-          </body>
-        </html>
-      `,
+        html: `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="color-scheme" content="light only" />
+<meta name="supported-color-schemes" content="light only" />
+<style>
+  :root { color-scheme: light only; }
+  [data-ogsc] .fw, .fw { color: #ffffff !important; }
+  u + .body .fw { color: #ffffff !important; }
+</style>
+</head>
+<body class="body" style="margin:0;padding:0;background-color:#ffffff;font-family:Arial,Helvetica,sans-serif;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#ffffff;">
+
+<!-- Blue Hero Header -->
+<tr>
+<td align="center" bgcolor="#3d83f6" style="background-color:#3d83f6;padding:36px 20px;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0">
+<tr>
+<td valign="middle" style="padding-right:10px;">
+<img src="https://app.kloudboard.com/logo-inverted.png" alt="k" width="32" height="32" style="display:block;border:0;outline:none;" />
+</td>
+<td valign="middle">
+<span class="fw" style="font-size:22px;font-weight:700;color:#ffffff !important;letter-spacing:-0.3px;text-decoration:none;">kloudboard</span>
+</td>
+</tr>
+</table>
+</td>
+</tr>
+
+<!-- Body Content -->
+<tr>
+<td align="center" bgcolor="#ffffff" style="background-color:#ffffff;padding:44px 40px 48px 40px;">
+<table role="presentation" width="520" cellpadding="0" cellspacing="0" border="0" style="max-width:520px;width:100%;">
+<tr>
+<td style="font-size:26px;font-weight:700;color:#1a1a1a;padding-bottom:12px;">You're invited to join ${projectName}</td>
+</tr>
+<tr>
+<td style="font-size:16px;line-height:24px;color:#555555;padding-bottom:8px;">${inviterEmail} has invited you to join as a <strong>${role}</strong>.</td>
+</tr>
+<tr>
+<td style="font-size:14px;line-height:22px;color:#999999;padding-bottom:36px;">This invitation will expire in 7 days.</td>
+</tr>
+<tr>
+<td align="center">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+<tr>
+<td align="center" bgcolor="#3d83f6" style="background-color:#3d83f6;border-radius:12px;">
+<!--[if mso]>
+<v:roundrect xmlns:v="urn:schemas-microsoft-com:vml" xmlns:w="urn:schemas-microsoft-com:office:word" href="${inviteLink}" style="height:56px;v-text-anchor:middle;width:100%;" arcsize="21%" fillcolor="#3d83f6" stroke="f">
+<w:anchorlock/>
+<center style="font-size:18px;font-weight:bold;color:#ffffff;">Accept Invitation &rarr;</center>
+</v:roundrect>
+<![endif]-->
+<!--[if !mso]><!-->
+<a href="${inviteLink}" target="_blank" class="fw" style="display:block;padding:18px 0;font-size:18px;font-weight:700;color:#ffffff !important;text-decoration:none;text-align:center;mso-hide:all;">
+<!--<![endif]-->
+<span class="fw" style="color:#ffffff !important;">Accept Invitation &rarr;</span>
+<!--[if !mso]><!-->
+</a>
+<!--<![endif]-->
+</td>
+</tr>
+</table>
+</td>
+</tr>
+</table>
+</td>
+</tr>
+
+<!-- Footer -->
+<tr>
+<td align="center" bgcolor="#ffffff" style="background-color:#ffffff;padding:20px 20px 40px 20px;border-top:1px solid #f0f0f0;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0">
+<tr>
+<td align="center" style="font-size:13px;color:#999999;">
+<a href="https://app.kloudboard.com" style="color:#999999;text-decoration:none;">Website</a>
+<span style="padding:0 6px;">&middot;</span>
+<a href="https://twitter.com/kloudboard" style="color:#999999;text-decoration:none;">Twitter</a>
+<span style="padding:0 6px;">&middot;</span>
+<a href="https://discord.gg/XZh4aYH4D7" style="color:#999999;text-decoration:none;">Discord</a>
+</td>
+</tr>
+<tr>
+<td align="center" style="font-size:12px;color:#bbbbbb;padding-top:8px;">
+&copy; 2026 kloudboard &middot; 124 City Road, London, EC1V 2NX, UK
+</td>
+</tr>
+</table>
+</td>
+</tr>
+
+</table>
+</body>
+</html>`,
       });
 
       if (error) {

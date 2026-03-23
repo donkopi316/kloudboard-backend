@@ -59,15 +59,15 @@ export class SocialAuthController {
   ) { }
 
   @Get('connections')
-  async getConnections(@Request() req: any) {
+  async getConnections(@Request() req: any, @Query('projectId') projectId?: string) {
     const userId = req.user?.userId;
     if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
-    const connections = await this.statsService.getConnections(userId);
+    const connections = await this.statsService.getConnections(userId, projectId);
     return connections;
   }
 
   @Get(':platform/auth')
-  async getAuthUrl(@Param('platform') platform: string, @Request() req: any) {
+  async getAuthUrl(@Param('platform') platform: string, @Request() req: any, @Query('projectId') projectId?: string) {
     const p = platform.toLowerCase();
     if (p === 'twitter') console.warn('[Twitter OAuth] GET /auth requested – building auth URL');
     if (!VALID_PLATFORMS.includes(p)) throw new HttpException('Invalid platform', HttpStatus.BAD_REQUEST);
@@ -123,6 +123,7 @@ export class SocialAuthController {
         timestamp: Date.now(),
         codeVerifier: pkce.verifier,
         redirectUri,
+        projectId: projectId || undefined,
       });
       console.warn('[Twitter OAuth] redirect_uri sent to X (must match X Developer Portal exactly):', redirectUri);
     } else {
@@ -132,6 +133,7 @@ export class SocialAuthController {
         timestamp: Date.now(),
         codeVerifier: pkce?.verifier,
         ...((p === 'google' || p === 'youtube') && { redirectUri }),
+        ...(projectId && { projectId }),
       };
       state = Buffer.from(JSON.stringify(statePayload)).toString('base64url');
     }

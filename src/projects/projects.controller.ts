@@ -351,7 +351,7 @@ export class ProjectsController {
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
-      if (message.includes('not have access') || message.includes('admin')) {
+      if (message.includes('not have access') || message.includes('owners and members')) {
         throw new HttpException(message, HttpStatus.FORBIDDEN);
       }
       if (message.includes('already')) {
@@ -382,7 +382,7 @@ export class ProjectsController {
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
-      if (message.includes('not have access') || message.includes('admin')) {
+      if (message.includes('not have access') || message.includes('owners and members')) {
         throw new HttpException(message, HttpStatus.FORBIDDEN);
       }
       if (message.includes('not found')) {
@@ -479,7 +479,7 @@ export class ProjectsController {
         throw error;
       }
       const message = error instanceof Error ? error.message : '';
-      if (message.includes('not have access') || message.includes('admin')) {
+      if (message.includes('not have access') || message.includes('owners and members')) {
         throw new HttpException(message, HttpStatus.FORBIDDEN);
       }
       if (message.includes('not found')) {

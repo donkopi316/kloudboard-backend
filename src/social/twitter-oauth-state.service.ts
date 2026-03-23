@@ -9,6 +9,7 @@ export interface TwitterStatePayload {
   timestamp: number;
   codeVerifier: string;
   redirectUri?: string;
+  projectId?: string;
 }
 
 @Injectable()

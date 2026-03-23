@@ -1,4 +1,4 @@
-import { IsEmail, IsOptional, IsString } from 'class-validator';
+import { IsEmail, IsIn, IsOptional, IsString } from 'class-validator';
 
 export class InviteTeamMemberDto {
   @IsEmail()
@@ -6,6 +6,7 @@ export class InviteTeamMemberDto {
 
 
   @IsString()
+  @IsIn(['member', 'guest'])
   user_type!: string;
 
 

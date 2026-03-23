@@ -1,0 +1,340 @@
+import {
+  Injectable,
+  HttpException,
+  HttpStatus,
+  Logger,
+} from '@nestjs/common';
+import { SupabaseService } from '../supabase/supabase.service';
+import { FirstPromoterService } from './firstpromoter.service';
+
+function generateSlug(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 40);
+  const suffix = Math.random().toString(36).slice(2, 8);
+  return `${base}-${suffix}`;
+}
+
+@Injectable()
+export class BoardTemplatesService {
+  private readonly logger = new Logger(BoardTemplatesService.name);
+
+  constructor(
+    private readonly supabase: SupabaseService,
+    private readonly firstPromoter: FirstPromoterService,
+  ) {}
+
+  async saveAsTemplate(params: {
+    projectId: string;
+    boardId: string;
+    userId: string;
+    includeCards?: boolean;
+    includeLabels?: boolean;
+  }) {
+    const service = this.supabase.getServiceClient();
+
+    const { data: board, error: boardError } = await service
+      .from('boards')
+      .select('*')
+      .eq('id', params.boardId)
+      .eq('project_id', params.projectId)
+      .maybeSingle();
+
+    this.logger.log(`Board lookup: boardId=${params.boardId}, projectId=${params.projectId}, found=${!!board}, error=${boardError?.message || 'none'}`);
+
+    if (boardError || !board) {
+      throw new HttpException('Board not found', HttpStatus.NOT_FOUND);
+    }
+
+    // Fetch columns (stages)
+    const { data: stages } = await service
+      .from('kanban_stages')
+      .select('id, name, color, order_index')
+      .eq('project_id', params.projectId)
+      .order('order_index', { ascending: true });
+
+    // Fetch labels if requested
+    let labels: any[] = [];
+    if (params.includeLabels !== false) {
+      const { data: labelRows } = await service
+        .from('project_labels')
+        .select('id, name, color')
+        .eq('project_id', params.projectId)
+        .order('name');
+      labels = labelRows || [];
+    }
+
+    // Fetch cards if requested
+    let cards: any[] = [];
+    if (params.includeCards) {
+      const { data: videoRows } = await service
+        .from('videos')
+        .select('id, title, description, status, order_index')
+        .eq('project_id', params.projectId)
+        .order('order_index', { ascending: true });
+      cards = videoRows || [];
+    }
+
+    const snapshot = {
+      columns: stages || [],
+      labels,
+      cards,
+    };
+
+    // Check if template already exists for this board (match by board_id or by name+project as fallback)
+    let existing: { id: string; slug: string; affiliate_code: string | null } | null = null;
+
+    const { data: byBoardId } = await service
+      .from('board_templates')
+      .select('id, slug, affiliate_code')
+      .eq('board_id', params.boardId)
+      .eq('created_by', params.userId)
+      .maybeSingle();
+
+    if (byBoardId) {
+      existing = byBoardId;
+    } else {
+      // Fallback: match by project + name (covers templates created with null board_id)
+      const { data: byName } = await service
+        .from('board_templates')
+        .select('id, slug, affiliate_code')
+        .eq('project_id', params.projectId)
+        .eq('name', board.name)
+        .eq('created_by', params.userId)
+        .maybeSingle();
+      existing = byName;
+    }
+
+    if (existing) {
+      // Update existing template
+      // Ensure affiliate code exists on update too
+      let affiliateCode = existing.affiliate_code;
+      if (!affiliateCode) {
+        affiliateCode = await this.ensureAffiliateCode(params.userId);
+      }
+
+      const { data: updated, error: updateError } = await service
+        .from('board_templates')
+        .update({
+          board_id: params.boardId,
+          name: board.name,
+          snapshot,
+          include_cards: params.includeCards || false,
+          include_labels: params.includeLabels !== false,
+          visibility: 'shared',
+          ...(affiliateCode && { affiliate_code: affiliateCode }),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', existing.id)
+        .select()
+        .single();
+
+      if (updateError) {
+        throw new HttpException(
+          updateError.message || 'Failed to update template',
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
+
+      return { template: updated };
+    }
+
+    // Create new template
+    const slug = generateSlug(board.name);
+    const affiliateCode = await this.ensureAffiliateCode(params.userId);
+
+    const { data: template, error: insertError } = await service
+      .from('board_templates')
+      .insert({
+        board_id: params.boardId,
+        project_id: params.projectId,
+        created_by: params.userId,
+        name: board.name,
+        slug,
+        visibility: 'shared',
+        include_cards: params.includeCards || false,
+        include_labels: params.includeLabels !== false,
+        affiliate_code: affiliateCode,
+        snapshot,
+      })
+      .select()
+      .single();
+
+    if (insertError) {
+      throw new HttpException(
+        insertError.message || 'Failed to create template',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    return { template };
+  }
+
+  async getUserTemplates(userId: string) {
+    const service = this.supabase.getServiceClient();
+
+    const { data: templates, error } = await service
+      .from('board_templates')
+      .select('*')
+      .eq('created_by', userId)
+      .order('created_at', { ascending: false });
+
+    if (error) return { templates: [] };
+    return { templates: templates || [] };
+  }
+
+  async getTemplateBySlug(slug: string) {
+    const service = this.supabase.getServiceClient();
+
+    const { data: template, error } = await service
+      .from('board_templates')
+      .select('*')
+      .eq('slug', slug)
+      .eq('visibility', 'shared')
+      .maybeSingle();
+
+    if (error || !template) {
+      throw new HttpException('Template not found', HttpStatus.NOT_FOUND);
+    }
+
+    return { template };
+  }
+
+  async useTemplate(slug: string, params: {
+    projectId: string;
+    userId: string;
+    boardName?: string;
+  }) {
+    const service = this.supabase.getServiceClient();
+
+    const { data: template, error: tplError } = await service
+      .from('board_templates')
+      .select('*')
+      .eq('slug', slug)
+      .eq('visibility', 'shared')
+      .maybeSingle();
+
+    if (tplError || !template) {
+      throw new HttpException('Template not found', HttpStatus.NOT_FOUND);
+    }
+
+    const snapshot = template.snapshot as {
+      columns?: any[];
+      labels?: any[];
+      cards?: any[];
+    };
+
+    // Create a new board from the template
+    const { data: maxOrder } = await service
+      .from('boards')
+      .select('order_index')
+      .eq('project_id', params.projectId)
+      .order('order_index', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    const orderIndex = (maxOrder?.order_index ?? -1) + 1;
+
+    const { data: board, error: boardError } = await service
+      .from('boards')
+      .insert({
+        project_id: params.projectId,
+        name: params.boardName?.trim() || template.name,
+        order_index: orderIndex,
+      })
+      .select()
+      .single();
+
+    if (boardError) {
+      throw new HttpException(
+        boardError.message || 'Failed to create board',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    // Create columns
+    if (snapshot.columns?.length) {
+      const stageInserts = snapshot.columns.map((col: any, idx: number) => ({
+        project_id: params.projectId,
+        name: col.name,
+        color: col.color || '#6366f1',
+        order_index: idx + 1,
+      }));
+      await service.from('kanban_stages').insert(stageInserts);
+    }
+
+    // Create labels
+    if (snapshot.labels?.length) {
+      const labelInserts = snapshot.labels.map((label: any) => ({
+        project_id: params.projectId,
+        name: label.name,
+        color: label.color || '#6b7280',
+      }));
+      await service.from('project_labels').insert(labelInserts);
+    }
+
+    // Increment use count
+    await service
+      .from('board_templates')
+      .update({ use_count: (template.use_count || 0) + 1 })
+      .eq('id', template.id);
+
+    return { board };
+  }
+
+  async trackReferral(params: { newUserEmail: string; newUserId: string; refCode: string }) {
+    const result = await this.firstPromoter.createLead({
+      email: params.newUserEmail,
+      refId: params.refCode,
+      uid: params.newUserId,
+    });
+
+    if (!result) {
+      this.logger.warn(`Failed to track referral for ${params.newUserEmail} with ref ${params.refCode}`);
+    }
+
+    return { tracked: !!result };
+  }
+
+  private async ensureAffiliateCode(userId: string): Promise<string | null> {
+    const service = this.supabase.getServiceClient();
+
+    // Check if user already has a FirstPromoter account
+    const { data: user } = await service
+      .from('users')
+      .select('email, full_name, firstpromoter_id')
+      .eq('id', userId)
+      .maybeSingle();
+
+    if (!user) return null;
+
+    if (user.firstpromoter_id) {
+      // Already has promoter account — get their ref code
+      const promoter = await this.firstPromoter.getPromoter(user.email);
+      return promoter?.default_ref_id || null;
+    }
+
+    // Create new promoter
+    const nameParts = (user.full_name || '').split(' ');
+    const promoter = await this.firstPromoter.createPromoter({
+      email: user.email,
+      firstName: nameParts[0] || '',
+      lastName: nameParts.slice(1).join(' ') || '',
+      custId: userId,
+    });
+
+    if (!promoter) return null;
+
+    // Store promoter ID
+    await service
+      .from('users')
+      .update({ firstpromoter_id: String(promoter.id) })
+      .eq('id', userId);
+
+    return promoter.default_ref_id;
+  }
+}
