@@ -5,6 +5,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { SupabaseService } from '../supabase/supabase.service';
 import { EmailService } from '../email/email.service';
 import { B2Service } from '../storage/b2.service';
@@ -126,9 +127,105 @@ export class ProjectsService {
       throw new Error(`Failed to fetch projects: ${error.message}`);
     }
 
-    return { projects: projects || [] };
+    const enriched = await this.attachProjectOwners(
+      supabase,
+      (projects || []) as Record<string, unknown>[],
+    );
+    return { projects: enriched };
   }
 
+  /**
+   * Adds `owner` (full_name, avatar_url, email) for each project from `users` and,
+   * when the profile row lacks a display name, from Supabase Auth user_metadata — same pattern as templates API.
+   */
+  private async attachProjectOwners(
+    supabase: SupabaseClient,
+    projects: Record<string, unknown>[],
+  ): Promise<Record<string, unknown>[]> {
+    type OwnerRow = {
+      full_name: string | null;
+      avatar_url: string | null;
+      email: string | null;
+    };
+
+    const ownerIds = [
+      ...new Set(
+        projects
+          .map((p) => p.user_id as string | undefined)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    ];
+
+    if (ownerIds.length === 0) {
+      return projects.map((p) => ({ ...p, owner: undefined }));
+    }
+
+    const { data: userRows } = await supabase
+      .from('users')
+      .select('id, email, full_name, avatar_url')
+      .in('id', ownerIds);
+
+    const ownerMap = new Map<string, OwnerRow>();
+    for (const row of userRows || []) {
+      const r = row as {
+        id: string;
+        email?: string | null;
+        full_name?: string | null;
+        avatar_url?: string | null;
+      };
+      ownerMap.set(r.id, {
+        full_name: r.full_name ?? null,
+        avatar_url: r.avatar_url ?? null,
+        email: r.email ?? null,
+      });
+    }
+
+    for (const id of ownerIds) {
+      if (!ownerMap.has(id)) {
+        ownerMap.set(id, { full_name: null, avatar_url: null, email: null });
+      }
+    }
+
+    const ownerIdsMissingDisplayName = ownerIds.filter(
+      (id) => !ownerMap.get(id)!.full_name?.trim(),
+    );
+
+    for (const id of ownerIdsMissingDisplayName) {
+      try {
+        const { data: authData } = await supabase.auth.admin.getUserById(id);
+        const user = authData?.user;
+        if (!user) continue;
+        const meta = user.user_metadata as
+          | { full_name?: string; avatar_url?: string }
+          | undefined;
+        const prev = ownerMap.get(id)!;
+        ownerMap.set(id, {
+          full_name:
+            meta?.full_name?.trim() || prev.full_name?.trim() || null,
+          avatar_url:
+            prev.avatar_url || (meta?.avatar_url as string | undefined) || null,
+          email: prev.email || user.email || null,
+        });
+      } catch {
+        // ignore per-user lookup failures
+      }
+    }
+
+    return projects.map((p) => {
+      const uid = p.user_id as string | undefined;
+      const owner = uid ? ownerMap.get(uid) : undefined;
+      return {
+        ...p,
+        owner: owner
+          ? {
+              full_name: owner.full_name || undefined,
+              avatar_url: owner.avatar_url || undefined,
+              email: owner.email || undefined,
+            }
+          : undefined,
+      };
+    });
+  }
 
   async getProject(projectId: string, userId: string, accessToken?: string) {
     const supabase = accessToken
@@ -756,7 +853,41 @@ export class ProjectsService {
       labels: labelsByVideo.get(v.id) || [],
     }));
 
-    return { videos: videosWithLabels };
+    const stageIds = [
+      ...new Set(
+        videosWithLabels
+          .map((v: any) => v.kanban_stage_id as string | null | undefined)
+          .filter((id: string | null | undefined): id is string => Boolean(id)),
+      ),
+    ];
+
+    const stageById = new Map<string, { id: string; name: string }>();
+    if (stageIds.length > 0) {
+      const { data: stageRows } = await service
+        .from('kanban_stages')
+        .select('id, name')
+        .in('id', stageIds);
+      for (const s of stageRows || []) {
+        stageById.set(String(s.id), {
+          id: String(s.id),
+          name: String(s.name),
+        });
+      }
+    }
+
+    const videosWithStage = videosWithLabels.map((v: any) => {
+      const statusName =
+        typeof v.status === 'string' && v.status.trim() ? v.status.trim() : '';
+      const fromStageId =
+        v.kanban_stage_id && stageById.get(String(v.kanban_stage_id))
+          ? stageById.get(String(v.kanban_stage_id))!
+          : undefined;
+      const stage =
+        fromStageId ?? (statusName ? { name: statusName } : undefined);
+      return { ...v, ...(stage ? { stage } : {}) };
+    });
+
+    return { videos: videosWithStage };
   }
 
   async createVideo(

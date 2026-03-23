@@ -121,7 +121,7 @@ export class EmailService {
 
     const greeting = recipientName ? `Hi ${recipientName},` : 'Hi,';
     const appUrl = this.config.get<string>('APP_URL') ?? this.config.get<string>('FRONTEND_URL') ?? 'http://localhost:3000';
-    const dashboardLink = `${appUrl.replace(/\/$/, '')}/dashboard/economy`;
+    const dashboardLink = `${appUrl.replace(/\/$/, '')}/economy`;
 
     let pdfBuffer: Buffer | null = null;
     try {

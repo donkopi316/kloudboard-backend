@@ -488,10 +488,10 @@ export class EconomyService {
           : Promise.resolve(new Map<string, any>()),
         allFreelancerUserIds.length > 0
           ? service
-              .from('users')
-              .select('id, full_name, email, avatar_url')
-              .in('id', allFreelancerUserIds)
-              .then(({ data }) => data ?? [])
+            .from('users')
+            .select('id, full_name, email, avatar_url')
+            .in('id', allFreelancerUserIds)
+            .then(({ data }) => data ?? [])
           : Promise.resolve([]),
       ]);
 
@@ -975,7 +975,7 @@ export class EconomyService {
       for (const lineId of directPaidLineIds) {
         const line = lines.find((l: { id: string }) => l.id === lineId);
         if (!line) continue;
-        this.notifyFreelancerOfPayout(line, projectName, projectId).catch(() => {});
+        this.notifyFreelancerOfPayout(line, projectName, projectId).catch(() => { });
       }
     }
 
@@ -1057,7 +1057,7 @@ export class EconomyService {
           type: 'payout_received',
           title: 'Payment received',
           message: `You received a payment of ${amountStr} from ${projectName}. Funds have been added to your wallet.`,
-          link: '/dashboard/economy',
+          link: '/economy',
           metadata: { payout_line_id: line.id, project_id: projectId },
         })
         .catch((err) =>
@@ -1192,7 +1192,7 @@ export class EconomyService {
             type: 'payment_sent',
             title: 'Payment completed',
             message: `Payment of ${amountStr} to ${name} has been completed.`,
-            link: '/dashboard/economy',
+            link: '/economy',
             metadata: { payout_line_id: line.id },
           })
           .catch((err) =>
@@ -1205,7 +1205,7 @@ export class EconomyService {
         { id: line.id, freelancer_user_id: line.freelancer_user_id, freelancer_name: line.freelancer_name, freelancer_email: line.freelancer_email, amount: line.amount ?? 0, currency: line.currency },
         projectName,
         line.project_id,
-      ).catch(() => {});
+      ).catch(() => { });
     }
 
     return { updated };
