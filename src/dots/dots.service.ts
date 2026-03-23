@@ -302,6 +302,68 @@ export class DotsService {
   }
 
   /**
+   * Send a payout directly to a Dots user. If the user has a payout method on file,
+   * funds are delivered immediately without a claim email. If the user does not have
+   * a Dots account or payout method, Dots falls back to sending a Payout Link.
+   * See https://docs.dots.dev/apireference/payouts/send-a-payout
+   */
+  async sendPayout(params: {
+    dotsUserId: string;
+    amountCents: number;
+    message?: string;
+  }): Promise<{ id: string; status: string }> {
+    if (!this.authHeader) {
+      throw new Error(
+        'Dots is not configured: set DOTS_CLIENT_ID and DOTS_API_KEY in .env',
+      );
+    }
+    if (!params.dotsUserId?.trim()) {
+      throw new Error('dotsUserId is required for sendPayout');
+    }
+    if (!params.amountCents || params.amountCents <= 0) {
+      throw new Error('amountCents must be a positive number');
+    }
+
+    const body: Record<string, unknown> = {
+      user_id: params.dotsUserId.trim(),
+      amount: params.amountCents,
+    };
+    if (params.message?.trim()) {
+      body.delivery = { message: params.message.trim() };
+    }
+
+    const url = `${this.baseUrl.replace(/\/$/, '')}/payouts/send-payout`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: this.authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+
+    if (!response.ok) {
+      const text = await response.text();
+      let message: string;
+      try {
+        const json = JSON.parse(text);
+        message = json.message ?? json.error ?? JSON.stringify(json);
+      } catch {
+        message = text || response.statusText;
+      }
+      throw new Error(
+        `Dots send payout failed (${response.status}): ${message}`,
+      );
+    }
+
+    const data = (await response.json()) as { id?: string; status?: string };
+    return {
+      id: data?.id ?? '',
+      status: data?.status ?? 'created',
+    };
+  }
+
+  /**
    * Create a Dots flow for recipient onboarding: onboard + compliance + manage-payouts.
    * If no Dots user exists, the onboard step creates one. Returns the URL to open (iframe or redirect).
    * See https://docs.dots.dev/apireference/flows/create-a-flow

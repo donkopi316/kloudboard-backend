@@ -9,10 +9,11 @@ import { SupabaseModule } from '../supabase/supabase.module';
 import { AuthModule } from '../auth/auth.module';
 import { DotsModule } from '../dots/dots.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { EmailModule } from '../email/email.module';
 import { StripeWebhookController } from '../stripe/stripe-webhook.controller';
 
 @Module({
-  imports: [ConfigModule, SupabaseModule, AuthModule, DotsModule, NotificationsModule],
+  imports: [ConfigModule, SupabaseModule, AuthModule, DotsModule, NotificationsModule, EmailModule],
   controllers: [EconomyController, EconomyDotsWebhookController, WalletController, StripeWebhookController],
   providers: [EconomyService, WalletService],
   exports: [EconomyService, WalletService],

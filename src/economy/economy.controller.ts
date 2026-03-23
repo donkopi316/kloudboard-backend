@@ -15,6 +15,7 @@ import {
 } from '@nestjs/common';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { EconomyService } from './economy.service';
+import { WalletService } from './wallet.service';
 import { extractAccessToken } from '../common/utils/request.util';
 
 @Controller('api/projects/:projectId/economy')
@@ -22,7 +23,10 @@ import { extractAccessToken } from '../common/utils/request.util';
 export class EconomyController {
   private readonly logger = new Logger(EconomyController.name);
 
-  constructor(private economyService: EconomyService) { }
+  constructor(
+    private economyService: EconomyService,
+    private walletService: WalletService,
+  ) { }
 
   @Get('income')
   async getIncome(@Param('projectId') projectId: string, @Request() req: any) {
@@ -174,33 +178,15 @@ export class EconomyController {
   ) {
     try {
       const accessToken = extractAccessToken(req);
-
-      // Debug logging for My Earnings issues
-      // eslint-disable-next-line no-console
-      console.log('[EconomyController:getPayoutLines] incoming', {
-        projectId,
-        requesterUserId: req?.user?.userId ?? null,
-        status,
-        freelancerUserId: freelancerUserId ?? null,
-        rawLimit: limit ?? null,
-      });
-
       const limitNum = limit ? parseInt(limit, 10) : 100;
-      const result = await this.economyService.getPayoutLines(
+      return await this.economyService.getPayoutLines(
         projectId,
         req.user.userId,
         accessToken,
         status,
         freelancerUserId,
-        limitNum
+        limitNum,
       );
-      // eslint-disable-next-line no-console
-      console.log('[EconomyController:getPayoutLines] result', {
-        projectId,
-        freelancerUserId: freelancerUserId ?? null,
-        total: result?.total ?? (Array.isArray((result as any)?.payout_lines) ? (result as any).payout_lines.length : null),
-      });
-      return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to fetch payout lines';
       const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
@@ -296,11 +282,32 @@ export class EconomyController {
     }
   }
 
+  @Post('payout-lines/mark-funding-pending')
+  async markPayoutFundingPending(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() body: { payout_line_ids: string[] },
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.economyService.markPayoutLinesFundingPending(
+        projectId,
+        req.user.userId,
+        body.payout_line_ids ?? [],
+        accessToken,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to update payout status';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
   @Post('payout-lines/payout')
   async executePayoutLines(
     @Param('projectId') projectId: string,
     @Request() req: any,
-    @Body() body: { payout_line_ids: string[]; payment_method?: 'wallet' | 'dots' },
+    @Body() body: { payout_line_ids: string[]; payment_method?: 'wallet' | 'dots' | 'card_direct' },
   ) {
     try {
       const accessToken = extractAccessToken(req);
@@ -314,6 +321,46 @@ export class EconomyController {
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to execute payouts';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Post('payout-lines/payout-with-card')
+  async executePayoutWithCard(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() body: { payout_line_ids: string[]; payment_intent_id: string },
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+
+      if (!body.payment_intent_id?.trim()) {
+        throw new HttpException('payment_intent_id is required', HttpStatus.BAD_REQUEST);
+      }
+
+      const verification = await this.walletService.verifyStripePaymentIntent(
+        req.user.userId,
+        body.payment_intent_id.trim(),
+      );
+
+      if (!verification.succeeded) {
+        throw new HttpException(
+          'Card payment not completed. Confirm the payment first.',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+
+      return await this.economyService.executePayoutLines(
+        projectId,
+        req.user.userId,
+        body.payout_line_ids,
+        accessToken,
+        'card_direct',
+        { skipFundsCollection: true },
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to execute card payout';
       const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
       throw new HttpException(message, status);
     }

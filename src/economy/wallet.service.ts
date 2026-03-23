@@ -4,7 +4,7 @@ import Stripe from 'stripe';
 import { SupabaseService } from '../supabase/supabase.service';
 import { DotsService } from '../dots/dots.service';
 
-export type DepositMethod = 'bank_transfer' | 'card';
+export type DepositMethod = 'bank_transfer' | 'card' | 'payout';
 
 export interface CreateDepositParams {
   amountCents: number;
@@ -172,7 +172,7 @@ export class WalletService {
       amount: amountCents,
       currency: 'usd',
       automatic_payment_methods: { enabled: true },
-      metadata: { wallet_deposit_user_id: userId },
+      metadata: { wallet_deposit_user_id: userId, suppress_receipt: 'true' },
     });
     const clientSecret = paymentIntent.client_secret;
     const paymentIntentId = paymentIntent.id;
@@ -224,6 +224,28 @@ export class WalletService {
     }
     this.logger.log(`Wallet card deposit created depositId=${(data as DepositRecord).id} paymentIntentId=${paymentIntentId}`);
     return data as DepositRecord;
+  }
+
+  /**
+   * Verify that a Stripe PaymentIntent has succeeded and belongs to the given user.
+   * Does NOT create a wallet deposit — used for card-direct payout where funds
+   * go straight to the freelancer without touching the owner's wallet.
+   */
+  async verifyStripePaymentIntent(
+    userId: string,
+    paymentIntentId: string,
+  ): Promise<{ succeeded: boolean; amountCents: number }> {
+    if (!this.stripe) {
+      throw new BadRequestException('Card payments are not configured.');
+    }
+    const paymentIntent = await this.stripe.paymentIntents.retrieve(paymentIntentId);
+    if (paymentIntent.metadata?.wallet_deposit_user_id !== userId) {
+      throw new BadRequestException('PaymentIntent does not belong to this user.');
+    }
+    return {
+      succeeded: paymentIntent.status === 'succeeded',
+      amountCents: paymentIntent.amount,
+    };
   }
 
   /**
