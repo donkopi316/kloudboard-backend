@@ -1,7 +1,9 @@
 import {
   Controller,
+  Get,
   Patch,
   Body,
+  Query,
   UseGuards,
   Request,
   HttpException,
@@ -9,6 +11,22 @@ import {
 } from '@nestjs/common';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SupabaseService } from '../supabase/supabase.service';
+
+function hasAvailabilityOnboarding(profileOnboarding: unknown): boolean {
+  if (!profileOnboarding || typeof profileOnboarding !== 'object') {
+    return false;
+  }
+  const po = profileOnboarding as Record<string, unknown>;
+  const tz = po.timezone;
+  if (typeof tz !== 'string' || !tz.trim()) {
+    return false;
+  }
+  const av = po.availability;
+  if (!av || typeof av !== 'object' || Array.isArray(av)) {
+    return false;
+  }
+  return Object.keys(av as Record<string, unknown>).length > 0;
+}
 
 /**
  * Profile onboarding (timezone, availability, role, team_size, use_case, payout).
@@ -18,6 +36,118 @@ import { SupabaseService } from '../supabase/supabase.service';
 @UseGuards(SupabaseAuthGuard)
 export class UsersController {
   constructor(private readonly supabaseService: SupabaseService) {}
+
+  @Get('onboarding-checklist')
+  async getOnboardingChecklist(
+    @Request() req: any,
+    @Query('projectId') projectId?: string,
+  ) {
+    const userId = req.user?.userId as string | undefined;
+    if (!userId) {
+      throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    }
+
+    const completed: string[] = ['account_created', 'profile_setup'];
+    const service = this.supabaseService.getServiceClient();
+    const trimmedProjectId = projectId?.trim() || '';
+
+    try {
+      const [profileResult, linkedResult] = await Promise.all([
+        service
+          .from('users')
+          .select(
+            'bank_details_completed_at, payout_method, payout_details, profile_onboarding',
+          )
+          .eq('id', userId)
+          .maybeSingle(),
+        service
+          .from('user_app_ach_linked')
+          .select('user_id')
+          .eq('user_id', userId)
+          .maybeSingle(),
+      ]);
+
+      const profile = profileResult.data;
+      const profileError = profileResult.error;
+
+      if (
+        !profileError &&
+        hasAvailabilityOnboarding(
+          (profile as { profile_onboarding?: unknown } | null)
+            ?.profile_onboarding,
+        )
+      ) {
+        completed.push('set_availability');
+      }
+
+      const hasBankCompleted =
+        !profileError && !!profile?.bank_details_completed_at;
+      const payoutDetails = (profile as any)?.payout_details;
+      const hasPayoutPreference =
+        !!(profile as any)?.payout_method ||
+        (profile &&
+          typeof payoutDetails === 'object' &&
+          Object.keys(payoutDetails ?? {}).length > 0);
+
+      const linkedRow = linkedResult.data;
+      const linkedError = linkedResult.error;
+
+      if (hasBankCompleted || hasPayoutPreference) {
+        completed.push('add_payout');
+      } else if (!linkedError && linkedRow) {
+        completed.push('add_payout');
+      }
+    } catch {
+      // keep user-level defaults
+    }
+
+    if (trimmedProjectId) {
+      try {
+        const [projectResult, membersResult, filesResult] = await Promise.all([
+          service
+            .from('projects')
+            .select('id')
+            .eq('id', trimmedProjectId)
+            .maybeSingle(),
+          service
+            .from('project_members')
+            .select('*', { count: 'exact', head: true })
+            .eq('project_id', trimmedProjectId),
+          service
+            .from('drive_files')
+            .select('*', { count: 'exact', head: true })
+            .eq('project_id', trimmedProjectId)
+            .eq('type', 'file')
+            .eq('trashed', false),
+        ]);
+
+        const project = projectResult.data;
+        const projectError = projectResult.error;
+
+        if (!projectError && project) {
+          completed.push('project_created');
+
+          const membersCount = membersResult.count;
+          const membersError = membersResult.error;
+
+          if (!membersError && membersCount != null && membersCount >= 2) {
+            completed.push('invite_member');
+          }
+
+          const filesCount = filesResult.count;
+          const filesError = filesResult.error;
+
+          if (!filesError && filesCount != null && filesCount >= 1) {
+            completed.push('upload_asset');
+          }
+        }
+      } catch {
+        // keep completed as-is
+      }
+    }
+
+    return { completed_items: completed };
+  }
 
   @Patch('profile-onboarding')
   async profileOnboarding(
