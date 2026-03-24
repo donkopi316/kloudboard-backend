@@ -21,6 +21,15 @@ export class SocialStatsService {
   /** Per-user lock so only one Twitter stats refresh runs at a time (avoids duplicate 403s from concurrent requests). */
   private readonly twitterRefreshLocks = new Map<string, Promise<void>>();
 
+  /**
+   * Normalize snapshots to a stable UTC day boundary so charts don't shift by timezone.
+   */
+  private getUtcDayStartIso(input: Date = new Date()): string {
+    return new Date(
+      Date.UTC(input.getUTCFullYear(), input.getUTCMonth(), input.getUTCDate()),
+    ).toISOString();
+  }
+
   constructor(
     private readonly config: ConfigService,
     private readonly supabase: SupabaseService,
@@ -109,7 +118,9 @@ export class SocialStatsService {
     };
     const items = channelsData.items;
 
-    const now = new Date().toISOString();
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    const periodStart = this.getUtcDayStartIso(nowDate);
     let subscribersCount = 0;
     let totalViews = 0;
     let totalVideos = 0;
@@ -151,7 +162,7 @@ export class SocialStatsService {
       likes_count: 0,
       comments_count: 0,
       shares_count: 0,
-      period_start: null,
+      period_start: periodStart,
       period_end: null,
       fetched_at: now,
     };
@@ -350,7 +361,9 @@ export class SocialStatsService {
       }
       if (meRes.status === 403) {
         this.logger.log('[refreshTwitterStats] X API 403 – stats not available for this app (e.g. Free tier). Saving zero stats; will skip API calls for 1h.');
-        const now = new Date().toISOString();
+        const nowDate = new Date();
+        const now = nowDate.toISOString();
+        const periodStart = this.getUtcDayStartIso(nowDate);
         const zeroRow = {
           connection_id: connection.id,
           subscribers_count: 0,
@@ -362,7 +375,7 @@ export class SocialStatsService {
           likes_count: 0,
           comments_count: 0,
           shares_count: 0,
-          period_start: null,
+          period_start: periodStart,
           period_end: null,
           fetched_at: now,
         };
@@ -401,7 +414,9 @@ export class SocialStatsService {
     // X does not provide revenue via API. Store our own estimate in estimated_revenue.
     const estimatedRevenue = this.estimateTwitterRevenue(followersCount, tweetCount);
 
-    const now = new Date().toISOString();
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    const periodStart = this.getUtcDayStartIso(nowDate);
     const row = {
       connection_id: connection.id,
       subscribers_count: followersCount,
@@ -413,7 +428,7 @@ export class SocialStatsService {
       likes_count: 0,
       comments_count: 0,
       shares_count: 0,
-      period_start: null,
+      period_start: periodStart,
       period_end: null,
       fetched_at: now,
     };
@@ -545,7 +560,9 @@ export class SocialStatsService {
       videoCount,
     );
 
-    const now = new Date().toISOString();
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    const periodStart = this.getUtcDayStartIso(nowDate);
     const row = {
       connection_id: connection.id,
       subscribers_count: followersCount,
@@ -557,7 +574,7 @@ export class SocialStatsService {
       likes_count: likesCount,
       comments_count: 0,
       shares_count: 0,
-      period_start: null,
+      period_start: periodStart,
       period_end: null,
       fetched_at: now,
     };
@@ -665,7 +682,9 @@ export class SocialStatsService {
       this.logger.warn('[refreshInstagramStats] Insights fetch failed (non-blocking):', (e as Error)?.message);
     }
 
-    const now = new Date().toISOString();
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    const periodStart = this.getUtcDayStartIso(nowDate);
     const row = {
       connection_id: connection.id,
       subscribers_count: followersCount,
@@ -677,7 +696,7 @@ export class SocialStatsService {
       likes_count: 0,
       comments_count: 0,
       shares_count: 0,
-      period_start: null,
+      period_start: periodStart,
       period_end: null,
       fetched_at: now,
     };
@@ -751,7 +770,9 @@ export class SocialStatsService {
           done++;
         } catch (e) {
           failed++;
-          const now = new Date().toISOString();
+          const nowDate = new Date();
+          const now = nowDate.toISOString();
+          const periodStart = this.getUtcDayStartIso(nowDate);
           const err = e as any;
           const errCode = err?.response?.error ?? 'refresh_failed';
           const errMsg = err?.response?.message ?? err?.message ?? 'Social stats refresh failed';
@@ -779,7 +800,7 @@ export class SocialStatsService {
               likes_count: latest?.likes_count ?? 0,
               comments_count: latest?.comments_count ?? 0,
               shares_count: latest?.shares_count ?? 0,
-              period_start: null,
+              period_start: periodStart,
               period_end: null,
               fetched_at: now,
             });
