@@ -29,6 +29,7 @@ type StatePayload = {
   timestamp?: number;
   redirectUri?: string;
   codeVerifier?: string;
+  projectId?: string;
 };
 
 @Controller('api/social')
@@ -183,11 +184,12 @@ export class SocialCallbackController {
           ...(tokenExpiresAt && { token_expires_at: tokenExpiresAt }),
           is_connected: true,
           updated_at: new Date().toISOString(),
+          ...(payload.projectId && { project_id: payload.projectId }),
         };
 
         const { error: upsertError } = await service
           .from('social_connections')
-          .upsert(row, { onConflict: 'user_id,platform' });
+          .upsert(row, { onConflict: 'user_id,platform,project_id' });
 
         if (upsertError) {
           const msg = upsertError.message || '';
@@ -383,11 +385,12 @@ export class SocialCallbackController {
         token_expires_at: tokenExpiresAt,
         is_connected: true,
         updated_at: new Date().toISOString(),
+        ...(payload.projectId && { project_id: payload.projectId }),
       };
 
       const { error: upsertError } = await service
         .from('social_connections')
-        .upsert(row, { onConflict: 'user_id,platform' });
+        .upsert(row, { onConflict: 'user_id,platform,project_id' });
 
       if (upsertError) {
         const msg = upsertError.message || '';
@@ -559,12 +562,13 @@ export class SocialCallbackController {
       ...(igJson.name && { platform_display_name: igJson.name }),
       ...(igJson.profile_picture_url && { platform_avatar_url: igJson.profile_picture_url }),
       ...(igJson.username && { channel_url: `https://www.instagram.com/${igJson.username}` }),
+      ...(payload.projectId && { project_id: payload.projectId }),
     };
 
     try {
       const { error: upsertError } = await service
         .from('social_connections')
-        .upsert(row, { onConflict: 'user_id,platform' });
+        .upsert(row, { onConflict: 'user_id,platform,project_id' });
 
       if (upsertError) {
         const msg = upsertError.message || '';
@@ -730,11 +734,12 @@ export class SocialCallbackController {
         is_connected: true,
         updated_at: new Date().toISOString(),
         ...(tokens.open_id && { platform_user_id: tokens.open_id }),
+        ...(payload.projectId && { project_id: payload.projectId }),
       };
 
       const { error: upsertError } = await service
         .from('social_connections')
-        .upsert(row, { onConflict: 'user_id,platform' });
+        .upsert(row, { onConflict: 'user_id,platform,project_id' });
 
       if (upsertError) {
         const msg = upsertError.message || '';

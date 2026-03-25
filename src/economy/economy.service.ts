@@ -214,11 +214,13 @@ export class EconomyService {
       });
     }
 
+    const today = new Date().toISOString().split('T')[0];
     const { data: expenses, error: expensesError } = await supabase
       .from('expenses')
       .select('*')
       .eq('project_id', projectId)
       .not('frequency', 'is', null)
+      .or(`recurring_cancelled_at.is.null,recurring_cancelled_at.gte.${today}`)
       .order('created_at', { ascending: false });
 
     if (!expensesError && expenses) {
@@ -231,6 +233,7 @@ export class EconomyService {
           type: 'recurring',
           category: expense.category || 'expense',
           next_payment_date: expense.next_payment_date || expense.recurring_start_date,
+          recurring_cancelled_at: expense.recurring_cancelled_at || null,
           created_at: expense.created_at,
         });
       });
@@ -267,9 +270,8 @@ export class EconomyService {
         .single();
 
       const isAdmin =
-        member?.role === 'admin' ||
-        member?.role === 'owner' ||
-        member?.role_tier === 'admin';
+        member?.role_tier === 'owner' ||
+        member?.role_tier === 'member';
 
       // Load payout method information for the current user so the frontend
       // can display the active payout method on the "My Earnings" view.
@@ -565,15 +567,26 @@ export class EconomyService {
     // Use service client so RLS does not block reading other project members or inserting payout_lines
     const service = this.supabaseService.getServiceClient();
 
-    const { data: member, error: memberError } = await service
-      .from('project_members')
-      .select('id')
-      .eq('project_id', projectId)
-      .eq('user_id', freelancer_user_id)
-      .maybeSingle();
+    // Check if user is project owner or a project member
+    const { data: project } = await service
+      .from('projects')
+      .select('user_id')
+      .eq('id', projectId)
+      .single();
 
-    if (memberError || !member) {
-      throw new BadRequestException('User is not a member of this project');
+    const isOwner = project?.user_id === freelancer_user_id;
+
+    if (!isOwner) {
+      const { data: member, error: memberError } = await service
+        .from('project_members')
+        .select('id')
+        .eq('project_id', projectId)
+        .eq('user_id', freelancer_user_id)
+        .maybeSingle();
+
+      if (memberError || !member) {
+        throw new BadRequestException('User is not a member of this project');
+      }
     }
 
     const { data: user, error: userError } = await service
@@ -1743,7 +1756,7 @@ export class EconomyService {
         perm => member[perm] === true || (permsObj && permsObj[perm] === true)
       );
       if (!hasPermission) {
-        const isAdmin = member.role === 'admin' || member.role === 'owner' || member.role_tier === 'admin';
+        const isAdmin = member.role_tier === 'owner' || member.role_tier === 'member';
         if (!isAdmin) {
           throw new ForbiddenException(`You do not have permission to access this resource`);
         }

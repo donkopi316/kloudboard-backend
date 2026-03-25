@@ -6,6 +6,7 @@ import {
   Delete,
   Body,
   Param,
+  Query,
   UseGuards,
   Request,
   HttpException,
@@ -48,117 +49,89 @@ export class BoardsController {
   }
 
   @Get('summary')
-  async getBoardSummaries(
+  async getBoardsSummary(
     @Param('projectId') projectId: string,
     @Request() req: any,
+    @Query('limit') limitParam?: string,
+    @Query('action') actionFilter?: string,
+    @Query('user_id') userFilter?: string,
+    @Query('board_id') boardFilter?: string,
   ) {
     const accessToken = extractAccessToken(req);
     await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const service = this.supabaseService.getServiceClient();
 
-    const [{ data: boards, error: boardsError }] = await Promise.all([
-      service
-        .from('boards')
-        .select('id, project_id, name, description, color, image_url, emoji, order_index, created_at, updated_at')
-        .eq('project_id', projectId)
-        .order('order_index', { ascending: true }),
+    const activityLimit = Math.min(parseInt(limitParam || '50', 10) || 50, 200);
+
+    // Parallel fetch: boards, videos, stages, project members, board members
+    const [boardsResult, videosResult, stagesResult, membersResult] = await Promise.all([
+      service.from('boards').select('id, name, color').eq('project_id', projectId).order('order_index', { ascending: true }),
+      service.from('videos').select('id, title, status, board_id, due_date, is_archived, completed_at, created_at, updated_at').eq('project_id', projectId),
+      service.from('kanban_stages').select('id, name, color, board_id, order_index').eq('project_id', projectId).order('order_index', { ascending: true }),
+      service.from('project_members').select('user_id, role, role_tier, created_at').eq('project_id', projectId),
     ]);
 
-    if (boardsError || !boards || boards.length === 0) {
-      return {
-        boards: boards || [],
-        stats: [],
-        recentActivity: [],
-        boardMembers: [],
-        unassignedCount: 0,
-      };
+    const boards = boardsResult.data || [];
+    const allVideos = videosResult.data || [];
+    const allStages = stagesResult.data || [];
+    const members = membersResult.data || [];
+
+    if (boards.length === 0) {
+      return { boards: [], stats: [], recentActivity: [], teamActivity: [], boardMembers: [], unassignedCount: 0 };
     }
 
     const boardIds = boards.map((b: any) => b.id);
 
-    const [
-      { data: videos, error: videosError },
-      { data: stages, error: stagesError },
-      { data: boardMembers, error: membersError },
-    ] = await Promise.all([
-      service
-        .from('videos')
-        .select('id, project_id, board_id, title, status, due_date, is_archived, completed_at, created_at, updated_at')
-        .eq('project_id', projectId),
-      service
-        .from('kanban_stages')
-        .select('id, project_id, board_id, name, color, order_index')
-        .eq('project_id', projectId),
-      service
-        .from('board_members')
-        .select('board_id, user_id')
-        .in('board_id', boardIds),
-    ]);
+    // Fetch board members separately (may not exist yet)
+    let allBoardMembers: any[] = [];
+    try {
+      const { data: bm } = await service.from('board_members').select('board_id, user_id').in('board_id', boardIds);
+      allBoardMembers = bm || [];
+    } catch { /* table may not exist */ }
 
-    if (videosError) {
-      // eslint-disable-next-line no-console
-      console.error('[BoardsController] Failed to load videos for summaries', {
-        projectId,
-        error: videosError,
-      });
-    }
-    if (stagesError) {
-      // eslint-disable-next-line no-console
-      console.error('[BoardsController] Failed to load stages for summaries', {
-        projectId,
-        error: stagesError,
-      });
-    }
-    if (membersError) {
-      // eslint-disable-next-line no-console
-      console.error('[BoardsController] Failed to load board_members for summaries', {
-        projectId,
-        error: membersError,
-      });
-    }
+    // Get project owner
+    const { data: project } = await service.from('projects').select('user_id').eq('id', projectId).single();
+    const ownerUserId = project?.user_id;
 
-    const allVideos = (videos || []) as any[];
-    const allStages = (stages || []) as any[];
-    const allBoardMembers = (boardMembers || []) as any[];
+    // Map video IDs for activity lookup
+    const videoIds = allVideos.map((v: any) => v.id);
+    const videoById = new Map(allVideos.map((v: any) => [v.id, v]));
 
-    const videosByBoard = new Map<string, any[]>();
-    let unassignedCount = 0;
-    for (const v of allVideos) {
-      if (!v.board_id) {
-        unassignedCount++;
-        continue;
-      }
-      if (!videosByBoard.has(v.board_id)) {
-        videosByBoard.set(v.board_id, []);
-      }
-      videosByBoard.get(v.board_id)!.push(v);
-    }
-
+    // Build stage lookups
+    const stageNameById = new Map(allStages.map((s: any) => [s.id, s.name]));
     const stagesByBoard = new Map<string, any[]>();
     for (const s of allStages) {
       const bid = s.board_id || '';
-      if (!stagesByBoard.has(bid)) {
-        stagesByBoard.set(bid, []);
-      }
+      if (!stagesByBoard.has(bid)) stagesByBoard.set(bid, []);
       stagesByBoard.get(bid)!.push(s);
+    }
+
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+
+    // ── Board stats (with stageBreakdown from remote, completed_at/is_archived awareness) ──
+    const videosByBoard = new Map<string, any[]>();
+    let unassignedCount = 0;
+    for (const v of allVideos) {
+      if (!v.board_id) { unassignedCount++; continue; }
+      if (!videosByBoard.has(v.board_id)) videosByBoard.set(v.board_id, []);
+      videosByBoard.get(v.board_id)!.push(v);
     }
 
     const stats = boards.map((board: any) => {
       const boardVideos = videosByBoard.get(board.id) || [];
       const total = boardVideos.length;
-      const completedCount = boardVideos.filter((v) =>
-        v.is_archived ||
-        v.completed_at ||
+      const completedCount = boardVideos.filter((v: any) =>
+        v.is_archived || v.completed_at ||
         (typeof v.status === 'string' && v.status.toLowerCase() === 'completed'),
       ).length;
       const activeCount = total - completedCount;
-      const overdueCount = boardVideos.filter((v) =>
-        v.due_date &&
-        new Date(v.due_date) < new Date() &&
-        !(v.is_archived || v.completed_at),
+      const overdueCount = boardVideos.filter((v: any) =>
+        v.due_date && new Date(v.due_date) < now && !(v.is_archived || v.completed_at),
       ).length;
       const completionPercent = total > 0 ? Math.round((completedCount / total) * 100) : 0;
 
+      // Stage breakdown
       const boardStages = stagesByBoard.get(board.id) || stagesByBoard.get('') || [];
       const stageCounts = new Map<string, number>();
       for (const v of boardVideos) {
@@ -168,16 +141,11 @@ export class BoardsController {
       }
       const stageBreakdown = boardStages
         .filter((s: any) => stageCounts.has(s.name))
-        .map((s: any) => ({
-          name: s.name,
-          color: s.color,
-          count: stageCounts.get(s.name) || 0,
-        }));
+        .map((s: any) => ({ name: s.name, color: s.color, count: stageCounts.get(s.name) || 0 }));
 
       let lastActivity: string | null = null;
       for (const v of boardVideos) {
-        const dates = [v.updated_at, v.completed_at].filter(Boolean) as string[];
-        for (const d of dates) {
+        for (const d of [v.updated_at, v.completed_at].filter(Boolean) as string[]) {
           if (!lastActivity || d > lastActivity) lastActivity = d;
         }
       }
@@ -196,42 +164,139 @@ export class BoardsController {
       };
     });
 
-    const boardMap = new Map(boards.map((b: any) => [b.id, b]));
-    const events: any[] = [];
-    for (const v of allVideos) {
-      const b = v.board_id ? boardMap.get(v.board_id) : undefined;
-      if (!b) continue;
-      const boardName = b.name;
-      const boardColor = b.color || '#9ca3af';
-      events.push({
-        id: `${v.id}-created`,
-        title: v.title,
-        type: 'created',
-        date: v.created_at,
-        boardName,
-        boardColor,
-      });
-      if (v.completed_at) {
-        events.push({
-          id: `${v.id}-completed`,
-          title: v.title,
-          type: 'completed',
-          date: v.completed_at,
-          boardName,
-          boardColor,
-        });
-      }
-    }
-    events.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-    const recentActivity = events.slice(0, 20);
+    // ── Recent activity from video_activity table ──
+    let recentActivity: any[] = [];
+    if (videoIds.length > 0) {
+      let activityQuery = service
+        .from('video_activity')
+        .select('id, video_id, user_id, action_type, entity_type, details, created_at')
+        .in('video_id', videoIds)
+        .order('created_at', { ascending: false })
+        .limit(activityLimit);
 
-    return {
-      boards: boards || [],
-      stats,
-      recentActivity,
-      boardMembers: allBoardMembers,
-      unassignedCount,
-    };
+      if (actionFilter) activityQuery = activityQuery.eq('action_type', actionFilter);
+      if (userFilter) activityQuery = activityQuery.eq('user_id', userFilter);
+
+      const { data: activityRows } = await activityQuery;
+      const rawActivity = activityRows || [];
+
+      const activityUserIds = [...new Set(rawActivity.map((a: any) => a.user_id).filter(Boolean))];
+      let userMap = new Map<string, any>();
+      if (activityUserIds.length > 0) {
+        const { data: users } = await service.from('users').select('id, email, full_name, avatar_url').in('id', activityUserIds);
+        userMap = new Map((users || []).map((u: any) => [u.id, u]));
+      }
+
+      recentActivity = rawActivity
+        .filter((a: any) => {
+          if (!boardFilter) return true;
+          const video = videoById.get(a.video_id);
+          return video?.board_id === boardFilter;
+        })
+        .map((a: any) => {
+          const video = videoById.get(a.video_id);
+          const board = video ? boards.find((b: any) => b.id === video.board_id) : null;
+          const user = userMap.get(a.user_id);
+          const details = a.details || {};
+          return {
+            id: a.id,
+            action: a.action_type,
+            title: video?.title || 'Unknown card',
+            videoId: a.video_id,
+            user: user ? { id: user.id, name: user.full_name || user.email, avatar_url: user.avatar_url } : null,
+            details: this.formatActivityDetails(a.action_type, details, stageNameById),
+            metadata: details,
+            boardName: board?.name || 'Unassigned',
+            boardColor: board?.color || '#9ca3af',
+            boardId: video?.board_id || null,
+            date: a.created_at,
+          };
+        });
+    }
+
+    // ── Team activity ──
+    const allTeamUserIds = [...new Set([...(ownerUserId ? [ownerUserId] : []), ...members.map((m: any) => m.user_id)])];
+
+    let teamActivity: any[] = [];
+    if (allTeamUserIds.length > 0) {
+      const { data: teamUsers } = await service.from('users').select('id, email, full_name, avatar_url').in('id', allTeamUserIds);
+
+      let todayActionCounts = new Map<string, number>();
+      let todayCompletedCounts = new Map<string, number>();
+      let lastActivityByUser = new Map<string, string>();
+
+      if (videoIds.length > 0) {
+        const { data: todayActivity } = await service
+          .from('video_activity')
+          .select('user_id, action_type, created_at')
+          .in('video_id', videoIds)
+          .gte('created_at', todayStart)
+          .in('user_id', allTeamUserIds);
+
+        for (const row of todayActivity || []) {
+          todayActionCounts.set(row.user_id, (todayActionCounts.get(row.user_id) || 0) + 1);
+          if (row.action_type === 'update_status') {
+            todayCompletedCounts.set(row.user_id, (todayCompletedCounts.get(row.user_id) || 0) + 1);
+          }
+        }
+
+        const { data: lastActions } = await service
+          .from('video_activity')
+          .select('user_id, created_at')
+          .in('video_id', videoIds)
+          .in('user_id', allTeamUserIds)
+          .order('created_at', { ascending: false })
+          .limit(allTeamUserIds.length * 2);
+
+        for (const row of lastActions || []) {
+          if (!lastActivityByUser.has(row.user_id)) lastActivityByUser.set(row.user_id, row.created_at);
+        }
+      }
+
+      teamActivity = (teamUsers || []).map((u: any) => {
+        const member = members.find((m: any) => m.user_id === u.id);
+        const isOwner = u.id === ownerUserId;
+        return {
+          userId: u.id,
+          name: u.full_name || u.email,
+          avatar_url: u.avatar_url,
+          role: isOwner ? 'Owner' : (member?.role || 'Member'),
+          roleTier: isOwner ? 'owner' : (member?.role_tier || 'member'),
+          lastActiveAt: lastActivityByUser.get(u.id) || null,
+          actionsToday: todayActionCounts.get(u.id) || 0,
+          cardMovesToday: todayCompletedCounts.get(u.id) || 0,
+        };
+      }).sort((a: any, b: any) => b.actionsToday - a.actionsToday);
+    }
+
+    return { boards, stats, recentActivity, teamActivity, boardMembers: allBoardMembers, unassignedCount };
+  }
+
+  private formatActivityDetails(
+    actionType: string,
+    details: Record<string, any>,
+    stageNameById: Map<string, string>,
+  ): string {
+    switch (actionType) {
+      case 'update_status': {
+        const from = stageNameById.get(details.from) || details.from || '?';
+        const to = stageNameById.get(details.to) || details.to || '?';
+        return `moved card from ${from} to ${to}`;
+      }
+      case 'update_description': return 'updated description';
+      case 'update_due_date': return 'changed due date';
+      case 'add_member': return `added ${details.name || 'a member'}`;
+      case 'remove_member': return `removed ${details.name || 'a member'}`;
+      case 'add_checklist_item': return `added checklist item "${details.title || ''}"`;
+      case 'complete_checklist_item': return `completed "${details.title || ''}"`;
+      case 'incomplete_checklist_item': return `unchecked "${details.title || ''}"`;
+      case 'delete_checklist_item': return `deleted checklist item "${details.title || ''}"`;
+      case 'add_comment': return 'added a comment';
+      case 'add_attachment': return `attached ${details.file_name || 'a file'}`;
+      case 'add_label': return `added label "${details.label_name || ''}"`;
+      case 'remove_label': return `removed label "${details.label_name || ''}"`;
+      default: return actionType.replace(/_/g, ' ');
+    }
   }
 
   @Post()
@@ -412,7 +477,7 @@ export class BoardsController {
     if (boardError || !board) {
       throw new HttpException('Board not found', HttpStatus.NOT_FOUND);
     }
-    return this.projectsService.getVideos(projectId, req.user.userId, accessToken);
+    return this.projectsService.getVideos(projectId, req.user.userId, accessToken, boardId);
   }
 
   @Patch(':boardId')

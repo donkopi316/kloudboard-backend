@@ -28,6 +28,8 @@ import { SocialModule } from "./social/social.module";
 import { ScriptModule } from "./script/script.module";
 import { ParseTransactionModule } from "./parse-transaction/parse-transaction.module";
 import { UsersModule } from "./users/users.module";
+import { BoardTemplatesModule } from "./board-templates/board-templates.module";
+import { ImportModule } from "./import/import.module";
 
 @Module({
   imports: [
@@ -66,6 +68,8 @@ import { UsersModule } from "./users/users.module";
     ScriptModule,
     ParseTransactionModule,
     UsersModule,
+    BoardTemplatesModule,
+    ImportModule,
   ],
   controllers: [TestController],
 })

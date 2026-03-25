@@ -16,7 +16,7 @@ import { InviteTeamMemberDto } from './dto/invite-team-member.dto';
 import { randomUUID } from 'crypto';
 import { response } from 'express';
 
-/** Economy permission keys; freelancer/guest must not have these set to true. */
+/** Economy permission keys; guest must not have these set to true. */
 const ECONOMY_PERMISSION_KEYS = [
   'page_economy',
   'economy_view_overview',
@@ -42,7 +42,7 @@ function sanitizeEconomyPermissionsForTier(
   permissions: Record<string, unknown>,
   roleTier: string,
 ): Record<string, unknown> {
-  if (roleTier !== 'freelancer' && roleTier !== 'guest') {
+  if (roleTier !== 'guest') {
     return permissions;
   }
   const out = { ...permissions };
@@ -280,7 +280,7 @@ export class ProjectsService {
     if (!isProjectOwner) {
       const { data: member, error: memberError } = await supabase
         .from('project_members')
-        .select('role')
+        .select('role, role_tier')
         .eq('project_id', projectId)
         .eq('user_id', userId)
         .single();
@@ -289,9 +289,10 @@ export class ProjectsService {
         throw new ForbiddenException('You do not have access to this project');
       }
 
-      if (member.role !== 'admin' && member.role !== 'owner') {
+      const memberTier = (member.role_tier || '').toString().toLowerCase();
+      if (memberTier !== 'owner' && memberTier !== 'member') {
         throw new ForbiddenException(
-          'Only project admins can update project details',
+          'Only project owners and members can update project details',
         );
       }
     }
@@ -325,7 +326,7 @@ export class ProjectsService {
 
     const { data: member, error: memberError } = await supabase
       .from('project_team_members')
-      .select('role')
+      .select('role, role_tier')
       .eq('project_id', projectId)
       .eq('user_id', userId)
       .single();
@@ -334,9 +335,10 @@ export class ProjectsService {
       throw new ForbiddenException('You do not have access to this project');
     }
 
-    if (member.role !== 'admin' && member.role !== 'owner') {
+    const addMemberTier = (member.role_tier || '').toString().toLowerCase();
+    if (addMemberTier !== 'owner' && addMemberTier !== 'member') {
       throw new ForbiddenException(
-        'Only project admins can add team members',
+        'Only project owners and members can add team members',
       );
     }
 
@@ -405,12 +407,11 @@ export class ProjectsService {
         throw new ForbiddenException('You do not have access to this project');
       }
 
-      const role = (member.role || '').toString().toLowerCase();
       const roleTier = (member.role_tier || '').toString().toLowerCase();
-      const canInvite = role === 'admin' || role === 'owner' || roleTier === 'admin';
+      const canInvite = roleTier === 'owner' || roleTier === 'member';
       if (!canInvite) {
         throw new ForbiddenException(
-          'Only project admins can invite team members',
+          'Only project owners and members can invite team members',
         );
       }
     }
@@ -433,11 +434,10 @@ export class ProjectsService {
     const token = randomUUID();
 
     const roleMapping: Record<string, { role: string; role_tier: string }> = {
-      admin: { role: 'Team Member', role_tier: 'admin' },
-      freelancer: { role: 'Freelancer', role_tier: 'freelancer' },
+      member: { role: 'Member', role_tier: 'member' },
       guest: { role: 'Guest', role_tier: 'guest' },
     };
-    const roleInfo = roleMapping[inviteTeamMemberDto.user_type] || roleMapping.freelancer;
+    const roleInfo = roleMapping[inviteTeamMemberDto.user_type] || roleMapping.member;
 
     const insertPayload: Record<string, any> = {
       project_id: projectId,
@@ -517,7 +517,7 @@ export class ProjectsService {
     if (!isOwner) {
       const { data: member, error: memberError } = await supabase
         .from('project_members')
-        .select('role')
+        .select('role, role_tier')
         .eq('project_id', projectId)
         .eq('user_id', userId)
         .single();
@@ -526,10 +526,10 @@ export class ProjectsService {
         throw new ForbiddenException('You do not have access to this project');
       }
 
-      const role = (member.role || '').toString().toLowerCase();
-      if (role !== 'admin' && role !== 'owner') {
+      const cancelTier = (member.role_tier || '').toString().toLowerCase();
+      if (cancelTier !== 'owner' && cancelTier !== 'member') {
         throw new ForbiddenException(
-          'Only project admins can cancel invitations',
+          'Only project owners and members can cancel invitations',
         );
       }
     }
@@ -572,7 +572,7 @@ export class ProjectsService {
 
     const { data: admin, error: adminError } = await supabase
       .from('project_members')
-      .select('role')
+      .select('role, role_tier')
       .eq('project_id', projectId)
       .eq('user_id', userId)
       .single();
@@ -581,9 +581,10 @@ export class ProjectsService {
       throw new ForbiddenException('You do not have access to this project');
     }
 
-    if (admin.role !== 'admin' && admin.role !== 'owner') {
+    const updateRoleTier = (admin.role_tier || '').toString().toLowerCase();
+    if (updateRoleTier !== 'owner' && updateRoleTier !== 'member') {
       throw new ForbiddenException(
-        'Only project admins can update member roles',
+        'Only project owners and members can update member roles',
       );
     }
 
@@ -637,12 +638,11 @@ export class ProjectsService {
         throw new ForbiddenException('You do not have access to this project');
       }
 
-      const role = (admin.role || '').toString().toLowerCase();
-      const roleTierAdmin = (admin.role_tier || '').toString().toLowerCase() === 'admin';
-      const canUpdate = role === 'admin' || role === 'owner' || roleTierAdmin;
+      const adminRoleTier = (admin.role_tier || '').toString().toLowerCase();
+      const canUpdate = adminRoleTier === 'owner' || adminRoleTier === 'member';
       if (!canUpdate) {
         throw new ForbiddenException(
-          'Only project admins can update member roles',
+          'Only project owners and members can update member roles',
         );
       }
     }
@@ -677,13 +677,12 @@ export class ProjectsService {
     }
 
     const roleMapping: Record<string, string> = {
-      admin: 'Team Member',
-      freelancer: 'Freelancer',
+      member: 'Member',
       guest: 'Guest',
     };
     const tier = (body.role_tier || '').toString().toLowerCase();
-    const roleTier = ['admin', 'freelancer', 'guest'].includes(tier) ? tier : 'freelancer';
-    const role = roleMapping[roleTier] ?? roleMapping.freelancer;
+    const roleTier = ['member', 'guest'].includes(tier) ? tier : 'member';
+    const role = roleMapping[roleTier] ?? roleMapping.member;
 
     let permissionsToSave: Record<string, unknown> | undefined = body.permissions;
     if (permissionsToSave != null && typeof permissionsToSave === 'object') {
@@ -1150,7 +1149,7 @@ export class ProjectsService {
             full_name: user?.full_name ?? null,
             avatar_url: user?.avatar_url ?? null,
             is_owner: isProjectOwner || !!member.is_owner,
-            role_tier: isProjectOwner ? 'owner' : (member.role_tier ?? 'freelancer'),
+            role_tier: isProjectOwner ? 'owner' : (member.role_tier ?? 'member'),
           };
         });
 
@@ -1357,7 +1356,7 @@ export class ProjectsService {
 
       const { data: admin, error: adminError } = await supabase
         .from('project_members')
-        .select('role')
+        .select('role, role_tier')
         .eq('project_id', projectId)
         .eq('user_id', userId)
         .single();
@@ -1366,9 +1365,9 @@ export class ProjectsService {
         throw new ForbiddenException('You do not have access to this project');
       }
 
-      const role = (admin.role || '').toString().toLowerCase();
-      if (role !== 'admin' && role !== 'owner') {
-        throw new ForbiddenException('Only project admins can remove team members');
+      const removeTier = (admin.role_tier || '').toString().toLowerCase();
+      if (removeTier !== 'owner' && removeTier !== 'member') {
+        throw new ForbiddenException('Only project owners and members can remove team members');
       }
     }
 
@@ -1418,9 +1417,8 @@ export class ProjectsService {
 
       const roles = [
         { id: 'owner', name: 'Owner', description: 'Full project access' },
-        { id: 'admin', name: 'Admin', description: 'Manage team and settings' },
         { id: 'member', name: 'Member', description: 'Standard project access' },
-        { id: 'viewer', name: 'Viewer', description: 'Read-only access' },
+        { id: 'guest', name: 'Guest', description: 'Limited access' },
       ];
 
       return { roles };
@@ -1431,9 +1429,8 @@ export class ProjectsService {
       return {
         roles: [
           { id: 'owner', name: 'Owner', description: 'Full project access' },
-          { id: 'admin', name: 'Admin', description: 'Manage team and settings' },
           { id: 'member', name: 'Member', description: 'Standard project access' },
-          { id: 'viewer', name: 'Viewer', description: 'Read-only access' },
+          { id: 'guest', name: 'Guest', description: 'Limited access' },
         ]
       };
     }
@@ -1448,7 +1445,7 @@ export class ProjectsService {
     await this.ensureProjectAccess(projectId, userId, accessToken);
     const role = (body.role || '').trim();
     if (!role) throw new BadRequestException('Role name is required');
-    const reserved = ['owner', 'guest', 'admin', 'freelancer', 'manager'];
+    const reserved = ['owner', 'member', 'guest'];
     if (reserved.includes(role.toLowerCase())) {
       throw new BadRequestException(`Cannot use '${role}' as a role name. Create custom roles instead.`);
     }
@@ -1458,7 +1455,7 @@ export class ProjectsService {
       throw new ForbiddenException('Only project owners can create roles');
     }
     const roleTier = (body.role_tier || 'member').toString().toLowerCase();
-    const finalRoleTier = ['admin', 'member', 'guest', 'freelancer'].includes(roleTier) ? roleTier : 'member';
+    const finalRoleTier = ['member', 'guest'].includes(roleTier) ? roleTier : 'member';
     const permissions = body.permissions || {};
     const { data: newRole, error } = await service
       .from('project_permissions')

@@ -139,18 +139,24 @@ export class SocialStatsService {
       this.logger.warn('[refreshYouTubeStats] No YouTube channel found - inserting zero stats');
     }
 
+    // Fetch and store daily analytics (views, subs gained, revenue per day)
     let estimatedRevenue = 0;
     let adRevenue = 0;
     let revenueError: string | null = null;
     if (channelId && accessToken) {
-      const revenueResult = await this.fetchYouTubeRevenue(accessToken, channelId);
-      estimatedRevenue = revenueResult.estimatedRevenue;
-      adRevenue = revenueResult.adRevenue;
-      if (revenueResult.apiError) {
-        revenueError = revenueResult.apiError;
+      const analyticsResult = await this.fetchAndStoreDailyYouTubeAnalytics(
+        accessToken,
+        channelId,
+        connection.id,
+      );
+      estimatedRevenue = analyticsResult.estimatedRevenue;
+      adRevenue = analyticsResult.adRevenue;
+      if (analyticsResult.apiError) {
+        revenueError = analyticsResult.apiError;
       }
     }
 
+    // Also store a cumulative snapshot (lifetime totals) without period_start
     const row = {
       connection_id: connection.id,
       subscribers_count: subscribersCount,
@@ -206,14 +212,16 @@ export class SocialStatsService {
   }
 
   /**
-   * Fetches estimated revenue and ad revenue from YouTube Analytics API.
-   * Returns { estimatedRevenue, adRevenue } (zeros if not monetized or no data).
-   * Sets apiError when the API returns an error (e.g. 403 scope, 401 token) so we can surface it to the user.
+   * Fetches daily YouTube Analytics data (views, subscribers gained, revenue, watch time)
+   * and stores each day as a separate row in social_channel_stats with period_start set.
+   * Returns totals for the cumulative snapshot row.
    */
-  private async fetchYouTubeRevenue(
+  private async fetchAndStoreDailyYouTubeAnalytics(
     accessToken: string,
     channelId: string,
-  ): Promise<{ estimatedRevenue: number; adRevenue: number; apiError?: string }> {
+    connectionId: string,
+  ): Promise<{ estimatedRevenue: number; adRevenue: number; dailyViews: number; dailySubscribersGained: number; apiError?: string }> {
+    const supabase = this.supabase.getServiceClient();
     const endDate = new Date();
     const startDate = new Date();
     startDate.setFullYear(startDate.getFullYear() - 1);
@@ -224,7 +232,9 @@ export class SocialStatsService {
     url.searchParams.set('ids', `channel==${channelId}`);
     url.searchParams.set('startDate', startStr);
     url.searchParams.set('endDate', endStr);
-    url.searchParams.set('metrics', 'estimatedRevenue,estimatedAdRevenue');
+    url.searchParams.set('dimensions', 'day');
+    url.searchParams.set('metrics', 'views,subscribersGained,subscribersLost,estimatedRevenue,estimatedAdRevenue,estimatedMinutesWatched');
+    url.searchParams.set('sort', 'day');
 
     const res = await fetch(url.toString(), {
       headers: { Authorization: `Bearer ${accessToken}` },
@@ -232,15 +242,13 @@ export class SocialStatsService {
 
     if (!res.ok) {
       const errText = await res.text();
-      this.logger.warn(
-        `[fetchYouTubeRevenue] Analytics API error: ${res.status} ${errText}`,
-      );
+      this.logger.warn(`[fetchDailyYouTubeAnalytics] Analytics API error: ${res.status} ${errText}`);
       const msg = res.status === 403
         ? 'YouTube revenue unavailable. Reconnect your account to grant Analytics access.'
         : res.status === 401
           ? 'YouTube token expired. Reconnect your account.'
           : `YouTube Analytics error (${res.status}). Revenue may show $0.`;
-      return { estimatedRevenue: 0, adRevenue: 0, apiError: msg };
+      return { estimatedRevenue: 0, adRevenue: 0, dailyViews: 0, dailySubscribersGained: 0, apiError: msg };
     }
 
     const data = (await res.json()) as {
@@ -249,25 +257,83 @@ export class SocialStatsService {
     };
     const rows = data?.rows;
     if (!rows || rows.length === 0) {
-      return { estimatedRevenue: 0, adRevenue: 0 };
+      return { estimatedRevenue: 0, adRevenue: 0, dailyViews: 0, dailySubscribersGained: 0 };
     }
 
-    let estimatedRevenue = 0;
-    let adRevenue = 0;
-    const headers = data.columnHeaders ?? [];
-    const revIdx = headers.findIndex(
-      (h) => h?.name?.toLowerCase() === 'estimatedrevenue',
-    );
-    const adRevIdx = headers.findIndex(
-      (h) => h?.name?.toLowerCase() === 'estimatedadrevenue',
-    );
+    const headers = (data.columnHeaders ?? []).map((h) => (h?.name ?? '').toLowerCase());
+    const dayIdx = headers.indexOf('day');
+    const viewsIdx = headers.indexOf('views');
+    const subsGainedIdx = headers.indexOf('subscribersgained');
+    const subsLostIdx = headers.indexOf('subscriberslost');
+    const revIdx = headers.indexOf('estimatedrevenue');
+    const adRevIdx = headers.indexOf('estimatedadrevenue');
+    const watchIdx = headers.indexOf('estimatedminuteswatched');
+
+    let totalRevenue = 0;
+    let totalAdRevenue = 0;
+    let totalDailyViews = 0;
+    let totalSubsGained = 0;
+
+    // Build daily rows for upsert
+    const dailyRows: any[] = [];
     for (const row of rows) {
-      if (revIdx >= 0 && row[revIdx] != null)
-        estimatedRevenue += Number(row[revIdx]) || 0;
-      if (adRevIdx >= 0 && row[adRevIdx] != null)
-        adRevenue += Number(row[adRevIdx]) || 0;
+      const dayStr = dayIdx >= 0 ? String(row[dayIdx]) : null;
+      if (!dayStr) continue;
+
+      const views = viewsIdx >= 0 ? (Number(row[viewsIdx]) || 0) : 0;
+      const subsGained = subsGainedIdx >= 0 ? (Number(row[subsGainedIdx]) || 0) : 0;
+      const subsLost = subsLostIdx >= 0 ? (Number(row[subsLostIdx]) || 0) : 0;
+      const revenue = revIdx >= 0 ? (Number(row[revIdx]) || 0) : 0;
+      const adRev = adRevIdx >= 0 ? (Number(row[adRevIdx]) || 0) : 0;
+      const watchMinutes = watchIdx >= 0 ? (Number(row[watchIdx]) || 0) : 0;
+
+      totalRevenue += revenue;
+      totalAdRevenue += adRev;
+      totalDailyViews += views;
+      totalSubsGained += subsGained;
+
+      // period_start = that day at midnight UTC
+      const periodStart = `${dayStr}T00:00:00.000Z`;
+      const periodEnd = `${dayStr}T23:59:59.999Z`;
+
+      dailyRows.push({
+        connection_id: connectionId,
+        subscribers_count: subsGained - subsLost, // net change for that day
+        total_views: views,
+        total_watch_hours: Math.round((watchMinutes / 60) * 100) / 100,
+        total_videos: 0,
+        estimated_revenue: Math.round(revenue * 100) / 100,
+        ad_revenue: Math.round(adRev * 100) / 100,
+        likes_count: 0,
+        comments_count: 0,
+        shares_count: 0,
+        period_start: periodStart,
+        period_end: periodEnd,
+        fetched_at: new Date().toISOString(),
+      });
     }
-    return { estimatedRevenue, adRevenue };
+
+    // Upsert daily rows in batches (the unique index on connection_id + period_start handles dedup)
+    const BATCH_SIZE = 100;
+    for (let i = 0; i < dailyRows.length; i += BATCH_SIZE) {
+      const batch = dailyRows.slice(i, i + BATCH_SIZE);
+      const { error: upsertError } = await supabase
+        .from('social_channel_stats')
+        .upsert(batch, { onConflict: 'connection_id,period_start' });
+
+      if (upsertError) {
+        this.logger.warn(`[fetchDailyYouTubeAnalytics] Upsert batch error: ${upsertError.message}`);
+      }
+    }
+
+    this.logger.log(`[fetchDailyYouTubeAnalytics] Stored ${dailyRows.length} daily rows for connection ${connectionId}`);
+
+    return {
+      estimatedRevenue: totalRevenue,
+      adRevenue: totalAdRevenue,
+      dailyViews: totalDailyViews,
+      dailySubscribersGained: totalSubsGained,
+    };
   }
 
   /**
@@ -433,12 +499,13 @@ export class SocialStatsService {
       fetched_at: now,
     };
 
+    // Upsert so we only have one row per day per connection
     const { error: insertError } = await supabase
       .from('social_channel_stats')
-      .insert(row);
+      .upsert(row, { onConflict: 'connection_id,period_start' });
 
     if (insertError) {
-      this.logger.warn('[refreshTwitterStats] Insert error:', insertError.message);
+      this.logger.warn('[refreshTwitterStats] Upsert error:', insertError.message);
       throw new HttpException(
         { error: 'save_failed', message: insertError.message },
         HttpStatus.INTERNAL_SERVER_ERROR,
@@ -581,10 +648,10 @@ export class SocialStatsService {
 
     const { error: insertError } = await supabase
       .from('social_channel_stats')
-      .insert(row);
+      .upsert(row, { onConflict: 'connection_id,period_start' });
 
     if (insertError) {
-      this.logger.warn('[refreshTikTokStats] Insert error:', insertError.message);
+      this.logger.warn('[refreshTikTokStats] Upsert error:', insertError.message);
       throw new HttpException(
         { error: 'save_failed', message: insertError.message },
         HttpStatus.INTERNAL_SERVER_ERROR,
@@ -703,10 +770,10 @@ export class SocialStatsService {
 
     const { error: insertError } = await supabase
       .from('social_channel_stats')
-      .insert(row);
+      .upsert(row, { onConflict: 'connection_id,period_start' });
 
     if (insertError) {
-      this.logger.warn('[refreshInstagramStats] Insert error:', insertError.message);
+      this.logger.warn('[refreshInstagramStats] Upsert error:', insertError.message);
       throw new HttpException(
         { error: 'save_failed', message: insertError.message },
         HttpStatus.INTERNAL_SERVER_ERROR,
@@ -835,14 +902,17 @@ export class SocialStatsService {
     this.logger.log(`[refreshAllUsersSocialStats] Done: ${done} refreshed, ${failed} failed`);
   }
 
-  /** Get all social connections for a user (bypasses RLS for reliable data). */
-  async getConnections(userId: string) {
+  /** Get social connections for a user, optionally filtered by project (bypasses RLS for reliable data). */
+  async getConnections(userId: string, projectId?: string) {
     const supabase = this.supabase.getServiceClient();
-    const { data, error } = await supabase
+    let query = supabase
       .from('social_connections')
       .select('*')
-      .eq('user_id', userId)
-      .order('created_at', { ascending: true });
+      .eq('user_id', userId);
+    if (projectId) {
+      query = query.eq('project_id', projectId);
+    }
+    const { data, error } = await query.order('created_at', { ascending: true });
     if (error) {
       this.logger.warn('[getConnections] Error:', error.message);
       return [];

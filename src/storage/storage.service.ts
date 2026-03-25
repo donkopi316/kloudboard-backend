@@ -3,8 +3,7 @@ import { SupabaseService } from '../supabase/supabase.service';
 
 const STORAGE_PER_ROLE = {
   owner: 10 * 1024 * 1024 * 1024,
-  admin: 10 * 1024 * 1024 * 1024,
-  freelancer: 4 * 1024 * 1024 * 1024,
+  member: 10 * 1024 * 1024 * 1024,
   guest: 0,
 } as const;
 
@@ -18,8 +17,7 @@ export interface StorageQuota {
   isBlocked: boolean;
   breakdown: {
     fromOwner: number;
-    fromAdmins: number;
-    fromFreelancers: number;
+    fromMembers: number;
     fromExtraPacks: number;
   };
   extraPacks: number;
@@ -27,8 +25,7 @@ export interface StorageQuota {
 
 export interface TeamCounts {
   owners: number;
-  admins: number;
-  freelancers: number;
+  members: number;
   guests: number;
 }
 
@@ -58,8 +55,7 @@ export class StorageService {
 
       const teamCounts: TeamCounts = {
         owners: 0,
-        admins: 0,
-        freelancers: 0,
+        members: 0,
         guests: 0,
       };
 
@@ -67,16 +63,14 @@ export class StorageService {
         const role = member.role_tier || member.role || 'guest';
         if (role === 'owner' || role === 'Owner') {
           teamCounts.owners++;
-        } else if (role === 'admin' || role === 'Admin') {
-          teamCounts.admins++;
-        } else if (role === 'freelancer' || role === 'Freelancer') {
-          teamCounts.freelancers++;
+        } else if (role === 'member' || role === 'Member') {
+          teamCounts.members++;
         } else {
           teamCounts.guests++;
         }
       });
 
-      if (teamCounts.owners === 0 && teamCounts.admins === 0 && teamCounts.freelancers === 0) {
+      if (teamCounts.owners === 0 && teamCounts.members === 0) {
         teamCounts.owners = 1;
       }
 
@@ -111,11 +105,10 @@ export class StorageService {
       }
 
       const fromOwner = teamCounts.owners * STORAGE_PER_ROLE.owner;
-      const fromAdmins = teamCounts.admins * STORAGE_PER_ROLE.admin;
-      const fromFreelancers = teamCounts.freelancers * STORAGE_PER_ROLE.freelancer;
+      const fromMembers = teamCounts.members * STORAGE_PER_ROLE.member;
       const fromExtraPacks = extraPacks * EXTRA_STORAGE_PACK;
 
-      const limit = fromOwner + fromAdmins + fromFreelancers + fromExtraPacks;
+      const limit = fromOwner + fromMembers + fromExtraPacks;
       const remaining = Math.max(0, limit - usedBytes);
       const percentUsed = limit > 0 ? Math.min(100, (usedBytes / limit) * 100) : 0;
 
@@ -127,8 +120,7 @@ export class StorageService {
         isBlocked: usedBytes >= limit,
         breakdown: {
           fromOwner,
-          fromAdmins,
-          fromFreelancers,
+          fromMembers,
           fromExtraPacks,
         },
         extraPacks,
@@ -152,16 +144,14 @@ export class StorageService {
         isBlocked: false,
         breakdown: {
           fromOwner: defaultLimit,
-          fromAdmins: 0,
-          fromFreelancers: 0,
+          fromMembers: 0,
           fromExtraPacks: 0,
         },
         extraPacks: 0,
       },
       teamCounts: {
         owners: 1,
-        admins: 0,
-        freelancers: 0,
+        members: 0,
         guests: 0,
       },
     };
