@@ -156,25 +156,9 @@ export class VideosController {
       selectFields,
     );
 
-    if (shouldFast) {
-      // Skip heavy fan-out queries (attachments/labels/assignees/comments/activity), but keep
-      // checklist items because the modal main content needs them immediately.
-      const { data: checklistItems } = await service
-        .from('video_checklist_items')
-        .select(
-          'id, video_id, title, description, is_completed, order_index, is_header, stage_name, created_at, updated_at',
-        )
-        .eq('video_id', videoId)
-        .order('order_index');
-
-      return {
-        video: {
-          ...video,
-          checklist_items: checklistItems || [],
-        },
-      };
-    }
-
+    // `fast=1` still uses a lean `videos` row select, but loads the same checklist / attachments /
+    // labels / assignees fan-out as the default path (without comments/activity) so the modal avoids
+    // extra round-trips and does not wipe prefilled labels after fetch.
     const [
       checklistResult,
       attachmentsResult,
@@ -772,17 +756,25 @@ export class VideosController {
     @Param('projectId') projectId: string,
     @Param('videoId') videoId: string,
     @Request() req: any,
+    @Query('limit') limitStr?: string,
+    @Query('before') before?: string,
   ) {
     const accessToken = extractAccessToken(req);
     // Activity is shown in a tight UI loop; keep the access check lightweight.
     await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken, 'id');
     const service = this.supabaseService.getServiceClient();
-    const { data: activity, error } = await service
+    const parsed = parseInt(String(limitStr || '50'), 10);
+    const limit = Number.isFinite(parsed) ? Math.min(100, Math.max(1, parsed)) : 50;
+    let q = service
       .from('video_activity')
       .select('id, video_id, user_id, action_type, entity_type, entity_id, details, created_at')
       .eq('video_id', videoId)
       .order('created_at', { ascending: false })
-      .limit(50);
+      .limit(limit);
+    if (before && typeof before === 'string' && before.trim().length > 0) {
+      q = q.lt('created_at', before.trim());
+    }
+    const { data: activity, error } = await q;
     if (error) return { activity: [] };
     // UI can resolve user info from `teamMembers` on the client. Avoid an extra round-trip.
     return { activity: activity || [] };
