@@ -173,14 +173,14 @@ export class SocialStatsService {
       fetched_at: now,
     };
 
-    const { error: insertError } = await supabase
+    const { error: upsertError } = await supabase
       .from('social_channel_stats')
-      .insert(row);
+      .upsert(row, { onConflict: 'connection_id,period_start' });
 
-    if (insertError) {
-      this.logger.warn('[refreshYouTubeStats] Insert error:', insertError.message);
+    if (upsertError) {
+      this.logger.warn('[refreshYouTubeStats] Upsert error:', upsertError.message);
       throw new HttpException(
-        { error: 'save_failed', message: insertError.message },
+        { error: 'save_failed', message: upsertError.message },
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
@@ -445,7 +445,10 @@ export class SocialStatsService {
           period_end: null,
           fetched_at: now,
         };
-        await supabase.from('social_channel_stats').insert(zeroRow).then(() => ({}), () => ({}));
+        await supabase
+          .from('social_channel_stats')
+          .upsert(zeroRow, { onConflict: 'connection_id,period_start' })
+          .then(() => ({}), () => ({}));
         await supabase
           .from('social_connections')
           .update({
@@ -856,21 +859,24 @@ export class SocialStatsService {
               .limit(1)
               .maybeSingle();
 
-            await supabase.from('social_channel_stats').insert({
-              connection_id: connectionId,
-              subscribers_count: latest?.subscribers_count ?? 0,
-              total_views: latest?.total_views ?? 0,
-              total_watch_hours: latest?.total_watch_hours ?? 0,
-              total_videos: latest?.total_videos ?? 0,
-              estimated_revenue: latest?.estimated_revenue ?? 0,
-              ad_revenue: latest?.ad_revenue ?? 0,
-              likes_count: latest?.likes_count ?? 0,
-              comments_count: latest?.comments_count ?? 0,
-              shares_count: latest?.shares_count ?? 0,
-              period_start: periodStart,
-              period_end: null,
-              fetched_at: now,
-            });
+            await supabase.from('social_channel_stats').upsert(
+              {
+                connection_id: connectionId,
+                subscribers_count: latest?.subscribers_count ?? 0,
+                total_views: latest?.total_views ?? 0,
+                total_watch_hours: latest?.total_watch_hours ?? 0,
+                total_videos: latest?.total_videos ?? 0,
+                estimated_revenue: latest?.estimated_revenue ?? 0,
+                ad_revenue: latest?.ad_revenue ?? 0,
+                likes_count: latest?.likes_count ?? 0,
+                comments_count: latest?.comments_count ?? 0,
+                shares_count: latest?.shares_count ?? 0,
+                period_start: periodStart,
+                period_end: null,
+                fetched_at: now,
+              },
+              { onConflict: 'connection_id,period_start' },
+            );
           } catch (fallbackErr) {
             this.logger.warn(
               `[refreshAllUsersSocialStats] ${platform} fallback snapshot failed for user ${userId} (${connectionId}): ${(fallbackErr as Error)?.message}`,
