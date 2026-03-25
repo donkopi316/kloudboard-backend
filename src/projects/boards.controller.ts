@@ -337,7 +337,8 @@ export class BoardsController {
   }
 
   @Get(':boardId/kanban')
-  @Header('Cache-Control', 'private, max-age=10, stale-while-revalidate=20')
+  // Board data must not be cached by clients: new cards/columns disappeared until full refresh.
+  @Header('Cache-Control', 'private, no-store')
   async getBoardKanban(
     @Param('projectId') projectId: string,
     @Param('boardId') boardId: string,

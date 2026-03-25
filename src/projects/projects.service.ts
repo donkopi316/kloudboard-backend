@@ -919,15 +919,18 @@ export class ProjectsService {
       .from('kanban_stages')
       .select('id')
       .eq('project_id', projectId)
-      .eq('name', finalStatus);
+      .eq('name', finalStatus)
+      .order('order_index', { ascending: true });
     if (boardId) {
       stagesForIdQuery = stagesForIdQuery.eq('board_id', boardId);
     } else {
       stagesForIdQuery = stagesForIdQuery.is('board_id', null);
     }
     const { data: stageIdMatches } = await stagesForIdQuery;
+    // Multiple columns may share the same title (e.g. two "Column 1"). Pick the first by
+    // order_index so the card always gets a stable kanban_stage_id and appears on the board.
     const resolvedStageId =
-      stageIdMatches?.length === 1 ? stageIdMatches[0].id : null;
+      stageIdMatches && stageIdMatches.length > 0 ? stageIdMatches[0].id : null;
 
     let maxOrderQuery = service
       .from('videos')
