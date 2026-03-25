@@ -25,6 +25,7 @@ import { SupabaseService } from '../supabase/supabase.service';
 import { B2Service, B2_BUCKETS } from '../storage/b2.service';
 import { extractAccessToken } from '../common/utils/request.util';
 import { EconomyService } from '../economy/economy.service';
+import { getMaxUploadBytes } from '../common/upload-limits';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ProjectsService } from './projects.service';
 
@@ -1102,7 +1103,7 @@ export class VideosController {
   @UseInterceptors(
     FileInterceptor('file', {
       storage: multer.memoryStorage(),
-      limits: { fileSize: 100 * 1024 * 1024 }, // 100MB (match frontend/drive limits)
+      limits: { fileSize: getMaxUploadBytes() },
     }),
   )
   async createAttachment(
