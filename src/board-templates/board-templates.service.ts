@@ -50,12 +50,26 @@ export class BoardTemplatesService {
       throw new HttpException('Board not found', HttpStatus.NOT_FOUND);
     }
 
-    // Fetch columns (stages)
-    const { data: stages } = await service
-      .from('kanban_stages')
-      .select('id, name, color, order_index')
-      .eq('project_id', params.projectId)
-      .order('order_index', { ascending: true });
+    // Fetch columns (stages) for this board; fall back to legacy rows with null board_id
+    let stages: any[] = [];
+    {
+      const { data: scoped } = await service
+        .from('kanban_stages')
+        .select('id, name, color, order_index')
+        .eq('project_id', params.projectId)
+        .eq('board_id', params.boardId)
+        .order('order_index', { ascending: true });
+      stages = scoped || [];
+      if (stages.length === 0) {
+        const { data: legacy } = await service
+          .from('kanban_stages')
+          .select('id, name, color, order_index')
+          .eq('project_id', params.projectId)
+          .is('board_id', null)
+          .order('order_index', { ascending: true });
+        stages = legacy || [];
+      }
+    }
 
     // Fetch labels if requested
     let labels: any[] = [];
@@ -68,15 +82,38 @@ export class BoardTemplatesService {
       labels = labelRows || [];
     }
 
-    // Fetch cards if requested
+    // Fetch cards if requested — same board scope as stages; map video.status → stage_name for previews
     let cards: any[] = [];
     if (params.includeCards) {
-      const { data: videoRows } = await service
+      let videoRows: any[] = [];
+      const { data: scopedVideos } = await service
         .from('videos')
         .select('id, title, description, status, order_index')
         .eq('project_id', params.projectId)
+        .eq('board_id', params.boardId)
         .order('order_index', { ascending: true });
-      cards = videoRows || [];
+      videoRows = scopedVideos || [];
+      if (videoRows.length === 0) {
+        const { data: legacyVideos } = await service
+          .from('videos')
+          .select('id, title, description, status, order_index')
+          .eq('project_id', params.projectId)
+          .is('board_id', null)
+          .order('order_index', { ascending: true });
+        videoRows = legacyVideos || [];
+      }
+      cards = videoRows.map((v) => {
+        const status =
+          typeof v.status === 'string' && v.status.trim() !== ''
+            ? v.status.trim()
+            : '';
+        return {
+          title: v.title,
+          description: v.description ?? undefined,
+          order_index: typeof v.order_index === 'number' ? v.order_index : 0,
+          stage_name: status,
+        };
+      });
     }
 
     const snapshot = {
@@ -256,25 +293,117 @@ export class BoardTemplatesService {
       );
     }
 
-    // Create columns
+    // Create columns — must set board_id so Kanban loads stages for this board
     if (snapshot.columns?.length) {
       const stageInserts = snapshot.columns.map((col: any, idx: number) => ({
         project_id: params.projectId,
+        board_id: board.id,
         name: col.name,
         color: col.color || '#6366f1',
-        order_index: idx + 1,
+        order_index:
+          typeof col.order_index === 'number' ? col.order_index : idx + 1,
       }));
-      await service.from('kanban_stages').insert(stageInserts);
+      const { error: stagesError } = await service
+        .from('kanban_stages')
+        .insert(stageInserts);
+      if (stagesError) {
+        this.logger.error(
+          `useTemplate: failed to insert stages — ${stagesError.message}`,
+        );
+        throw new HttpException(
+          stagesError.message || 'Failed to create board columns',
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
     }
 
-    // Create labels
+    // Create labels (project-level; ignore failures e.g. duplicate names)
     if (snapshot.labels?.length) {
       const labelInserts = snapshot.labels.map((label: any) => ({
         project_id: params.projectId,
         name: label.name,
         color: label.color || '#6b7280',
       }));
-      await service.from('project_labels').insert(labelInserts);
+      const { error: labelsError } = await service
+        .from('project_labels')
+        .insert(labelInserts);
+      if (labelsError) {
+        this.logger.warn(
+          `useTemplate: labels insert skipped — ${labelsError.message}`,
+        );
+      }
+    }
+
+    // Copy cards when the template was published with include_cards
+    const includeCards = template.include_cards === true;
+    if (
+      includeCards &&
+      Array.isArray(snapshot.cards) &&
+      snapshot.cards.length > 0
+    ) {
+      const { data: newStages, error: stagesFetchError } = await service
+        .from('kanban_stages')
+        .select('id, name, order_index')
+        .eq('project_id', params.projectId)
+        .eq('board_id', board.id)
+        .order('order_index', { ascending: true });
+
+      if (stagesFetchError) {
+        this.logger.warn(
+          `useTemplate: could not load stages for cards — ${stagesFetchError.message}`,
+        );
+      } else {
+        const stagesList = newStages || [];
+        const resolveStageId = (stageName: string): string | null => {
+          const t = (stageName || '').trim();
+          if (!t) return stagesList[0]?.id ?? null;
+          const m = stagesList.find((s) => (s.name || '').trim() === t);
+          return m?.id ?? null;
+        };
+
+        const cardRows = snapshot.cards.map((card: any, idx: number) => {
+          const stageName =
+            typeof card.stage_name === 'string' && card.stage_name.trim() !== ''
+              ? card.stage_name.trim()
+              : typeof card.status === 'string'
+                ? card.status.trim()
+                : '';
+          const status =
+            stageName ||
+            (stagesList[0]?.name && String(stagesList[0].name).trim()) ||
+            'add';
+          const kanban_stage_id =
+            resolveStageId(stageName) ?? resolveStageId(status);
+
+          return {
+            project_id: params.projectId,
+            board_id: board.id,
+            title:
+              typeof card.title === 'string' && card.title.trim() !== ''
+                ? card.title.trim()
+                : 'Untitled',
+            description:
+              typeof card.description === 'string' ? card.description : null,
+            status,
+            order_index:
+              typeof card.order_index === 'number' ? card.order_index : idx,
+            kanban_stage_id,
+          };
+        });
+
+        const { error: videosError } = await service
+          .from('videos')
+          .insert(cardRows);
+        if (videosError) {
+          this.logger.error(
+            `useTemplate: failed to insert cards — ${videosError.message}`,
+          );
+          throw new HttpException(
+            videosError.message || 'Failed to copy template cards',
+            HttpStatus.INTERNAL_SERVER_ERROR,
+          );
+        }
+      }
     }
 
     // Increment use count
