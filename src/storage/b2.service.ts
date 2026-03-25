@@ -1,5 +1,6 @@
 import { Injectable, BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { getMaxUploadBytes } from '../common/upload-limits';
 import {
   S3Client,
   PutObjectCommand,
@@ -22,7 +23,6 @@ export type B2Bucket = (typeof B2_BUCKETS)[keyof typeof B2_BUCKETS];
 @Injectable()
 export class B2Service {
   private s3Client: S3Client;
-  private readonly MAX_FILE_SIZE = 100 * 1024 * 1024;
 
   private readonly ALLOWED_MIME_TYPES = new Set([
     'image/jpeg',
@@ -93,7 +93,7 @@ export class B2Service {
       throw new BadRequestException(`File type not allowed: ${contentType}`);
     }
 
-    if (body instanceof Buffer && body.length > this.MAX_FILE_SIZE) {
+    if (body instanceof Buffer && body.length > getMaxUploadBytes()) {
       throw new BadRequestException('File too large');
     }
 
