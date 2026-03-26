@@ -90,14 +90,52 @@ export class SocialStatsService {
     private readonly supabase: SupabaseService,
   ) { }
 
-  async refreshYouTubeStats(userId: string): Promise<void> {
+  /**
+   * Resolve which social_connections row to refresh when users may have per-project and/or global rows.
+   * Prefer project_id match, then account-wide (null project_id), then most recently updated.
+   */
+  private async fetchSocialConnectionForStatsRefresh(
+    userId: string,
+    platform: string,
+    projectId: string | undefined,
+    select: string,
+  ): Promise<{ data: Record<string, unknown> | null; error: { message: string; code?: string } | null }> {
     const supabase = this.supabase.getServiceClient();
-    const { data: connection, error: connError } = await supabase
-      .from('social_connections')
-      .select('id, refresh_token')
-      .eq('user_id', userId)
-      .eq('platform', 'youtube')
-      .maybeSingle();
+    const run = async (build: (q: any) => any) => {
+      let q = supabase
+        .from('social_connections')
+        .select(select)
+        .eq('user_id', userId)
+        .eq('platform', platform);
+      q = build(q);
+      return q.order('updated_at', { ascending: false }).limit(1).maybeSingle();
+    };
+
+    if (projectId && projectId.length > 0) {
+      const scoped = await run((q) => q.eq('project_id', projectId));
+      if (!scoped.error && scoped.data) {
+        return { data: scoped.data as unknown as Record<string, unknown>, error: null };
+      }
+      const global = await run((q) => q.is('project_id', null));
+      if (!global.error && global.data) {
+        return { data: global.data as unknown as Record<string, unknown>, error: null };
+      }
+    }
+    const fallback = await run((q) => q);
+    return {
+      data: fallback.data != null ? (fallback.data as unknown as Record<string, unknown>) : null,
+      error: fallback.error,
+    };
+  }
+
+  async refreshYouTubeStats(userId: string, projectId?: string): Promise<void> {
+    const supabase = this.supabase.getServiceClient();
+    const { data: connection, error: connError } = await this.fetchSocialConnectionForStatsRefresh(
+      userId,
+      'youtube',
+      projectId,
+      'id, refresh_token',
+    );
 
     if (connError || !connection?.refresh_token) {
       this.logger.warn(`[refreshYouTubeStats] No YouTube connection for user ${userId}`);
@@ -106,6 +144,9 @@ export class SocialStatsService {
         HttpStatus.BAD_REQUEST,
       );
     }
+
+    const ytConnectionId = connection.id as string;
+    const youtubeRefreshToken = connection.refresh_token as string;
 
     const clientId = this.config.get<string>('GOOGLE_CLIENT_ID');
     const clientSecret = this.config.get<string>('GOOGLE_CLIENT_SECRET');
@@ -119,7 +160,7 @@ export class SocialStatsService {
     const body = new URLSearchParams({
       client_id: clientId,
       client_secret: clientSecret,
-      refresh_token: connection.refresh_token,
+      refresh_token: youtubeRefreshToken,
       grant_type: 'refresh_token',
     });
 
@@ -221,7 +262,7 @@ export class SocialStatsService {
       const analyticsResult = await this.fetchAndStoreDailyYouTubeAnalytics(
         accessToken,
         channelId,
-        connection.id,
+        ytConnectionId,
       );
       estimatedRevenue = analyticsResult.estimatedRevenue;
       adRevenue = analyticsResult.adRevenue;
@@ -232,7 +273,7 @@ export class SocialStatsService {
 
     // Also store a cumulative snapshot (lifetime totals) without period_start
     const row = {
-      connection_id: connection.id,
+      connection_id: ytConnectionId,
       subscribers_count: subscribersCount,
       total_views: totalViews,
       total_watch_hours: 0,
@@ -280,9 +321,9 @@ export class SocialStatsService {
         ...(channelId && { platform_user_id: channelId }),
         ...(platformUsername && { platform_username: platformUsername }),
       })
-      .eq('id', connection.id);
+      .eq('id', ytConnectionId);
 
-    this.logger.log(`[refreshYouTubeStats] Refreshed stats for connection ${connection.id}`);
+    this.logger.log(`[refreshYouTubeStats] Refreshed stats for connection ${ytConnectionId}`);
   }
 
   /**
@@ -441,7 +482,7 @@ export class SocialStatsService {
     return Math.round((estimatedMonthlyViews / 1000) * cpm);
   }
 
-  async refreshTwitterStats(userId: string, options?: { force?: boolean }): Promise<void> {
+  async refreshTwitterStats(userId: string, options?: { force?: boolean; projectId?: string }): Promise<void> {
     while (true) {
       const existing = this.twitterRefreshLocks.get(userId);
       if (!existing) break;
@@ -451,21 +492,25 @@ export class SocialStatsService {
     const promise = new Promise<void>((r) => { resolve = r; });
     this.twitterRefreshLocks.set(userId, promise);
     try {
-      return await this.doRefreshTwitterStats(userId, options?.force ?? false);
+      return await this.doRefreshTwitterStats(userId, options?.force ?? false, options?.projectId);
     } finally {
       this.twitterRefreshLocks.delete(userId);
       resolve();
     }
   }
 
-  private async doRefreshTwitterStats(userId: string, forceRetry = false): Promise<void> {
+  private async doRefreshTwitterStats(
+    userId: string,
+    forceRetry = false,
+    projectId?: string,
+  ): Promise<void> {
     const supabase = this.supabase.getServiceClient();
-    const { data: connection, error: connError } = await supabase
-      .from('social_connections')
-      .select('id, access_token, connection_error, last_sync_at')
-      .eq('user_id', userId)
-      .eq('platform', 'twitter')
-      .maybeSingle();
+    const { data: connection, error: connError } = await this.fetchSocialConnectionForStatsRefresh(
+      userId,
+      'twitter',
+      projectId,
+      'id, access_token, connection_error, last_sync_at',
+    );
 
     if (connError || !connection?.access_token) {
       this.logger.warn(`[refreshTwitterStats] No X (Twitter) connection for user ${userId}`);
@@ -475,19 +520,24 @@ export class SocialStatsService {
       );
     }
 
+    const twitterAccessToken = connection.access_token as string;
+    const twitterConnectionId = connection.id as string;
+
     const already403 =
       typeof connection.connection_error === 'string' &&
       connection.connection_error.startsWith(TWITTER_403_ERROR_PREFIX);
-    const lastSync = connection.last_sync_at
-      ? new Date(connection.last_sync_at).getTime()
-      : 0;
+    const lastSyncRaw = connection.last_sync_at;
+    const lastSync =
+      typeof lastSyncRaw === 'string' || typeof lastSyncRaw === 'number'
+        ? new Date(lastSyncRaw).getTime()
+        : 0;
     if (!forceRetry && already403 && Date.now() - lastSync < TWITTER_403_BACKOFF_MS) {
       return;
     }
 
     const meUrl = `${TWITTER_USERS_ME_URL}?user.fields=public_metrics,profile_image_url,username,name`;
     const meRes = await fetch(meUrl, {
-      headers: { Authorization: `Bearer ${connection.access_token}` },
+      headers: { Authorization: `Bearer ${twitterAccessToken}` },
     });
 
     if (!meRes.ok) {
@@ -507,7 +557,7 @@ export class SocialStatsService {
         const now = nowDate.toISOString();
         const periodStart = this.getUtcDayStartIso(nowDate);
         const zeroRow = {
-          connection_id: connection.id,
+          connection_id: twitterConnectionId,
           subscribers_count: 0,
           total_views: 0,
           total_watch_hours: 0,
@@ -532,7 +582,7 @@ export class SocialStatsService {
             connection_error: 'Stats unavailable (X API access level). Upgrade app in X Developer Portal if needed.',
             updated_at: now,
           })
-          .eq('id', connection.id);
+          .eq('id', twitterConnectionId);
         return;
       }
       this.logger.warn(`[refreshTwitterStats] Twitter API error: ${meRes.status} ${errText}`);
@@ -563,7 +613,7 @@ export class SocialStatsService {
     const now = nowDate.toISOString();
     const periodStart = this.getUtcDayStartIso(nowDate);
     const row = {
-      connection_id: connection.id,
+      connection_id: twitterConnectionId,
       subscribers_count: followersCount,
       total_views: 0,
       total_watch_hours: 0,
@@ -602,9 +652,9 @@ export class SocialStatsService {
         ...(user?.profile_image_url && { platform_avatar_url: user.profile_image_url }),
         ...(user?.username && { channel_url: `https://x.com/${user.username}` }),
       })
-      .eq('id', connection.id);
+      .eq('id', twitterConnectionId);
 
-    this.logger.log(`[refreshTwitterStats] Refreshed stats for connection ${connection.id}`);
+    this.logger.log(`[refreshTwitterStats] Refreshed stats for connection ${twitterConnectionId}`);
   }
 
   /**
@@ -633,9 +683,9 @@ export class SocialStatsService {
       refresh_token: connection.refresh_token,
     });
 
-    let tokenRes: Response;
+    let tokenRes: Awaited<ReturnType<typeof fetchSocialOutbound>>;
     try {
-      tokenRes = await fetch(TIKTOK_TOKEN_URL, {
+      tokenRes = await fetchSocialOutbound(TIKTOK_TOKEN_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
@@ -720,14 +770,14 @@ export class SocialStatsService {
    * Requires user.info.stats scope (for follower_count, likes_count, video_count)
    * and user.info.basic/profile for display information.
    */
-  async refreshTikTokStats(userId: string): Promise<void> {
+  async refreshTikTokStats(userId: string, projectId?: string): Promise<void> {
     const supabase = this.supabase.getServiceClient();
-    const { data: connection, error: connError } = await supabase
-      .from('social_connections')
-      .select('id, access_token, refresh_token, token_expires_at, platform_user_id, connection_error, last_sync_at')
-      .eq('user_id', userId)
-      .eq('platform', 'tiktok')
-      .maybeSingle();
+    const { data: connection, error: connError } = await this.fetchSocialConnectionForStatsRefresh(
+      userId,
+      'tiktok',
+      projectId,
+      'id, access_token, refresh_token, token_expires_at, platform_user_id, connection_error, last_sync_at',
+    );
 
     if (connError || !connection?.access_token) {
       this.logger.warn(`[refreshTikTokStats] No TikTok connection for user ${userId}`);
@@ -737,6 +787,7 @@ export class SocialStatsService {
       );
     }
 
+    const connectionId = connection.id as string;
     let accessToken = connection.access_token as string;
 
     const expiresAtMs = connection.token_expires_at
@@ -750,7 +801,7 @@ export class SocialStatsService {
     if (needsProactiveRefresh && connection.refresh_token) {
       try {
         accessToken = await this.refreshTikTokAccessToken(supabase, {
-          id: connection.id,
+          id: connectionId,
           refresh_token: connection.refresh_token as string,
         });
       } catch (e) {
@@ -824,7 +875,7 @@ export class SocialStatsService {
       await res.text().catch(() => '');
       try {
         accessToken = await this.refreshTikTokAccessToken(supabase, {
-          id: connection.id,
+          id: connectionId,
           refresh_token: connection.refresh_token as string,
         });
         res = await fetchTikTok(accessToken);
@@ -915,7 +966,7 @@ export class SocialStatsService {
     const now = nowDate.toISOString();
     const periodStart = this.getUtcDayStartIso(nowDate);
     const row = {
-      connection_id: connection.id,
+      connection_id: connectionId,
       subscribers_count: followersCount,
       total_views: 0, // Display API does not expose view counts; requires Research API.
       total_watch_hours: 0,
@@ -954,10 +1005,10 @@ export class SocialStatsService {
         ...(user.profile_deep_link && { channel_url: user.profile_deep_link }),
         ...(user.open_id && { platform_user_id: user.open_id }),
       })
-      .eq('id', connection.id);
+      .eq('id', connectionId);
 
     this.logger.log(
-      `[refreshTikTokStats] Refreshed stats for TikTok connection ${connection.id}`,
+      `[refreshTikTokStats] Refreshed stats for TikTok connection ${connectionId}`,
     );
   }
 
@@ -965,14 +1016,14 @@ export class SocialStatsService {
    * Refresh Instagram Business/Creator stats. Uses Graph API profile and insights.
    * Requires instagram_basic + instagram_manage_insights (and pages_show_list for connection).
    */
-  async refreshInstagramStats(userId: string): Promise<void> {
+  async refreshInstagramStats(userId: string, projectId?: string): Promise<void> {
     const supabase = this.supabase.getServiceClient();
-    const { data: connection, error: connError } = await supabase
-      .from('social_connections')
-      .select('id, access_token, platform_user_id, connection_error, last_sync_at')
-      .eq('user_id', userId)
-      .eq('platform', 'instagram')
-      .maybeSingle();
+    const { data: connection, error: connError } = await this.fetchSocialConnectionForStatsRefresh(
+      userId,
+      'instagram',
+      projectId,
+      'id, access_token, platform_user_id, connection_error, last_sync_at',
+    );
 
     if (connError || !connection?.access_token || !connection?.platform_user_id) {
       this.logger.warn(`[refreshInstagramStats] No Instagram connection for user ${userId}`);
@@ -982,6 +1033,7 @@ export class SocialStatsService {
       );
     }
 
+    const igConnectionId = connection.id as string;
     const igUserId = connection.platform_user_id as string;
     const accessToken = connection.access_token as string;
 
@@ -1040,7 +1092,7 @@ export class SocialStatsService {
     const now = nowDate.toISOString();
     const periodStart = this.getUtcDayStartIso(nowDate);
     const row = {
-      connection_id: connection.id,
+      connection_id: igConnectionId,
       subscribers_count: followersCount,
       total_views: totalReach,
       total_watch_hours: 0,
@@ -1078,9 +1130,9 @@ export class SocialStatsService {
         ...(profile.profile_picture_url && { platform_avatar_url: profile.profile_picture_url }),
         ...(profile.username && { channel_url: `https://www.instagram.com/${profile.username}` }),
       })
-      .eq('id', connection.id);
+      .eq('id', igConnectionId);
 
-    this.logger.log(`[refreshInstagramStats] Refreshed stats for connection ${connection.id}`);
+    this.logger.log(`[refreshInstagramStats] Refreshed stats for connection ${igConnectionId}`);
   }
 
   /** Run daily at 00:00 UTC. Refreshes social stats for all users with connected platforms. */
