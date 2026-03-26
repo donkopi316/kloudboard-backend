@@ -919,7 +919,7 @@ export class SocialStatsService {
     let refreshedForUserInfo = false;
     let user: TikTokProfileUser;
 
-    for (; ;) {
+    for (;;) {
       const res = await fetchTikTokUserInfoWithRetry(accessToken);
       const bodyText = await res.text().catch(() => '');
 
@@ -930,14 +930,38 @@ export class SocialStatsService {
         parsed = null;
       }
 
+      const flat = parsed as
+        | (TikTokUserInfoJson & { code?: string; message?: string })
+        | null;
       const errCode =
-        typeof parsed?.error?.code === 'string' ? parsed.error.code : '';
+        typeof flat?.error?.code === 'string'
+          ? flat.error.code
+          : typeof flat?.code === 'string'
+            ? flat.code
+            : '';
       const httpAuthFail = !res.ok && (res.status === 401 || res.status === 403);
       const logicalAccessInvalid =
         res.ok &&
         errCode !== '' &&
         errCode !== 'ok' &&
         errCode === 'access_token_invalid';
+
+      if (
+        httpAuthFail &&
+        (errCode === 'scope_not_authorized' || errCode === 'scope_permission_missed')
+      ) {
+        this.logger.debug(
+          `[refreshTikTokStats] TikTok scope error (${errCode}): ${bodyText.slice(0, 240)}`,
+        );
+        throw new HttpException(
+          {
+            error: 'scope_not_authorized',
+            message:
+              'TikTok denied profile/stats access for this login (missing OAuth scopes). Disconnect TikTok and connect again — you must approve all requested permissions.',
+          },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
 
       const shouldRefreshAndRetry =
         hasRefresh &&
