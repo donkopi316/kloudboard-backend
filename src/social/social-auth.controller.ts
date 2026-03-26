@@ -200,19 +200,21 @@ export class SocialAuthController {
     @Param('platform') platform: string,
     @Request() req: any,
     @Query('force') force?: string,
+    @Query('projectId') projectId?: string,
   ) {
     const p = platform.toLowerCase();
     const userId = req.user?.userId;
     if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
     const forceRetry = force === 'true' || force === '1';
+    const pid = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
     if (p === 'youtube') {
-      await this.statsService.refreshYouTubeStats(userId);
+      await this.statsService.refreshYouTubeStats(userId, pid);
     } else if (p === 'twitter') {
-      await this.statsService.refreshTwitterStats(userId, { force: forceRetry });
+      await this.statsService.refreshTwitterStats(userId, { force: forceRetry, projectId: pid });
     } else if (p === 'tiktok') {
-      await this.statsService.refreshTikTokStats(userId);
+      await this.statsService.refreshTikTokStats(userId, pid);
     } else if (p === 'instagram') {
-      await this.statsService.refreshInstagramStats(userId);
+      await this.statsService.refreshInstagramStats(userId, pid);
     } else {
       throw new HttpException(
         { error: 'unsupported', message: `Stats refresh for ${p} is not yet supported` },
