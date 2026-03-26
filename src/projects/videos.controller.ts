@@ -10,6 +10,7 @@ import {
   Query,
   UseGuards,
   Request,
+  Logger,
   HttpException,
   HttpStatus,
   UseInterceptors,
@@ -35,6 +36,8 @@ const ATTACHMENT_IMAGE_CACHE_MAX = 30;
 @Controller('api/projects/:projectId/videos/:videoId')
 @UseGuards(SupabaseAuthGuard)
 export class VideosController {
+  private readonly logger = new Logger(VideosController.name);
+
   private static attachmentImageCache = new Map<
     string,
     { buffer: Buffer; contentType: string; ts: number }
@@ -94,6 +97,70 @@ export class VideosController {
       entity_id: entityId || null,
       details: details || {},
     });
+  }
+
+  /** Activity log for new checklist rows; must not block HTTP response. */
+  private scheduleAddChecklistItemActivity(
+    videoId: string,
+    userId: string,
+    entityId: string | null,
+    details: Record<string, unknown>,
+  ): void {
+    void (async () => {
+      try {
+        const service = this.supabaseService.getServiceClient();
+        await this.insertActivity(
+          service,
+          videoId,
+          userId,
+          'add_checklist_item',
+          'video_checklist_items',
+          entityId,
+          details,
+        );
+      } catch (err) {
+        this.logger.warn(
+          `[createChecklistItem] activity insert failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    })();
+  }
+
+  /** Activity row for assignee insert (awaited so GET /activity can include it immediately). */
+  private async insertAddMemberActivity(
+    videoId: string,
+    actorUserId: string,
+    assignedUserId: string,
+    assigneeRowId: string | null,
+  ): Promise<void> {
+    const service = this.supabaseService.getServiceClient();
+    const { data: addedUser } = await service.from('users').select('full_name').eq('id', assignedUserId).maybeSingle();
+    await this.insertActivity(service, videoId, actorUserId, 'add_member', 'video_assignees', assigneeRowId, {
+      member_name: (addedUser as any)?.full_name ?? null,
+      user_id: assignedUserId,
+    });
+  }
+
+  /** Notification after assignee insert; fire-and-forget so HTTP latency stays low. */
+  private notifyAssigneeTaskAssigned(videoId: string, assignedUserId: string): void {
+    void (async () => {
+      try {
+        const service = this.supabaseService.getServiceClient();
+        const { data: video } = await service.from('videos').select('title').eq('id', videoId).maybeSingle();
+        const videoTitle = (video?.title && String(video.title).trim()) || 'a task';
+        await this.notificationsService.createNotification({
+          userId: assignedUserId,
+          type: 'task_assigned',
+          title: 'Task assigned to you',
+          message: `You were assigned to "${videoTitle}"`,
+          link: `/dashboard/board?video=${videoId}`,
+        });
+      } catch (err) {
+        this.logger.warn(
+          `[addAssignee] notification failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    })();
   }
 
   @Get()
@@ -472,27 +539,14 @@ export class VideosController {
       throw new HttpException(error.message || 'Failed to add assignee', HttpStatus.INTERNAL_SERVER_ERROR);
     }
 
-    const { data: addedUser } = await service.from('users').select('full_name').eq('id', body.userId).single();
-    await this.insertActivity(service, videoId, req.user.userId, 'add_member', 'video_assignees', row?.id ?? null, {
-      member_name: (addedUser as any)?.full_name ?? null,
-      user_id: body.userId,
-    });
-
-    // Notify the assigned user (fire-and-forget; don't fail the request if notification fails)
     try {
-      const { data: video } = await service.from('videos').select('title').eq('id', videoId).single();
-      const videoTitle = (video?.title && String(video.title).trim()) || 'a task';
-      await this.notificationsService.createNotification({
-        userId: body.userId,
-        type: 'task_assigned',
-        title: 'Task assigned to you',
-        message: `You were assigned to "${videoTitle}"`,
-        link: `/dashboard/board?video=${videoId}`,
-      });
-    } catch (_) {
-      // ignore
+      await this.insertAddMemberActivity(videoId, req.user.userId, body.userId, row?.id ?? null);
+    } catch (err) {
+      this.logger.warn(
+        `[addAssignee] activity insert failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
-
+    this.notifyAssigneeTaskAssigned(videoId, body.userId);
     return { assignee: row };
   }
 
@@ -536,23 +590,133 @@ export class VideosController {
     @Param('projectId') projectId: string,
     @Param('videoId') videoId: string,
     @Request() req: any,
-    @Body() body: { title?: string; description?: string; order_index?: number; stage_name?: string; is_header?: boolean },
+    @Body()
+    body: {
+      title?: string;
+      description?: string;
+      order_index?: number;
+      stage_name?: string;
+      is_header?: boolean;
+      after_header_id?: string;
+    },
   ) {
     const accessToken = extractAccessToken(req);
-    const { service, video } = await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+
     const title = body.title?.trim() || 'Item';
+    const isHeader = body.is_header === true;
+    const afterHeaderId =
+      typeof body.after_header_id === 'string' ? body.after_header_id.trim() : undefined;
+
+    const { data: videoData, error: videoError } = await service
+      .from('videos')
+      .select('id, status')
+      .eq('id', videoId)
+      .eq('project_id', projectId)
+      .single();
+
+    if (videoError || !videoData) {
+      throw new HttpException('Video not found', HttpStatus.NOT_FOUND);
+    }
+
+    const video = videoData as { id: string; status?: string | null };
     const stageName = (body.stage_name?.trim() || video?.status || 'default') as string;
 
-    let orderIndex = body.order_index;
-    if (orderIndex === undefined || orderIndex === null) {
-      const { data: rows } = await service
+    let orderIndex: number;
+
+    if (afterHeaderId && !isHeader) {
+      const { data: stageRows, error: listErr } = await service
         .from('video_checklist_items')
-        .select('order_index')
+        .select('id, order_index, is_header, created_at')
         .eq('video_id', videoId)
-        .order('order_index', { ascending: false })
-        .limit(1);
-      const maxOrder = (rows && rows[0] && typeof rows[0].order_index === 'number') ? rows[0].order_index : -1;
-      orderIndex = maxOrder + 1;
+        .eq('stage_name', stageName)
+        .order('order_index', { ascending: true })
+        .order('created_at', { ascending: true });
+
+      if (listErr) {
+        console.error('[VideosController] createChecklistItem list for section:', listErr);
+        throw new HttpException('Failed to load checklist', HttpStatus.INTERNAL_SERVER_ERROR);
+      }
+
+      const rows = (stageRows || []) as {
+        id: string;
+        order_index: number;
+        is_header: boolean;
+        created_at?: string;
+      }[];
+      const headerIdx = rows.findIndex((r) => r.id === afterHeaderId);
+      if (headerIdx === -1) {
+        throw new HttpException('Invalid after_header_id: checklist header not found', HttpStatus.BAD_REQUEST);
+      }
+      const headerRow = rows[headerIdx];
+      if (!headerRow.is_header) {
+        throw new HttpException('Invalid after_header_id: not a checklist header', HttpStatus.BAD_REQUEST);
+      }
+
+      let maxInSection = headerRow.order_index;
+      for (let j = headerIdx + 1; j < rows.length; j++) {
+        if (rows[j].is_header) break;
+        maxInSection = Math.max(maxInSection, rows[j].order_index);
+      }
+      const targetOrder = maxInSection + 1;
+
+      const { error: rpcErr } = await service.rpc('shift_video_checklist_orders', {
+        p_video_id: videoId,
+        p_stage_name: stageName,
+        p_from_index: targetOrder,
+      });
+
+      if (rpcErr) {
+        console.warn(
+          '[VideosController] shift_video_checklist_orders RPC failed, using per-row fallback:',
+          rpcErr,
+        );
+        const { data: toShift, error: shiftListErr } = await service
+          .from('video_checklist_items')
+          .select('id, order_index')
+          .eq('video_id', videoId)
+          .eq('stage_name', stageName)
+          .gte('order_index', targetOrder)
+          .order('order_index', { ascending: false });
+
+        if (shiftListErr) {
+          console.error('[VideosController] createChecklistItem shift list:', shiftListErr);
+          throw new HttpException('Failed to prepare checklist order', HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+
+        for (const row of toShift || []) {
+          const { error: upErr } = await service
+            .from('video_checklist_items')
+            .update({ order_index: row.order_index + 1 })
+            .eq('id', row.id);
+          if (upErr) {
+            console.error('[VideosController] createChecklistItem shift update:', upErr);
+            throw new HttpException('Failed to update checklist order', HttpStatus.INTERNAL_SERVER_ERROR);
+          }
+        }
+      }
+
+      orderIndex = targetOrder;
+    } else {
+      const needsOrder = body.order_index === undefined || body.order_index === null;
+      let orderResult: { data: any; error: any } = { data: null, error: null };
+      if (needsOrder) {
+        orderResult = await service
+          .from('video_checklist_items')
+          .select('order_index')
+          .eq('video_id', videoId)
+          .order('order_index', { ascending: false })
+          .limit(1);
+      }
+      if (needsOrder) {
+        const rows = orderResult?.data as { order_index?: number }[] | null;
+        const maxOrder =
+          rows && rows[0] && typeof rows[0].order_index === 'number' ? rows[0].order_index : -1;
+        orderIndex = maxOrder + 1;
+      } else {
+        orderIndex = body.order_index as number;
+      }
     }
 
     const fullPayload: Record<string, unknown> = {
@@ -606,7 +770,7 @@ export class VideosController {
     }
 
     if (result.data) {
-      await this.insertActivity(service, videoId, req.user.userId, 'add_checklist_item', 'video_checklist_items', (result.data as any)?.id, {
+      this.scheduleAddChecklistItemActivity(videoId, req.user.userId, (result.data as any)?.id ?? null, {
         title: (result.data as any)?.title ?? title,
       });
     }
