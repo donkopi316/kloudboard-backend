@@ -72,7 +72,11 @@ export class LabelsController {
     const accessToken = extractAccessToken(req);
     await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
     const updates: Record<string, string> = {};
-    if (typeof body.name === 'string') updates.name = body.name.trim();
+    if (typeof body.name === 'string') {
+      const n = body.name.trim();
+      if (!n) throw new HttpException('Name is required', HttpStatus.BAD_REQUEST);
+      updates.name = n;
+    }
     if (typeof body.color === 'string') updates.color = body.color.trim();
     if (Object.keys(updates).length === 0) throw new HttpException('No valid fields to update', HttpStatus.BAD_REQUEST);
     const service = this.supabaseService.getServiceClient();
