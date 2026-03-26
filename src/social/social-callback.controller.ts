@@ -352,7 +352,18 @@ export class SocialCallbackController {
     if (!tokenRes.ok) {
       const errBody = await tokenRes.text();
       console.warn('[SocialCallback] Twitter token error:', tokenRes.status, errBody);
-      return this.redirectWithError(res, 'token_exchange_failed', '/dashboard');
+      const hint =
+        errBody.length > 0 && errBody.length < 800
+          ? errBody
+          : `HTTP ${tokenRes.status} from X token endpoint`;
+      // Same-window OAuth must land on oauth-closing → /dashboard with twitter_connected= (not social_connected=)
+      return this.redirectWithError(
+        res,
+        'token_exchange_failed',
+        '/auth/oauth-closing.html',
+        'twitter_connected',
+        hint,
+      );
     }
 
     const tokens = (await tokenRes.json()) as {
@@ -377,6 +388,7 @@ export class SocialCallbackController {
 
     try {
       const service = this.supabase.getServiceClient();
+      const projectId = payload.projectId ?? null;
       const row = {
         user_id: userId,
         platform: 'twitter',
@@ -384,8 +396,9 @@ export class SocialCallbackController {
         refresh_token: refreshToken ?? null,
         token_expires_at: tokenExpiresAt,
         is_connected: true,
+        connection_error: null,
         updated_at: new Date().toISOString(),
-        ...(payload.projectId && { project_id: payload.projectId }),
+        project_id: projectId,
       };
 
       const { error: upsertError } = await service
@@ -398,14 +411,21 @@ export class SocialCallbackController {
         if (msg.includes('does not exist') || msg.includes('relation')) {
           return this.redirectWithError(res, 'migration_required', '/auth/oauth-closing.html', 'twitter_connected');
         }
-        const { data: existing } = await service
+        let existingQuery = service
           .from('social_connections')
           .select('id')
           .eq('user_id', userId)
-          .eq('platform', 'twitter')
-          .maybeSingle();
+          .eq('platform', 'twitter');
+        existingQuery = projectId
+          ? existingQuery.eq('project_id', projectId)
+          : existingQuery.is('project_id', null);
+        const { data: existing } = await existingQuery.maybeSingle();
+        let updateQuery = service.from('social_connections').update(row).eq('user_id', userId).eq('platform', 'twitter');
+        updateQuery = projectId
+          ? updateQuery.eq('project_id', projectId)
+          : updateQuery.is('project_id', null);
         const { error: fallbackError } = existing
-          ? await service.from('social_connections').update(row).eq('user_id', userId).eq('platform', 'twitter')
+          ? await updateQuery
           : await service.from('social_connections').insert(row);
         if (fallbackError) {
           console.warn('[SocialCallback] Twitter fallback save error:', fallbackError.message);
@@ -414,12 +434,15 @@ export class SocialCallbackController {
       }
 
       // Verify the row was persisted (avoids showing success when DB write didn't actually persist)
-      const { data: verified, error: verifyError } = await service
+      let verifyQuery = service
         .from('social_connections')
         .select('id')
         .eq('user_id', userId)
-        .eq('platform', 'twitter')
-        .maybeSingle();
+        .eq('platform', 'twitter');
+      verifyQuery = projectId
+        ? verifyQuery.eq('project_id', projectId)
+        : verifyQuery.is('project_id', null);
+      const { data: verified, error: verifyError } = await verifyQuery.maybeSingle();
 
       if (verifyError || !verified) {
         console.warn('[SocialCallback] Twitter row missing after save, retrying with insert:', verifyError?.message);

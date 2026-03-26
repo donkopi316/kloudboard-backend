@@ -255,7 +255,6 @@ export class SocialStatsService {
 
     const nowDate = new Date();
     const now = nowDate.toISOString();
-    const periodStart = this.getUtcDayStartIso(nowDate);
     let subscribersCount = 0;
     let totalViews = 0;
     let totalVideos = 0;
@@ -291,8 +290,21 @@ export class SocialStatsService {
       }
     }
 
-    // Also store a cumulative snapshot (lifetime totals) without period_start
-    const row = {
+    // Cumulative snapshot for latest-stats cards (Channel API lifetime subs/views/videos).
+    // period_start MUST stay NULL so this row never collides with daily analytics rows
+    // (same UTC day used to be upserted with summed revenue and lifetime totals, wiping
+    // correct per-day metrics from the chart).
+    const { error: deleteSnapshotError } = await supabase
+      .from('social_channel_stats')
+      .delete()
+      .eq('connection_id', ytConnectionId)
+      .is('period_start', null);
+
+    if (deleteSnapshotError) {
+      this.logger.warn('[refreshYouTubeStats] Delete snapshot error:', deleteSnapshotError.message);
+    }
+
+    const snapshotRow = {
       connection_id: ytConnectionId,
       subscribers_count: subscribersCount,
       total_views: totalViews,
@@ -303,19 +315,19 @@ export class SocialStatsService {
       likes_count: 0,
       comments_count: 0,
       shares_count: 0,
-      period_start: periodStart,
+      period_start: null,
       period_end: null,
       fetched_at: now,
     };
 
-    const { error: upsertError } = await supabase
+    const { error: insertSnapshotError } = await supabase
       .from('social_channel_stats')
-      .upsert(row, { onConflict: 'connection_id,period_start' });
+      .insert(snapshotRow);
 
-    if (upsertError) {
-      this.logger.warn('[refreshYouTubeStats] Upsert error:', upsertError.message);
+    if (insertSnapshotError) {
+      this.logger.warn('[refreshYouTubeStats] Snapshot insert error:', insertSnapshotError.message);
       throw new HttpException(
-        { error: 'save_failed', message: upsertError.message },
+        { error: 'save_failed', message: insertSnapshotError.message },
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
@@ -349,7 +361,7 @@ export class SocialStatsService {
   /**
    * Fetches daily YouTube Analytics data (views, subscribers gained, revenue, watch time)
    * and stores each day as a separate row in social_channel_stats with period_start set.
-   * Returns totals for the cumulative snapshot row.
+   * Returns summed metrics over the query window (for the separate snapshot row, not per-day).
    */
   private async fetchAndStoreDailyYouTubeAnalytics(
     accessToken: string,
@@ -1363,23 +1375,69 @@ export class SocialStatsService {
     }
   }
 
+  /**
+   * When the same platform exists twice (e.g. legacy project_id null + reconnect with project scope),
+   * keep a single row for the UI: prefer project-scoped for the active project, then account-wide null.
+   */
+  private preferSocialConnectionRow(a: any, b: any, projectId?: string): any {
+    const pid = projectId?.trim();
+    if (pid) {
+      const rank = (r: any) => {
+        if (r.project_id === pid) return 2;
+        if (r.project_id == null) return 1;
+        return 0;
+      };
+      const ra = rank(a);
+      const rb = rank(b);
+      if (rb !== ra) return rb > ra ? b : a;
+    }
+    const ta = new Date(a.updated_at || a.created_at || 0).getTime();
+    const tb = new Date(b.updated_at || b.created_at || 0).getTime();
+    return tb >= ta ? b : a;
+  }
+
+  private dedupeSocialConnectionsByPlatform(rows: any[], projectId?: string): any[] {
+    const map = new Map<string, any>();
+    for (const row of rows) {
+      const p = typeof row?.platform === 'string' ? row.platform.toLowerCase() : row?.platform;
+      if (!p) continue;
+      const normalized = { ...row, platform: p };
+      const existing = map.get(p);
+      if (!existing) {
+        map.set(p, normalized);
+        continue;
+      }
+      map.set(p, this.preferSocialConnectionRow(existing, normalized, projectId));
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime(),
+    );
+  }
+
   /** Get social connections for a user, optionally filtered by project (bypasses RLS for reliable data). */
   async getConnections(userId: string, projectId?: string) {
     const supabase = this.supabase.getServiceClient();
-    let query = supabase
+    const pid = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
+
+    const { data, error } = await supabase
       .from('social_connections')
       .select('*')
-      .eq('user_id', userId);
-    if (projectId) {
-      query = query.eq('project_id', projectId);
-    }
-    const { data, error } = await query.order('created_at', { ascending: true });
+      .eq('user_id', userId)
+      .order('created_at', { ascending: true });
+
     if (error) {
       this.logger.warn('[getConnections] Error:', error.message);
       return [];
     }
-    // Normalize platform to lowercase for consistent matching (e.g. "Twitter" -> "twitter")
-    return (data ?? []).map((row: any) => ({
+
+    let rows = data ?? [];
+    if (pid) {
+      rows = rows.filter((r: any) => r.project_id === pid || r.project_id == null);
+    }
+
+    const deduped = this.dedupeSocialConnectionsByPlatform(rows, pid);
+
+    return deduped.map((row: any) => ({
       ...row,
       platform: typeof row?.platform === 'string' ? row.platform.toLowerCase() : row?.platform,
       is_connected: row?.is_connected === true || !!row?.access_token,
