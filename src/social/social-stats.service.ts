@@ -2,6 +2,9 @@ import { Injectable, Logger, HttpException, HttpStatus } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
 import { SupabaseService } from '../supabase/supabase.service';
+import { fetchSocialOutbound } from './social-outbound-fetch';
+import { formatTikTokReachabilityMessage } from './social-network-hints';
+import * as dns from 'node:dns/promises';
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const YOUTUBE_CHANNELS_URL = 'https://www.googleapis.com/youtube/v3/channels';
@@ -10,6 +13,57 @@ const TWITTER_USERS_ME_URL = 'https://api.x.com/2/users/me';
 /** When we already know X API returns 403 (e.g. Free tier), skip calling again for this long. */
 const TWITTER_403_BACKOFF_MS = 60 * 60 * 1000; // 1 hour
 const TWITTER_403_ERROR_PREFIX = 'Stats unavailable (X API';
+
+type ErrWithCause = Error & { cause?: unknown };
+
+/** Undici/Node `fetch` throws `TypeError: fetch failed` with the real reason on `cause`. */
+function describeFetchNetworkError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const parts: string[] = [];
+  if (err.message && err.message !== 'fetch failed') {
+    parts.push(err.message);
+  }
+  let c: unknown = (err as ErrWithCause).cause;
+  let depth = 0;
+  while (c != null && depth < 5) {
+    if (c instanceof Error) {
+      if (c.message) parts.push(c.message);
+      c = (c as ErrWithCause).cause;
+    } else if (typeof c === 'object' && c !== null && 'code' in c) {
+      const code = (c as { code?: string }).code;
+      if (typeof code === 'string') parts.push(code);
+      break;
+    } else {
+      break;
+    }
+    depth++;
+  }
+  const s = parts.filter(Boolean).join(' — ');
+  return (s || 'fetch failed').slice(0, 600);
+}
+
+/** OAuth / credential problems — expected until the user reconnects; avoid WARN spam in cron. */
+function isCredentialRelatedRefreshFailure(err: unknown): boolean {
+  if (err instanceof HttpException) {
+    const status = err.getStatus();
+    if (status === HttpStatus.UNAUTHORIZED) return true;
+    const body = err.getResponse();
+    if (typeof body === 'object' && body !== null && 'error' in body) {
+      const code = (body as { error?: string }).error;
+      if (
+        code === 'token_refresh_failed' ||
+        code === 'token_expired' ||
+        code === 'no_connection'
+      ) {
+        return true;
+      }
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\binvalid_grant\b|reconnect your account|token expired|revoked|Unauthorized|Failed to refresh YouTube token|Failed to fetch TikTok|\bfetch failed\b/i.test(
+    msg,
+  );
+}
 /** TikTok Display API v2: user info (stats) endpoint. */
 const TIKTOK_USER_INFO_URL = 'https://open.tiktokapis.com/v2/user/info/';
 /** Instagram Graph API (Business accounts). */
@@ -76,7 +130,17 @@ export class SocialStatsService {
 
     if (!tokenRes.ok) {
       const errText = await tokenRes.text();
-      this.logger.warn(`[refreshYouTubeStats] Token refresh failed: ${tokenRes.status} ${errText}`);
+      const isRevoked =
+        tokenRes.status === 400 && /invalid_grant|revoked|expired/i.test(errText);
+      if (isRevoked) {
+        this.logger.debug(
+          `[refreshYouTubeStats] YouTube refresh token invalid or revoked (user should reconnect): ${errText.slice(0, 280)}`,
+        );
+      } else {
+        this.logger.warn(
+          `[refreshYouTubeStats] Token refresh failed: ${tokenRes.status} ${errText}`,
+        );
+      }
       throw new HttpException(
         { error: 'token_refresh_failed', message: 'Failed to refresh YouTube token' },
         HttpStatus.UNAUTHORIZED,
@@ -102,6 +166,15 @@ export class SocialStatsService {
 
     if (!channelsRes.ok) {
       const errText = await channelsRes.text();
+      if (channelsRes.status === 401) {
+        this.logger.debug(
+          `[refreshYouTubeStats] YouTube Data API 401 (reconnect may be required): ${errText.slice(0, 200)}`,
+        );
+        throw new HttpException(
+          { error: 'token_expired', message: 'YouTube access expired. Reconnect your account.' },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
       this.logger.warn(`[refreshYouTubeStats] YouTube API error: ${channelsRes.status} ${errText}`);
       throw new HttpException(
         { error: 'youtube_api_error', message: 'Failed to fetch YouTube channel data' },
@@ -419,7 +492,9 @@ export class SocialStatsService {
     if (!meRes.ok) {
       const errText = await meRes.text();
       if (meRes.status === 401) {
-        this.logger.warn(`[refreshTwitterStats] Twitter API error: ${meRes.status} ${errText}`);
+        this.logger.debug(
+          `[refreshTwitterStats] X API 401 — access token expired or revoked (user should reconnect): ${errText.slice(0, 200)}`,
+        );
         throw new HttpException(
           { error: 'token_expired', message: 'X (Twitter) token expired. Please reconnect your account.' },
           HttpStatus.UNAUTHORIZED,
@@ -570,18 +645,53 @@ export class SocialStatsService {
     const url = new URL(TIKTOK_USER_INFO_URL);
     url.searchParams.set('fields', fields);
 
-    const res = await fetch(url.toString(), {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-      },
-    });
+    const reqUrl = url.toString();
+    const fetchTikTok = () =>
+      fetchSocialOutbound(reqUrl, {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+
+    let res: Awaited<ReturnType<typeof fetchSocialOutbound>>;
+    try {
+      res = await fetchTikTok();
+    } catch (firstErr) {
+      this.logger.debug(
+        `[refreshTikTokStats] First request failed, retrying once: ${describeFetchNetworkError(firstErr)}`,
+      );
+      await new Promise((r) => setTimeout(r, 1500));
+      try {
+        res = await fetchTikTok();
+      } catch (secondErr) {
+        const detail = describeFetchNetworkError(secondErr);
+        this.logger.warn(`[refreshTikTokStats] Network error (TikTok API unreachable): ${detail}`);
+        try {
+          const lookedUp = await dns.lookup('open.tiktokapis.com', { all: true });
+          this.logger.warn(
+            `[refreshTikTokStats] DNS open.tiktokapis.com -> ${JSON.stringify(lookedUp)} (if you see 10.x/192.168.x here, fix hosts/VPN/proxy)`,
+          );
+        } catch (dnsErr) {
+          this.logger.warn(
+            `[refreshTikTokStats] DNS lookup open.tiktokapis.com failed: ${(dnsErr as Error)?.message}`,
+          );
+        }
+        throw new HttpException(
+          {
+            error: 'tiktok_network_error',
+            message: formatTikTokReachabilityMessage(detail),
+          },
+          HttpStatus.BAD_GATEWAY,
+        );
+      }
+    }
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      this.logger.warn(
-        `[refreshTikTokStats] TikTok API error: ${res.status} ${errText}`,
-      );
       if (res.status === 401) {
+        this.logger.debug(
+          `[refreshTikTokStats] TikTok API 401 — token expired (user should reconnect): ${errText.slice(0, 200)}`,
+        );
         throw new HttpException(
           {
             error: 'token_expired',
@@ -590,13 +700,16 @@ export class SocialStatsService {
           HttpStatus.UNAUTHORIZED,
         );
       }
+      this.logger.warn(
+        `[refreshTikTokStats] TikTok API error: ${res.status} ${errText}`,
+      );
       throw new HttpException(
         { error: 'tiktok_api_error', message: 'Failed to fetch TikTok profile data' },
         HttpStatus.BAD_GATEWAY,
       );
     }
 
-    const json = (await res.json()) as {
+    let json: {
       data?: {
         user?: {
           open_id?: string;
@@ -610,6 +723,15 @@ export class SocialStatsService {
         };
       };
     };
+    try {
+      json = (await res.json()) as typeof json;
+    } catch {
+      this.logger.warn('[refreshTikTokStats] Failed to parse TikTok JSON response');
+      throw new HttpException(
+        { error: 'tiktok_api_error', message: 'Invalid JSON from TikTok API' },
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
 
     const user = json?.data?.user;
     if (!user) {
@@ -710,13 +832,16 @@ export class SocialStatsService {
     const profileRes = await fetch(profileUrl);
     if (!profileRes.ok) {
       const errBody = await profileRes.text().catch(() => '');
-      this.logger.warn(`[refreshInstagramStats] Profile API error: ${profileRes.status} ${errBody}`);
       if (profileRes.status === 401) {
+        this.logger.debug(
+          `[refreshInstagramStats] Instagram Graph 401 — token expired (user should reconnect): ${errBody.slice(0, 200)}`,
+        );
         throw new HttpException(
           { error: 'token_expired', message: 'Instagram token expired. Please reconnect your account.' },
           HttpStatus.UNAUTHORIZED,
         );
       }
+      this.logger.warn(`[refreshInstagramStats] Profile API error: ${profileRes.status} ${errBody}`);
       throw new HttpException(
         { error: 'instagram_api_error', message: 'Failed to fetch Instagram profile' },
         HttpStatus.BAD_GATEWAY,
@@ -830,6 +955,7 @@ export class SocialStatsService {
 
     let done = 0;
     let failed = 0;
+    let credentialFailures = 0;
     for (const [userId, platforms] of byUser) {
       for (const { platform, connectionId } of platforms) {
         try {
@@ -840,12 +966,26 @@ export class SocialStatsService {
           done++;
         } catch (e) {
           failed++;
+          const credential = isCredentialRelatedRefreshFailure(e);
+          if (credential) credentialFailures++;
           const nowDate = new Date();
           const now = nowDate.toISOString();
           const periodStart = this.getUtcDayStartIso(nowDate);
-          const err = e as any;
-          const errCode = err?.response?.error ?? 'refresh_failed';
-          const errMsg = err?.response?.message ?? err?.message ?? 'Social stats refresh failed';
+          let errCode = 'refresh_failed';
+          let errMsg = 'Social stats refresh failed';
+          if (e instanceof HttpException) {
+            const body = e.getResponse();
+            if (typeof body === 'object' && body !== null) {
+              const o = body as { error?: string; message?: string };
+              if (typeof o.error === 'string') errCode = o.error;
+              if (typeof o.message === 'string') errMsg = o.message;
+            }
+          } else if (e instanceof Error) {
+            errMsg =
+              /^fetch failed$/i.test(e.message.trim())
+                ? describeFetchNetworkError(e)
+                : e.message;
+          }
           const connectionError = `${errCode}: ${String(errMsg)}`.slice(0, 1000);
 
           // Prevent analytics from showing a blank window by storing a fallback snapshot row
@@ -899,13 +1039,26 @@ export class SocialStatsService {
             );
           }
 
-          this.logger.warn(
-            `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${String((e as Error)?.message ?? e)}`,
-          );
+          if (credential) {
+            this.logger.debug(
+              `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${String((e as Error)?.message ?? e)}`,
+            );
+          } else {
+            this.logger.warn(
+              `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${String((e as Error)?.message ?? e)}`,
+            );
+          }
         }
       }
     }
-    this.logger.log(`[refreshAllUsersSocialStats] Done: ${done} refreshed, ${failed} failed`);
+    const summary = `[refreshAllUsersSocialStats] Done: ${done} refreshed, ${failed} failed`;
+    if (credentialFailures > 0) {
+      this.logger.log(
+        `${summary}. ${credentialFailures} failure(s) are expired/revoked OAuth tokens — users should reconnect in Settings; set LOG_LEVEL=debug for per-connection detail.`,
+      );
+    } else {
+      this.logger.log(summary);
+    }
   }
 
   /** Get social connections for a user, optionally filtered by project (bypasses RLS for reliable data). */
