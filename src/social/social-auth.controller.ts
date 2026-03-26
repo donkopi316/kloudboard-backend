@@ -34,8 +34,12 @@ const OAUTH_CONFIGS: Record<string, { authUrl: string; scopes: string[]; clientI
     scopes: ['instagram_basic', 'pages_show_list', 'instagram_manage_insights'],
     clientIdEnv: 'INSTAGRAM_CLIENT_ID',
   },
-  // TikTok: needs user.info.stats for follower_count/likes_count/video_count and user.info.basic/profile for display name, avatar, profile link.
-  tiktok: { authUrl: 'https://www.tiktok.com/v2/auth/authorize/', scopes: ['user.info.basic', 'user.info.stats', 'video.list'], clientIdEnv: 'TIKTOK_CLIENT_ID' },
+  // TikTok: user.info.basic (open_id), user.info.profile (username, display_name, avatar, profile link), user.info.stats (counts), video.list.
+  tiktok: {
+    authUrl: 'https://www.tiktok.com/v2/auth/authorize/',
+    scopes: ['user.info.basic', 'user.info.profile', 'user.info.stats', 'video.list'],
+    clientIdEnv: 'TIKTOK_CLIENT_ID',
+  },
   facebook: { authUrl: 'https://www.facebook.com/v17.0/dialog/oauth', scopes: ['pages_show_list', 'pages_read_engagement', 'read_insights'], clientIdEnv: 'FACEBOOK_CLIENT_ID' },
   // X OAuth 2.0: use x.com (avoids "connection refused" in environments where twitter.com is blocked or unreachable).
   twitter: { authUrl: 'https://x.com/i/oauth2/authorize', scopes: ['users.read'], clientIdEnv: 'TWITTER_CLIENT_ID' },
