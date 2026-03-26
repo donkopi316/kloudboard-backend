@@ -919,7 +919,7 @@ export class SocialStatsService {
     let refreshedForUserInfo = false;
     let user: TikTokProfileUser;
 
-    for (;;) {
+    for (; ;) {
       const res = await fetchTikTokUserInfoWithRetry(accessToken);
       const bodyText = await res.text().catch(() => '');
 
@@ -976,7 +976,9 @@ export class SocialStatsService {
           );
           const msg = !hasRefresh
             ? 'TikTok login is out of date and there is no refresh token stored. Disconnect TikTok and connect again.'
-            : 'TikTok token expired. Please disconnect and reconnect your account.';
+            : refreshedForUserInfo
+              ? 'TikTok still returned unauthorized after refreshing the access token. Disconnect TikTok and connect again, and ensure server TIKTOK_CLIENT_ID / TIKTOK_CLIENT_SECRET match your TikTok Developer app.'
+              : 'TikTok token expired. Please disconnect and reconnect your account.';
           throw new HttpException({ error: 'token_expired', message: msg }, HttpStatus.UNAUTHORIZED);
         }
         this.logger.warn(`[refreshTikTokStats] TikTok API error: ${res.status} ${bodyText}`);
