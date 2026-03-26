@@ -66,6 +66,7 @@ function isCredentialRelatedRefreshFailure(err: unknown): boolean {
 }
 /** TikTok Display API v2: user info (stats) endpoint. */
 const TIKTOK_USER_INFO_URL = 'https://open.tiktokapis.com/v2/user/info/';
+const TIKTOK_TOKEN_URL = 'https://open.tiktokapis.com/v2/oauth/token/';
 /** Instagram Graph API (Business accounts). */
 const FACEBOOK_GRAPH_URL = 'https://graph.facebook.com/v17.0';
 
@@ -607,6 +608,114 @@ export class SocialStatsService {
   }
 
   /**
+   * Exchange TikTok refresh_token for a new access_token and persist to social_connections.
+   */
+  private async refreshTikTokAccessToken(
+    supabase: ReturnType<SupabaseService['getServiceClient']>,
+    connection: { id: string; refresh_token: string },
+  ): Promise<string> {
+    const clientKey =
+      this.config.get<string>('TIKTOK_CLIENT_ID')?.trim() ||
+      this.config.get<string>('NEXT_PUBLIC_TIKTOK_CLIENT_ID')?.trim();
+    const clientSecret = this.config.get<string>('TIKTOK_CLIENT_SECRET')?.trim();
+    if (!clientKey || !clientSecret) {
+      this.logger.warn('[refreshTikTokAccessToken] TikTok OAuth credentials missing');
+      throw new HttpException(
+        { error: 'not_configured', message: 'TikTok OAuth is not configured' },
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    const body = new URLSearchParams({
+      client_key: clientKey,
+      client_secret: clientSecret,
+      grant_type: 'refresh_token',
+      refresh_token: connection.refresh_token,
+    });
+
+    let tokenRes: Response;
+    try {
+      tokenRes = await fetch(TIKTOK_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
+    } catch (e) {
+      this.logger.warn(
+        `[refreshTikTokAccessToken] Network error: ${describeFetchNetworkError(e)}`,
+      );
+      throw new HttpException(
+        {
+          error: 'token_refresh_failed',
+          message: 'Could not reach TikTok to refresh your token. Try again or reconnect TikTok.',
+        },
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+
+    const tokenBody = await tokenRes.text().catch(() => '');
+    if (!tokenRes.ok) {
+      this.logger.debug(
+        `[refreshTikTokAccessToken] Refresh failed ${tokenRes.status}: ${tokenBody.slice(0, 280)}`,
+      );
+      throw new HttpException(
+        {
+          error: 'token_expired',
+          message: 'TikTok token expired. Please disconnect and reconnect your account.',
+        },
+        HttpStatus.UNAUTHORIZED,
+      );
+    }
+
+    let parsed: {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+    try {
+      parsed = JSON.parse(tokenBody) as typeof parsed;
+    } catch {
+      throw new HttpException(
+        { error: 'token_refresh_failed', message: 'Invalid token response from TikTok' },
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+
+    const accessToken = parsed.access_token;
+    if (!accessToken) {
+      throw new HttpException(
+        { error: 'token_refresh_failed', message: 'TikTok did not return an access token' },
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+
+    const expiresIn = parsed.expires_in ?? 86_400;
+    const tokenExpiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+    const newRefresh = parsed.refresh_token ?? connection.refresh_token;
+    const nowIso = new Date().toISOString();
+
+    const { error: updateError } = await supabase
+      .from('social_connections')
+      .update({
+        access_token: accessToken,
+        refresh_token: newRefresh,
+        token_expires_at: tokenExpiresAt,
+        updated_at: nowIso,
+      })
+      .eq('id', connection.id);
+
+    if (updateError) {
+      this.logger.warn(`[refreshTikTokAccessToken] DB update failed: ${updateError.message}`);
+      throw new HttpException(
+        { error: 'save_failed', message: 'Failed to save refreshed TikTok token' },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    return accessToken;
+  }
+
+  /**
    * Refresh TikTok stats for a user. Uses Display API v2 /user/info/ endpoint.
    * Requires user.info.stats scope (for follower_count, likes_count, video_count)
    * and user.info.basic/profile for display information.
@@ -628,7 +737,32 @@ export class SocialStatsService {
       );
     }
 
-    const accessToken = connection.access_token as string;
+    let accessToken = connection.access_token as string;
+
+    const expiresAtMs = connection.token_expires_at
+      ? new Date(connection.token_expires_at as string).getTime()
+      : NaN;
+    const needsProactiveRefresh =
+      Boolean(connection.refresh_token) &&
+      !Number.isNaN(expiresAtMs) &&
+      expiresAtMs < Date.now() + 120_000;
+
+    if (needsProactiveRefresh && connection.refresh_token) {
+      try {
+        accessToken = await this.refreshTikTokAccessToken(supabase, {
+          id: connection.id,
+          refresh_token: connection.refresh_token as string,
+        });
+      } catch (e) {
+        if (e instanceof HttpException && e.getStatus() === HttpStatus.UNAUTHORIZED) {
+          throw e;
+        }
+        this.logger.debug(
+          `[refreshTikTokStats] Proactive token refresh failed, will try stored access token: ${e instanceof Error ? e.message : String(e)}`,
+        );
+        accessToken = connection.access_token as string;
+      }
+    }
 
     // Request stats + profile fields. Requires user.info.stats and user.info.basic/profile scopes.
     const fields = [
@@ -646,23 +780,23 @@ export class SocialStatsService {
     url.searchParams.set('fields', fields);
 
     const reqUrl = url.toString();
-    const fetchTikTok = () =>
+    const fetchTikTok = (token: string) =>
       fetchSocialOutbound(reqUrl, {
         headers: {
-          Authorization: `Bearer ${accessToken}`,
+          Authorization: `Bearer ${token}`,
         },
       });
 
     let res: Awaited<ReturnType<typeof fetchSocialOutbound>>;
     try {
-      res = await fetchTikTok();
+      res = await fetchTikTok(accessToken);
     } catch (firstErr) {
       this.logger.debug(
         `[refreshTikTokStats] First request failed, retrying once: ${describeFetchNetworkError(firstErr)}`,
       );
       await new Promise((r) => setTimeout(r, 1500));
       try {
-        res = await fetchTikTok();
+        res = await fetchTikTok(accessToken);
       } catch (secondErr) {
         const detail = describeFetchNetworkError(secondErr);
         this.logger.warn(`[refreshTikTokStats] Network error (TikTok API unreachable): ${detail}`);
@@ -682,6 +816,31 @@ export class SocialStatsService {
             message: formatTikTokReachabilityMessage(detail),
           },
           HttpStatus.BAD_GATEWAY,
+        );
+      }
+    }
+
+    if (!res.ok && res.status === 401 && connection.refresh_token) {
+      await res.text().catch(() => '');
+      try {
+        accessToken = await this.refreshTikTokAccessToken(supabase, {
+          id: connection.id,
+          refresh_token: connection.refresh_token as string,
+        });
+        res = await fetchTikTok(accessToken);
+      } catch (refreshErr) {
+        if (refreshErr instanceof HttpException) {
+          throw refreshErr;
+        }
+        this.logger.warn(
+          `[refreshTikTokStats] Unexpected error during token refresh: ${refreshErr instanceof Error ? refreshErr.message : String(refreshErr)}`,
+        );
+        throw new HttpException(
+          {
+            error: 'token_expired',
+            message: 'TikTok token expired. Please disconnect and reconnect your account.',
+          },
+          HttpStatus.UNAUTHORIZED,
         );
       }
     }
