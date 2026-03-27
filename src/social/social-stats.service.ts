@@ -10,11 +10,43 @@ const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const YOUTUBE_CHANNELS_URL = 'https://www.googleapis.com/youtube/v3/channels';
 const YOUTUBE_ANALYTICS_REPORTS_URL = 'https://youtubeanalytics.googleapis.com/v2/reports';
 const TWITTER_USERS_ME_URL = 'https://api.x.com/2/users/me';
+const TWITTER_TOKEN_URL = 'https://api.x.com/2/oauth2/token';
 /** When we already know X API returns 403 (e.g. Free tier), skip calling again for this long. */
 const TWITTER_403_BACKOFF_MS = 60 * 60 * 1000; // 1 hour
 const TWITTER_403_ERROR_PREFIX = 'Stats unavailable (X API';
+const TWITTER_TOKEN_REFRESH_SLACK_MS = 120_000; // refresh access_token if it expires within 2 min
+
 
 type ErrWithCause = Error & { cause?: unknown };
+
+/** Best-effort parse of X API error JSON for logs and user-facing hints. */
+function parseTwitterApiErrorHint(body: string): string {
+  const t = body.trim();
+  if (!t) return '';
+  try {
+    const j = JSON.parse(t) as {
+      detail?: string;
+      title?: string;
+      error?: string;
+      error_description?: string;
+      reason?: string;
+      errors?: Array<{ message?: string }>;
+    };
+    const fromErrors = j.errors?.[0]?.message;
+    const hint = (
+      j.detail ||
+      j.error_description ||
+      j.title ||
+      j.error ||
+      j.reason ||
+      fromErrors ||
+      ''
+    ).trim();
+    return hint.length > 600 ? `${hint.slice(0, 597)}...` : hint;
+  } catch {
+    return t.length > 400 ? `${t.slice(0, 397)}...` : t;
+  }
+}
 
 /** TikTok OAuth token endpoint returns JSON with error_description on failure. */
 function parseTikTokOAuthTokenErrorMessage(body: string): string | undefined {
@@ -514,14 +546,19 @@ export class SocialStatsService {
     return Math.round((estimatedMonthlyViews / 1000) * cpm);
   }
 
-  async refreshTwitterStats(userId: string, options?: { force?: boolean; projectId?: string }): Promise<void> {
+  async refreshTwitterStats(
+    userId: string,
+    options?: { force?: boolean; projectId?: string },
+  ): Promise<{ twitterPartialMetrics?: true } | undefined> {
     while (true) {
       const existing = this.twitterRefreshLocks.get(userId);
       if (!existing) break;
       await existing;
     }
     let resolve!: () => void;
-    const promise = new Promise<void>((r) => { resolve = r; });
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
     this.twitterRefreshLocks.set(userId, promise);
     try {
       return await this.doRefreshTwitterStats(userId, options?.force ?? false, options?.projectId);
@@ -531,17 +568,93 @@ export class SocialStatsService {
     }
   }
 
+  /**
+   * Refresh X OAuth access_token when missing or near expiry (needs offline.access + refresh_token).
+   */
+  private async refreshTwitterAccessTokenIfNeeded(
+    supabase: ReturnType<SupabaseService['getServiceClient']>,
+    connectionId: string,
+    accessToken: string,
+    refreshToken: string | null | undefined,
+    tokenExpiresAtRaw: unknown,
+  ): Promise<string> {
+    if (!refreshToken || typeof refreshToken !== 'string' || refreshToken.length === 0) {
+      return accessToken;
+    }
+    let expiresMs = 0;
+    if (typeof tokenExpiresAtRaw === 'string' && tokenExpiresAtRaw) {
+      const d = new Date(tokenExpiresAtRaw).getTime();
+      if (!Number.isNaN(d)) expiresMs = d;
+    }
+    if (expiresMs > Date.now() + TWITTER_TOKEN_REFRESH_SLACK_MS) {
+      return accessToken;
+    }
+    const clientId = this.config.get<string>('TWITTER_CLIENT_ID')?.trim();
+    const clientSecret = this.config.get<string>('TWITTER_CLIENT_SECRET')?.trim();
+    if (!clientId || !clientSecret) {
+      this.logger.debug('[refreshTwitterStats] Skip token refresh: TWITTER_CLIENT_ID/SECRET not set');
+      return accessToken;
+    }
+    const body = new URLSearchParams({
+      refresh_token: refreshToken,
+      grant_type: 'refresh_token',
+    });
+    const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+    let tokenRes: Response;
+    try {
+      tokenRes = await fetch(TWITTER_TOKEN_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Authorization: `Basic ${basicAuth}`,
+        },
+        body: body.toString(),
+      });
+    } catch (e) {
+      this.logger.warn(`[refreshTwitterStats] Token refresh network error: ${(e as Error)?.message}`);
+      return accessToken;
+    }
+    if (!tokenRes.ok) {
+      const txt = await tokenRes.text();
+      this.logger.warn(`[refreshTwitterStats] Token refresh failed ${tokenRes.status}: ${txt.slice(0, 400)}`);
+      return accessToken;
+    }
+    const tokens = (await tokenRes.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+    const newAccess = tokens.access_token;
+    if (!newAccess) {
+      return accessToken;
+    }
+    const expiresIn = tokens.expires_in ?? 7200;
+    const newExpiresIso = new Date(Date.now() + expiresIn * 1000).toISOString();
+    const newRefresh = tokens.refresh_token ?? refreshToken;
+    await supabase
+      .from('social_connections')
+      .update({
+        access_token: newAccess,
+        refresh_token: newRefresh,
+        token_expires_at: newExpiresIso,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', connectionId);
+    this.logger.debug(`[refreshTwitterStats] Refreshed X access token for connection ${connectionId}`);
+    return newAccess;
+  }
+
   private async doRefreshTwitterStats(
     userId: string,
     forceRetry = false,
     projectId?: string,
-  ): Promise<void> {
+  ): Promise<{ twitterPartialMetrics?: true } | undefined> {
     const supabase = this.supabase.getServiceClient();
     const { data: connection, error: connError } = await this.fetchSocialConnectionForStatsRefresh(
       userId,
       'twitter',
       projectId,
-      'id, access_token, connection_error, last_sync_at',
+      'id, access_token, refresh_token, token_expires_at, connection_error, last_sync_at',
     );
 
     if (connError || !connection?.access_token) {
@@ -552,8 +665,17 @@ export class SocialStatsService {
       );
     }
 
-    const twitterAccessToken = connection.access_token as string;
+    let twitterAccessToken = connection.access_token as string;
     const twitterConnectionId = connection.id as string;
+    const storedRefresh = connection.refresh_token as string | null | undefined;
+
+    twitterAccessToken = await this.refreshTwitterAccessTokenIfNeeded(
+      supabase,
+      twitterConnectionId,
+      twitterAccessToken,
+      storedRefresh,
+      connection.token_expires_at,
+    );
 
     const already403 =
       typeof connection.connection_error === 'string' &&
@@ -564,27 +686,43 @@ export class SocialStatsService {
         ? new Date(lastSyncRaw).getTime()
         : 0;
     if (!forceRetry && already403 && Date.now() - lastSync < TWITTER_403_BACKOFF_MS) {
-      return;
+      return undefined;
     }
 
-    const meUrl = `${TWITTER_USERS_ME_URL}?user.fields=public_metrics,profile_image_url,username,name`;
-    const meRes = await fetch(meUrl, {
+    const meUrlFull = `${TWITTER_USERS_ME_URL}?user.fields=public_metrics,profile_image_url,username,name`;
+    let meRes = await fetch(meUrlFull, {
       headers: { Authorization: `Bearer ${twitterAccessToken}` },
     });
 
-    if (!meRes.ok) {
-      const errText = await meRes.text();
-      if (meRes.status === 401) {
+    if (meRes.status === 403) {
+      const errText403 = await meRes.text();
+      const minimalUrl = `${TWITTER_USERS_ME_URL}?user.fields=id,username,name,profile_image_url`;
+      const meMinimal = await fetch(minimalUrl, {
+        headers: { Authorization: `Bearer ${twitterAccessToken}` },
+      });
+      if (meMinimal.status === 401) {
+        const t = await meMinimal.text();
         this.logger.debug(
-          `[refreshTwitterStats] X API 401 — access token expired or revoked (user should reconnect): ${errText.slice(0, 200)}`,
+          `[refreshTwitterStats] X API 401 on minimal /users/me (reconnect): ${t.slice(0, 200)}`,
         );
         throw new HttpException(
           { error: 'token_expired', message: 'X (Twitter) token expired. Please reconnect your account.' },
           HttpStatus.UNAUTHORIZED,
         );
       }
-      if (meRes.status === 403) {
-        this.logger.log('[refreshTwitterStats] X API 403 – stats not available for this app (e.g. Free tier). Saving zero stats; will skip API calls for 1h.');
+      if (meMinimal.ok) {
+        const meDataPartial = (await meMinimal.json()) as {
+          data?: {
+            id?: string;
+            name?: string;
+            username?: string;
+            profile_image_url?: string;
+          };
+        };
+        const user = meDataPartial.data;
+        this.logger.warn(
+          `[refreshTwitterStats] X API allowed /users/me without public_metrics; metrics blocked. First 403 body: ${errText403.slice(0, 500)}`,
+        );
         const nowDate = new Date();
         const now = nowDate.toISOString();
         const periodStart = this.getUtcDayStartIso(nowDate);
@@ -607,15 +745,78 @@ export class SocialStatsService {
           .from('social_channel_stats')
           .upsert(zeroRow, { onConflict: 'connection_id,period_start' })
           .then(() => ({}), () => ({}));
+        const partialMsg =
+          'Profile synced; follower and post counts need X API access to user metrics (public_metrics). Check developer portal / billing, then Reconnect.';
         await supabase
           .from('social_connections')
           .update({
             last_sync_at: now,
-            connection_error: 'Stats unavailable (X API access level). Upgrade app in X Developer Portal if needed.',
+            connection_error: partialMsg,
+            updated_at: now,
+            ...(user?.username && { platform_username: user.username }),
+            ...(user?.name && { platform_display_name: user.name }),
+            ...(user?.profile_image_url && { platform_avatar_url: user.profile_image_url }),
+            ...(user?.username && { channel_url: `https://x.com/${user.username}` }),
+          })
+          .eq('id', twitterConnectionId);
+        return { twitterPartialMetrics: true };
+      }
+      meRes = new Response(errText403, { status: 403, statusText: 'Forbidden' });
+    }
+
+    if (!meRes.ok) {
+      const errText = await meRes.text();
+      if (meRes.status === 401) {
+        this.logger.debug(
+          `[refreshTwitterStats] X API 401 — access token expired or revoked (user should reconnect): ${errText.slice(0, 200)}`,
+        );
+        throw new HttpException(
+          { error: 'token_expired', message: 'X (Twitter) token expired. Please reconnect your account.' },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+      if (meRes.status === 403) {
+        const hint = parseTwitterApiErrorHint(errText);
+        this.logger.warn(
+          `[refreshTwitterStats] X API 403 — ${hint || errText.slice(0, 300)}`,
+        );
+        const nowDate = new Date();
+        const now = nowDate.toISOString();
+        const periodStart = this.getUtcDayStartIso(nowDate);
+        const zeroRow = {
+          connection_id: twitterConnectionId,
+          subscribers_count: 0,
+          total_views: 0,
+          total_watch_hours: 0,
+          total_videos: 0,
+          estimated_revenue: 0,
+          ad_revenue: 0,
+          likes_count: 0,
+          comments_count: 0,
+          shares_count: 0,
+          period_start: periodStart,
+          period_end: null,
+          fetched_at: now,
+        };
+        await supabase
+          .from('social_channel_stats')
+          .upsert(zeroRow, { onConflict: 'connection_id,period_start' })
+          .then(() => ({}), () => ({}));
+        const userMsg =
+          `${TWITTER_403_ERROR_PREFIX} access level). Upgrade or fund your app in the X developer console. Reconnect after changes.` +
+          (hint ? ` X: ${hint}` : '');
+        await supabase
+          .from('social_connections')
+          .update({
+            last_sync_at: now,
+            connection_error: userMsg.slice(0, 2000),
             updated_at: now,
           })
           .eq('id', twitterConnectionId);
-        return;
+        throw new HttpException(
+          { error: 'twitter_api_forbidden', message: userMsg.slice(0, 2000) },
+          HttpStatus.FORBIDDEN,
+        );
       }
       this.logger.warn(`[refreshTwitterStats] Twitter API error: ${meRes.status} ${errText}`);
       throw new HttpException(
@@ -687,6 +888,7 @@ export class SocialStatsService {
       .eq('id', twitterConnectionId);
 
     this.logger.log(`[refreshTwitterStats] Refreshed stats for connection ${twitterConnectionId}`);
+    return undefined;
   }
 
   /**

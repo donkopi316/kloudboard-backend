@@ -41,8 +41,12 @@ const OAUTH_CONFIGS: Record<string, { authUrl: string; scopes: string[]; clientI
     clientIdEnv: 'TIKTOK_CLIENT_ID',
   },
   facebook: { authUrl: 'https://www.facebook.com/v17.0/dialog/oauth', scopes: ['pages_show_list', 'pages_read_engagement', 'read_insights'], clientIdEnv: 'FACEBOOK_CLIENT_ID' },
-  // X OAuth 2.0: use x.com (avoids "connection refused" in environments where twitter.com is blocked or unreachable).
-  twitter: { authUrl: 'https://x.com/i/oauth2/authorize', scopes: ['users.read'], clientIdEnv: 'TWITTER_CLIENT_ID' },
+  // X OAuth 2.0: offline.access issues a refresh_token; tweet.read pairs with users.read for v2 user reads per X docs.
+  twitter: {
+    authUrl: 'https://x.com/i/oauth2/authorize',
+    scopes: ['users.read', 'tweet.read', 'offline.access'],
+    clientIdEnv: 'TWITTER_CLIENT_ID',
+  },
 };
 
 /** RFC 7636 PKCE: base64url-encoded SHA256 of verifier, no padding (X API rejects padded code_challenge with 400). */
@@ -214,7 +218,11 @@ export class SocialAuthController {
     if (p === 'youtube') {
       await this.statsService.refreshYouTubeStats(userId, pid);
     } else if (p === 'twitter') {
-      await this.statsService.refreshTwitterStats(userId, { force: forceRetry, projectId: pid });
+      const twitterMeta = await this.statsService.refreshTwitterStats(userId, {
+        force: forceRetry,
+        projectId: pid,
+      });
+      return { ok: true, ...(twitterMeta ?? {}) };
     } else if (p === 'tiktok') {
       await this.statsService.refreshTikTokStats(userId, pid);
     } else if (p === 'instagram') {

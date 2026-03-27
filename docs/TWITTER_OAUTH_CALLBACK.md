@@ -46,6 +46,7 @@ For local dev with `BACKEND_URL=http://localhost:5000`, the redirect URI is:
 3. **User authentication settings (avoid 400 on authorize)**
    - In the app → **User authentication settings** → ensure **OAuth 2.0** is enabled and set up.
    - Set **App permissions** to at least **Read** (needed for `users.read` and `tweet.read`).
+   - The backend requests **`offline.access`** so X issues a **refresh_token** (long-lived sync). Reconnect X after changing scopes.
    - If you use “Log in with X”, set **Website URL** to your app origin (e.g. `http://localhost:3000` or `http://127.0.0.1:3000` for local dev). Some 400 errors come from a missing or mismatched Website URL.
    - The backend uses **twitter.com** for the authorize URL (not x.com) to reduce 400s from X’s internal API.
 
