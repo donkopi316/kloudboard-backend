@@ -462,7 +462,7 @@ export class EconomyService {
 
       if (error) {
         console.warn('[My Earnings] getPayoutLines query error:', error.message);
-        return { payout_lines: [], total: 0 };
+        throw new InternalServerErrorException(`Failed to fetch payout lines: ${error.message}`);
       }
 
       let payoutLines = rawLines;
@@ -538,7 +538,7 @@ export class EconomyService {
       return { payout_lines: payoutLines || [], total: payoutLines?.length ?? 0 };
     } catch (err) {
       console.warn('[My Earnings] getPayoutLines error:', err instanceof Error ? err.message : err);
-      return { payout_lines: [], total: 0 };
+      throw err;
     }
   }
 
