@@ -31,7 +31,7 @@ export class BoardsController {
   ) { }
 
   @Get()
-  @Header('Cache-Control', 'private, max-age=15, stale-while-revalidate=30')
+  @Header('Cache-Control', 'private, no-store')
   async getBoards(
     @Param('projectId') projectId: string,
     @Request() req: any,
@@ -49,6 +49,7 @@ export class BoardsController {
   }
 
   @Get('summary')
+  @Header('Cache-Control', 'private, no-store')
   async getBoardsSummary(
     @Param('projectId') projectId: string,
     @Request() req: any,
@@ -82,16 +83,21 @@ export class BoardsController {
 
     const boardIds = boards.map((b: any) => b.id);
 
-    // Fetch board members separately (may not exist yet)
-    let allBoardMembers: any[] = [];
-    try {
-      const { data: bm } = await service.from('board_members').select('board_id, user_id').in('board_id', boardIds);
-      allBoardMembers = bm || [];
-    } catch { /* table may not exist */ }
-
-    // Get project owner
-    const { data: project } = await service.from('projects').select('user_id').eq('id', projectId).single();
-    const ownerUserId = project?.user_id;
+    const [allBoardMembers, projectResult] = await Promise.all([
+      (async () => {
+        try {
+          const { data: bm } = await service
+            .from('board_members')
+            .select('board_id, user_id')
+            .in('board_id', boardIds);
+          return bm || [];
+        } catch {
+          return [];
+        }
+      })(),
+      service.from('projects').select('user_id').eq('id', projectId).single(),
+    ]);
+    const ownerUserId = projectResult.data?.user_id;
 
     // Map video IDs for activity lookup
     const videoIds = allVideos.map((v: any) => v.id);
@@ -164,29 +170,93 @@ export class BoardsController {
       };
     });
 
-    // ── Recent activity from video_activity table ──
-    let recentActivity: any[] = [];
+    const allTeamUserIds = [
+      ...new Set([
+        ...(ownerUserId ? [ownerUserId] : []),
+        ...members.map((m: any) => m.user_id),
+      ]),
+    ];
+
+    // ── Recent activity, team directory, and team activity counts in parallel (4 round-trips → 1 wave) ──
+    let activityQueryPromise = Promise.resolve({ data: [] as any[] | null });
     if (videoIds.length > 0) {
-      let activityQuery = service
+      let q = service
         .from('video_activity')
         .select('id, video_id, user_id, action_type, entity_type, details, created_at')
         .in('video_id', videoIds)
         .order('created_at', { ascending: false })
         .limit(activityLimit);
+      if (actionFilter) q = q.eq('action_type', actionFilter);
+      if (userFilter) q = q.eq('user_id', userFilter);
+      activityQueryPromise = Promise.resolve(q);
+    }
 
-      if (actionFilter) activityQuery = activityQuery.eq('action_type', actionFilter);
-      if (userFilter) activityQuery = activityQuery.eq('user_id', userFilter);
+    const teamUsersPromise =
+      allTeamUserIds.length > 0
+        ? Promise.resolve(
+            service
+              .from('users')
+              .select('id, email, full_name, avatar_url')
+              .in('id', allTeamUserIds),
+          )
+        : Promise.resolve({ data: [] as any[] | null });
 
-      const { data: activityRows } = await activityQuery;
-      const rawActivity = activityRows || [];
+    const todayActivityPromise =
+      videoIds.length > 0 && allTeamUserIds.length > 0
+        ? Promise.resolve(
+            service
+              .from('video_activity')
+              .select('user_id, action_type, created_at')
+              .in('video_id', videoIds)
+              .gte('created_at', todayStart)
+              .in('user_id', allTeamUserIds),
+          )
+        : Promise.resolve({ data: [] as any[] | null });
 
-      const activityUserIds = [...new Set(rawActivity.map((a: any) => a.user_id).filter(Boolean))];
-      let userMap = new Map<string, any>();
-      if (activityUserIds.length > 0) {
-        const { data: users } = await service.from('users').select('id, email, full_name, avatar_url').in('id', activityUserIds);
-        userMap = new Map((users || []).map((u: any) => [u.id, u]));
+    const lastTeamActivityLimit = Math.max(allTeamUserIds.length * 2, 20);
+    const lastActionsPromise =
+      videoIds.length > 0 && allTeamUserIds.length > 0
+        ? Promise.resolve(
+            service
+              .from('video_activity')
+              .select('user_id, created_at')
+              .in('video_id', videoIds)
+              .in('user_id', allTeamUserIds)
+              .order('created_at', { ascending: false })
+              .limit(lastTeamActivityLimit),
+          )
+        : Promise.resolve({ data: [] as any[] | null });
+
+    const [
+      { data: activityRows },
+      { data: teamUsers },
+      { data: todayActivity },
+      { data: lastActions },
+    ] = await Promise.all([
+      activityQueryPromise,
+      teamUsersPromise,
+      todayActivityPromise,
+      lastActionsPromise,
+    ]);
+
+    const rawActivity = activityRows || [];
+    const teamUserMap = new Map((teamUsers || []).map((u: any) => [u.id, u]));
+
+    const activityUserIds = [...new Set(rawActivity.map((a: any) => a.user_id).filter(Boolean))];
+    const missingActivityUserIds = activityUserIds.filter((id) => !teamUserMap.has(id));
+    let userMap = new Map<string, any>(teamUserMap);
+    if (missingActivityUserIds.length > 0) {
+      const { data: extraUsers } = await service
+        .from('users')
+        .select('id, email, full_name, avatar_url')
+        .in('id', missingActivityUserIds);
+      for (const u of extraUsers || []) {
+        userMap.set(u.id, u);
       }
+    }
 
+    let recentActivity: any[] = [];
+    if (rawActivity.length > 0) {
       recentActivity = rawActivity
         .filter((a: any) => {
           if (!boardFilter) return true;
@@ -214,59 +284,41 @@ export class BoardsController {
         });
     }
 
-    // ── Team activity ──
-    const allTeamUserIds = [...new Set([...(ownerUserId ? [ownerUserId] : []), ...members.map((m: any) => m.user_id)])];
-
     let teamActivity: any[] = [];
     if (allTeamUserIds.length > 0) {
-      const { data: teamUsers } = await service.from('users').select('id, email, full_name, avatar_url').in('id', allTeamUserIds);
+      const todayActionCounts = new Map<string, number>();
+      const todayCompletedCounts = new Map<string, number>();
+      const lastActivityByUser = new Map<string, string>();
 
-      let todayActionCounts = new Map<string, number>();
-      let todayCompletedCounts = new Map<string, number>();
-      let lastActivityByUser = new Map<string, string>();
-
-      if (videoIds.length > 0) {
-        const { data: todayActivity } = await service
-          .from('video_activity')
-          .select('user_id, action_type, created_at')
-          .in('video_id', videoIds)
-          .gte('created_at', todayStart)
-          .in('user_id', allTeamUserIds);
-
-        for (const row of todayActivity || []) {
-          todayActionCounts.set(row.user_id, (todayActionCounts.get(row.user_id) || 0) + 1);
-          if (row.action_type === 'update_status') {
-            todayCompletedCounts.set(row.user_id, (todayCompletedCounts.get(row.user_id) || 0) + 1);
-          }
-        }
-
-        const { data: lastActions } = await service
-          .from('video_activity')
-          .select('user_id, created_at')
-          .in('video_id', videoIds)
-          .in('user_id', allTeamUserIds)
-          .order('created_at', { ascending: false })
-          .limit(allTeamUserIds.length * 2);
-
-        for (const row of lastActions || []) {
-          if (!lastActivityByUser.has(row.user_id)) lastActivityByUser.set(row.user_id, row.created_at);
+      for (const row of todayActivity || []) {
+        todayActionCounts.set(row.user_id, (todayActionCounts.get(row.user_id) || 0) + 1);
+        if (row.action_type === 'update_status') {
+          todayCompletedCounts.set(row.user_id, (todayCompletedCounts.get(row.user_id) || 0) + 1);
         }
       }
 
-      teamActivity = (teamUsers || []).map((u: any) => {
-        const member = members.find((m: any) => m.user_id === u.id);
-        const isOwner = u.id === ownerUserId;
-        return {
-          userId: u.id,
-          name: u.full_name || u.email,
-          avatar_url: u.avatar_url,
-          role: isOwner ? 'Owner' : (member?.role || 'Member'),
-          roleTier: isOwner ? 'owner' : (member?.role_tier || 'member'),
-          lastActiveAt: lastActivityByUser.get(u.id) || null,
-          actionsToday: todayActionCounts.get(u.id) || 0,
-          cardMovesToday: todayCompletedCounts.get(u.id) || 0,
-        };
-      }).sort((a: any, b: any) => b.actionsToday - a.actionsToday);
+      for (const row of lastActions || []) {
+        if (!lastActivityByUser.has(row.user_id)) {
+          lastActivityByUser.set(row.user_id, row.created_at);
+        }
+      }
+
+      teamActivity = (teamUsers || [])
+        .map((u: any) => {
+          const member = members.find((m: any) => m.user_id === u.id);
+          const isOwner = u.id === ownerUserId;
+          return {
+            userId: u.id,
+            name: u.full_name || u.email,
+            avatar_url: u.avatar_url,
+            role: isOwner ? 'Owner' : member?.role || 'Member',
+            roleTier: isOwner ? 'owner' : member?.role_tier || 'member',
+            lastActiveAt: lastActivityByUser.get(u.id) || null,
+            actionsToday: todayActionCounts.get(u.id) || 0,
+            cardMovesToday: todayCompletedCounts.get(u.id) || 0,
+          };
+        })
+        .sort((a: any, b: any) => b.actionsToday - a.actionsToday);
     }
 
     return { boards, stats, recentActivity, teamActivity, boardMembers: allBoardMembers, unassignedCount };
