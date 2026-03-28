@@ -137,6 +137,16 @@ export class SocialStatsService {
     ).toISOString();
   }
 
+  /**
+   * End of the same UTC calendar day as `input` (matches YouTube Analytics daily `period_end`).
+   */
+  private getUtcDayEndIso(input: Date = new Date()): string {
+    const y = input.getUTCFullYear();
+    const m = input.getUTCMonth();
+    const d = input.getUTCDate();
+    return new Date(Date.UTC(y, m, d, 23, 59, 59, 999)).toISOString();
+  }
+
   constructor(
     private readonly config: ConfigService,
     private readonly supabase: SupabaseService,
@@ -726,6 +736,7 @@ export class SocialStatsService {
         const nowDate = new Date();
         const now = nowDate.toISOString();
         const periodStart = this.getUtcDayStartIso(nowDate);
+        const periodEnd = this.getUtcDayEndIso(nowDate);
         const zeroRow = {
           connection_id: twitterConnectionId,
           subscribers_count: 0,
@@ -738,7 +749,7 @@ export class SocialStatsService {
           comments_count: 0,
           shares_count: 0,
           period_start: periodStart,
-          period_end: null,
+          period_end: periodEnd,
           fetched_at: now,
         };
         await supabase
@@ -783,6 +794,7 @@ export class SocialStatsService {
         const nowDate = new Date();
         const now = nowDate.toISOString();
         const periodStart = this.getUtcDayStartIso(nowDate);
+        const periodEnd = this.getUtcDayEndIso(nowDate);
         const zeroRow = {
           connection_id: twitterConnectionId,
           subscribers_count: 0,
@@ -795,7 +807,7 @@ export class SocialStatsService {
           comments_count: 0,
           shares_count: 0,
           period_start: periodStart,
-          period_end: null,
+          period_end: periodEnd,
           fetched_at: now,
         };
         await supabase
@@ -845,6 +857,7 @@ export class SocialStatsService {
     const nowDate = new Date();
     const now = nowDate.toISOString();
     const periodStart = this.getUtcDayStartIso(nowDate);
+    const periodEnd = this.getUtcDayEndIso(nowDate);
     const row = {
       connection_id: twitterConnectionId,
       subscribers_count: followersCount,
@@ -857,7 +870,7 @@ export class SocialStatsService {
       comments_count: 0,
       shares_count: 0,
       period_start: periodStart,
-      period_end: null,
+      period_end: periodEnd,
       fetched_at: now,
     };
 
@@ -1270,6 +1283,7 @@ export class SocialStatsService {
     const nowDate = new Date();
     const now = nowDate.toISOString();
     const periodStart = this.getUtcDayStartIso(nowDate);
+    const periodEnd = this.getUtcDayEndIso(nowDate);
     const row = {
       connection_id: connectionId,
       subscribers_count: followersCount,
@@ -1282,7 +1296,7 @@ export class SocialStatsService {
       comments_count: 0,
       shares_count: 0,
       period_start: periodStart,
-      period_end: null,
+      period_end: periodEnd,
       fetched_at: now,
     };
 
@@ -1396,6 +1410,7 @@ export class SocialStatsService {
     const nowDate = new Date();
     const now = nowDate.toISOString();
     const periodStart = this.getUtcDayStartIso(nowDate);
+    const periodEnd = this.getUtcDayEndIso(nowDate);
     const row = {
       connection_id: igConnectionId,
       subscribers_count: followersCount,
@@ -1408,7 +1423,7 @@ export class SocialStatsService {
       comments_count: 0,
       shares_count: 0,
       period_start: periodStart,
-      period_end: null,
+      period_end: periodEnd,
       fetched_at: now,
     };
 
@@ -1487,6 +1502,7 @@ export class SocialStatsService {
           const nowDate = new Date();
           const now = nowDate.toISOString();
           const periodStart = this.getUtcDayStartIso(nowDate);
+          const periodEnd = this.getUtcDayEndIso(nowDate);
           let errCode = 'refresh_failed';
           let errMsg = 'Social stats refresh failed';
           if (e instanceof HttpException) {
@@ -1528,7 +1544,7 @@ export class SocialStatsService {
                 comments_count: latest?.comments_count ?? 0,
                 shares_count: latest?.shares_count ?? 0,
                 period_start: periodStart,
-                period_end: null,
+                period_end: periodEnd,
                 fetched_at: now,
               },
               { onConflict: 'connection_id,period_start' },
