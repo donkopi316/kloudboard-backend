@@ -53,8 +53,8 @@ export class DriveService {
         return Math.min(Math.max(1, Math.trunc(n)), MAX_LIMIT);
       })();
 
-      // Shared: return only folders that are shared WITH the current user
-      if (sharedOnly) {
+      // Shared root: flat aggregate. With parentId, fall through to folder listing below.
+      if (sharedOnly && !parentId) {
         // 1) Folders shared with the user via drive_folder_permissions
         const { data: permRows } = await serviceClient
           .from('drive_folder_permissions')
@@ -144,34 +144,16 @@ export class DriveService {
         return { files: enriched };
       }
 
-      // When listing a specific folder, verify the current user can access it
+      // When listing a specific folder, verify access (direct permission or inherited from ancestor)
       if (parentId) {
-        const { data: parentFolder } = await serviceClient
-          .from('drive_files')
-          .select('id, uploaded_by')
-          .eq('id', parentId)
-          .eq('project_id', projectId)
-          .eq('type', 'folder')
-          .maybeSingle();
-
-        if (!parentFolder) {
+        const canAccess = await this.userHasInheritedFolderAccess(
+          serviceClient,
+          projectId,
+          userId,
+          parentId,
+        );
+        if (!canAccess) {
           return { files: [] };
-        }
-
-        const isOwnerOfFolder = parentFolder.uploaded_by === userId;
-        if (!isOwnerOfFolder) {
-          const { data: permRow } = await serviceClient
-            .from('drive_folder_permissions')
-            .select('id')
-            .eq('folder_id', parentId)
-            .eq('project_id', projectId)
-            .or(`user_id.eq.${userId},user_id.is.null`)
-            .limit(1)
-            .maybeSingle();
-
-          if (!permRow) {
-            return { files: [] };
-          }
         }
       }
 
@@ -247,6 +229,55 @@ export class DriveService {
     } catch {
       return { files: [] };
     }
+  }
+
+  /** Folder access via ownership, a permission row on the folder, or an ancestor row with inherit. */
+  private async userHasInheritedFolderAccess(
+    serviceClient: any,
+    projectId: string,
+    userId: string,
+    folderId: string,
+  ): Promise<boolean> {
+    const { data: folderRow } = await serviceClient
+      .from('drive_files')
+      .select('id, uploaded_by')
+      .eq('id', folderId)
+      .eq('project_id', projectId)
+      .eq('type', 'folder')
+      .maybeSingle();
+
+    if (!folderRow) return false;
+    if (folderRow.uploaded_by === userId) return true;
+
+    let currentId: string | null = folderId;
+    while (currentId) {
+      const { data: permRows } = await serviceClient
+        .from('drive_folder_permissions')
+        .select('id, inherit_to_children')
+        .eq('folder_id', currentId)
+        .eq('project_id', projectId)
+        .or(`user_id.eq.${userId},user_id.is.null`)
+        .limit(1);
+
+      const permRow = permRows?.[0];
+      if (permRow) {
+        if (currentId === folderId) return true;
+        if (permRow.inherit_to_children !== false) return true;
+      }
+
+      const { data: walk }: { data: { parent_id: string | null } | null } =
+        await serviceClient
+          .from('drive_files')
+          .select('parent_id')
+          .eq('id', currentId)
+          .eq('project_id', projectId)
+          .maybeSingle();
+
+      const next: string | null | undefined = walk?.parent_id;
+      currentId = typeof next === 'string' && next.length > 0 ? next : null;
+    }
+
+    return false;
   }
 
   /** Resolve uploaded_by to owner string and uploader object for display. */
@@ -1203,13 +1234,17 @@ export class DriveService {
     const targetUserId = body.user_id === '' || body.user_id === undefined ? null : body.user_id;
     const inheritToChildren = body.inherit_to_children ?? true;
 
-    const { data: existing } = await serviceClient
+    let existingQuery = serviceClient
       .from('drive_folder_permissions')
       .select('id')
       .eq('folder_id', folderId)
-      .eq('project_id', projectId)
-      .is('user_id', targetUserId)
-      .maybeSingle();
+      .eq('project_id', projectId);
+    existingQuery =
+      targetUserId === null
+        ? existingQuery.is('user_id', null)
+        : existingQuery.eq('user_id', targetUserId);
+
+    const { data: existing } = await existingQuery.maybeSingle();
 
     if (existing) {
       const { error } = await serviceClient
