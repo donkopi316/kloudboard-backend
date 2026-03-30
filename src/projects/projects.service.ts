@@ -812,10 +812,14 @@ export class ProjectsService {
         is_cover: row.is_cover ?? false,
       });
     }
-    const videosWithAttachments = videosWithAssignees.map((v: any) => ({
-      ...v,
-      attachments: attachmentsByVideo.get(v.id) || [],
-    }));
+    const videosWithAttachments = videosWithAssignees.map((v: any) => {
+      const att = attachmentsByVideo.get(v.id) || [];
+      return {
+        ...v,
+        attachments: att,
+        attachment_count: att.length,
+      };
+    });
 
     // Labels: join video_labels -> project_labels so the frontend can render label pills.
     const labelsByVideo = new Map<string, any[]>();

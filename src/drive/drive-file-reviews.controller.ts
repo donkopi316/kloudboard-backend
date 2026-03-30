@@ -11,17 +11,33 @@ import {
   Logger,
   Patch,
   Delete,
+  UseInterceptors,
+  UploadedFile,
+  BadRequestException,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import * as multer from 'multer';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SupabaseService } from '../supabase/supabase.service';
+import { B2Service } from '../storage/b2.service';
 import { extractAccessToken } from '../common/utils/request.util';
+import { getMaxUploadBytes } from '../common/upload-limits';
+import {
+  fileExtensionForAudioMime,
+  normalizeReviewVoiceMimeType,
+  parseOptionalVoiceDurationSec,
+  uploadReviewVoiceToB2,
+} from '../common/review-voice-upload';
 
 @Controller('api/projects/:projectId/drive/files/:fileId/reviews')
 @UseGuards(SupabaseAuthGuard)
 export class DriveFileReviewsController {
   private readonly logger = new Logger(DriveFileReviewsController.name);
 
-  constructor(private readonly supabaseService: SupabaseService) {}
+  constructor(
+    private readonly supabaseService: SupabaseService,
+    private readonly b2Service: B2Service,
+  ) {}
 
   private async ensureFileAccess(projectId: string, fileId: string, userId: string, accessToken?: string) {
     const supabase = accessToken
@@ -39,6 +55,40 @@ export class DriveFileReviewsController {
     if (!isOwner && !membership) throw new HttpException('Forbidden', HttpStatus.FORBIDDEN);
   }
 
+  /** Join users row for reviewer display (browser client cannot bulk-read users due to RLS). */
+  private async enrichFileReviewsWithReviewer(service: any, rows: any[]): Promise<any[]> {
+    const list = rows || [];
+    const userIds = [...new Set(list.map((r: any) => r.user_id).filter(Boolean))];
+    let users: any[] = [];
+    if (userIds.length > 0) {
+      const { data: u } = await service
+        .from('users')
+        .select('id, email, full_name, avatar_url')
+        .in('id', userIds);
+      users = u || [];
+    }
+    const userMap = new Map(users.map((u: any) => [u.id, u]));
+    return list.map((r: any) => {
+      const u = r.user_id ? userMap.get(r.user_id) : null;
+      const reviewer = u
+        ? {
+            user_id: u.id,
+            full_name: u.full_name ?? undefined,
+            email: u.email ?? undefined,
+            avatar_url: u.avatar_url ?? undefined,
+          }
+        : r.guest_name || r.guest_email
+          ? {
+              user_id: r.user_id || '',
+              full_name: (r.guest_name as string)?.trim() || undefined,
+              email: (r.guest_email as string)?.trim() || undefined,
+              avatar_url: undefined,
+            }
+          : undefined;
+      return { ...r, reviewer };
+    });
+  }
+
   @Get()
   async getReviews(
     @Param('projectId') projectId: string,
@@ -54,7 +104,54 @@ export class DriveFileReviewsController {
       .eq('file_id', fileId)
       .order('created_at', { ascending: false });
     if (error) return { reviews: [] };
-    return { reviews: reviews || [] };
+    const enriched = await this.enrichFileReviewsWithReviewer(service, reviews || []);
+    return { reviews: enriched };
+  }
+
+  @Post('voice')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: multer.memoryStorage(),
+      limits: { fileSize: getMaxUploadBytes() },
+    }),
+  )
+  async uploadReviewVoice(
+    @Param('projectId') projectId: string,
+    @Param('fileId') fileId: string,
+    @Request() req: any,
+    @UploadedFile() file: Express.Multer.File,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureFileAccess(projectId, fileId, req.user.userId, accessToken);
+    if (!file?.buffer || !Buffer.isBuffer(file.buffer)) {
+      throw new BadRequestException('No file provided');
+    }
+    const service = this.supabaseService.getServiceClient();
+    const { data: driveFile } = await service
+      .from('drive_files')
+      .select('id')
+      .eq('id', fileId)
+      .eq('project_id', projectId)
+      .single();
+    if (!driveFile) throw new HttpException('File not found', HttpStatus.NOT_FOUND);
+
+    const mime = file.mimetype || 'application/octet-stream';
+    const normalized = normalizeReviewVoiceMimeType(mime);
+    const ext = fileExtensionForAudioMime(normalized);
+    const userId = req.user.userId;
+    const key = `file-review-voice/${projectId}/${fileId}/${userId}/${Date.now()}.${ext}`;
+    const uploaded = await uploadReviewVoiceToB2({
+      b2: this.b2Service,
+      buffer: file.buffer,
+      mimeType: mime,
+      storageKey: key,
+    });
+    const duration = parseOptionalVoiceDurationSec(req.body as Record<string, unknown>);
+    return {
+      voice_note_url: uploaded.voice_note_url,
+      voice_note_mime_type: uploaded.voice_note_mime_type,
+      ...(duration != null ? { voice_note_duration_sec: duration } : {}),
+    };
   }
 
   @Post()
@@ -71,15 +168,38 @@ export class DriveFileReviewsController {
       marker_width?: number;
       marker_height?: number;
       annotations?: unknown;
+      voice_note_url?: string;
+      voice_note_mime_type?: string;
+      voice_note_duration_sec?: number | null;
     },
   ) {
     const accessToken = extractAccessToken(req);
     await this.ensureFileAccess(projectId, fileId, req.user.userId, accessToken);
     const content = typeof body.content === 'string' ? body.content.trim() : '';
-    if (!content) throw new HttpException('Content is required', HttpStatus.BAD_REQUEST);
+    const voiceUrl = typeof body.voice_note_url === 'string' ? body.voice_note_url.trim() : '';
+    const hasVoice = voiceUrl.length > 0;
+    if (!content && !hasVoice) {
+      throw new HttpException('Content or voice note is required', HttpStatus.BAD_REQUEST);
+    }
     const service = this.supabaseService.getServiceClient();
     const { data: file } = await service.from('drive_files').select('id').eq('id', fileId).eq('project_id', projectId).single();
     if (!file) throw new HttpException('File not found', HttpStatus.NOT_FOUND);
+    let voiceMime: string | null = null;
+    if (hasVoice) {
+      const rawMime = typeof body.voice_note_mime_type === 'string' ? body.voice_note_mime_type.trim() : '';
+      try {
+        voiceMime = rawMime ? normalizeReviewVoiceMimeType(rawMime) : null;
+      } catch {
+        voiceMime = null;
+      }
+    }
+    let voiceDur: number | null = null;
+    if (body.voice_note_duration_sec != null) {
+      const n = Number(body.voice_note_duration_sec);
+      if (Number.isFinite(n) && n >= 0 && n <= 4 * 3600) {
+        voiceDur = Math.round(n * 1000) / 1000;
+      }
+    }
     const insertPayload: Record<string, unknown> = {
       file_id: fileId,
       user_id: req.user.userId,
@@ -92,6 +212,9 @@ export class DriveFileReviewsController {
       marker_height: body.marker_height || null,
       annotations: body.annotations || null,
       resolved: false,
+      voice_note_url: hasVoice ? voiceUrl : null,
+      voice_note_mime_type: hasVoice ? voiceMime : null,
+      voice_note_duration_sec: hasVoice ? voiceDur : null,
     };
     const { data: review, error } = await service.from('file_reviews').insert(insertPayload).select().single();
     if (error) {
@@ -103,7 +226,8 @@ export class DriveFileReviewsController {
         { cause: error },
       );
     }
-    return { review };
+    const [withReviewer] = await this.enrichFileReviewsWithReviewer(service, [review]);
+    return { review: withReviewer ?? review };
   }
 
   @Patch(':reviewId')
@@ -155,7 +279,8 @@ export class DriveFileReviewsController {
       throw new HttpException('Review not found', HttpStatus.NOT_FOUND);
     }
 
-    return { review };
+    const [withReviewer] = await this.enrichFileReviewsWithReviewer(service, [review]);
+    return { review: withReviewer ?? review };
   }
 
   @Delete(':reviewId')

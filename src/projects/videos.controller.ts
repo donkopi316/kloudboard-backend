@@ -8,6 +8,7 @@ import {
   Body,
   Param,
   Query,
+  Res,
   UseGuards,
   Request,
   Logger,
@@ -27,8 +28,16 @@ import { B2Service, B2_BUCKETS } from '../storage/b2.service';
 import { extractAccessToken } from '../common/utils/request.util';
 import { EconomyService } from '../economy/economy.service';
 import { getMaxUploadBytes } from '../common/upload-limits';
+import {
+  fileExtensionForAudioMime,
+  normalizeReviewVoiceMimeType,
+  parseOptionalVoiceDurationSec,
+  uploadReviewVoiceToB2,
+} from '../common/review-voice-upload';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ProjectsService } from './projects.service';
+import type { Response } from 'express';
+import { pipeline } from 'stream/promises';
 
 const ATTACHMENT_IMAGE_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const ATTACHMENT_IMAGE_CACHE_MAX = 30;
@@ -860,16 +869,36 @@ export class VideosController {
     @Param('projectId') projectId: string,
     @Param('videoId') videoId: string,
     @Request() req: any,
-    @Body() body: { content?: string },
+    @Body() body: { content?: string; parent_id?: string | null },
   ) {
     const accessToken = extractAccessToken(req);
     await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
     const content = body.content?.trim();
     if (!content) throw new HttpException('content is required', HttpStatus.BAD_REQUEST);
     const service = this.supabaseService.getServiceClient();
+    let parentId: string | null = null;
+    if (body.parent_id != null && body.parent_id !== '') {
+      const pid = String(body.parent_id).trim();
+      if (!pid) {
+        throw new HttpException('Invalid parent_id', HttpStatus.BAD_REQUEST);
+      }
+      const { data: parent, error: parentErr } = await service
+        .from('video_comments')
+        .select('id, video_id, parent_id')
+        .eq('id', pid)
+        .eq('video_id', videoId)
+        .maybeSingle();
+      if (parentErr || !parent) {
+        throw new HttpException('Parent comment not found', HttpStatus.NOT_FOUND);
+      }
+      if ((parent as { parent_id?: string | null }).parent_id) {
+        throw new HttpException('Cannot reply to a reply', HttpStatus.BAD_REQUEST);
+      }
+      parentId = pid;
+    }
     const { data: comment, error } = await service
       .from('video_comments')
-      .insert({ video_id: videoId, user_id: req.user.userId, content })
+      .insert({ video_id: videoId, user_id: req.user.userId, content, parent_id: parentId })
       .select()
       .single();
     if (error) throw new HttpException(error.message || 'Failed to create comment', HttpStatus.INTERNAL_SERVER_ERROR);
@@ -899,6 +928,17 @@ export class VideosController {
       .single();
     if (error) throw new HttpException(error.message || 'Failed to update comment', HttpStatus.INTERNAL_SERVER_ERROR);
     return { comment };
+  }
+
+  @Patch('comments/:commentId')
+  async patchComment(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('commentId') commentId: string,
+    @Request() req: any,
+    @Body() body: { content?: string },
+  ) {
+    return this.updateComment(projectId, videoId, commentId, req, body);
   }
 
   @Delete('comments/:commentId')
@@ -1229,12 +1269,12 @@ export class VideosController {
   }
 
   @Get('attachments/:attachmentId/file')
-  @Header('Cache-Control', 'private, max-age=300')
   async getAttachmentFile(
     @Param('projectId') projectId: string,
     @Param('videoId') videoId: string,
     @Param('attachmentId') attachmentId: string,
     @Request() req: any,
+    @Res({ passthrough: false }) res: Response,
   ) {
     const accessToken = extractAccessToken(req);
     await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
@@ -1251,16 +1291,328 @@ export class VideosController {
       throw new HttpException('Attachment not found', HttpStatus.NOT_FOUND);
     }
 
-    const { buffer, contentType } = await this.b2Service.getObjectBuffer(
-      row.storage_bucket as any,
-      row.storage_key,
-    );
+    const rangeHeader =
+      typeof req.headers?.range === 'string' ? req.headers.range : undefined;
 
-    const type = contentType || row.file_type || 'application/octet-stream';
-    return new StreamableFile(buffer, {
-      type,
-      disposition: 'inline',
+    let obj: Awaited<ReturnType<B2Service['getObjectStream']>>;
+    try {
+      obj = await this.b2Service.getObjectStream(
+        row.storage_bucket as any,
+        row.storage_key,
+        rangeHeader,
+      );
+    } catch (e: unknown) {
+      if (e instanceof HttpException) {
+        throw e;
+      }
+      this.logger.warn(
+        `getAttachmentFile stream error attachment=${attachmentId}: ${e}`,
+      );
+      throw new HttpException(
+        'Failed to load attachment',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    const type = obj.contentType || row.file_type || 'application/octet-stream';
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('Content-Type', type);
+    res.setHeader('Content-Disposition', 'inline');
+    if (obj.contentLength !== undefined) {
+      res.setHeader('Content-Length', String(obj.contentLength));
+    }
+    if (obj.contentRange) {
+      res.setHeader('Content-Range', obj.contentRange);
+    }
+    if (obj.etag) {
+      res.setHeader('ETag', obj.etag);
+    }
+    res.status(obj.statusCode);
+
+    try {
+      await pipeline(obj.body, res);
+    } catch (pipeErr) {
+      if (!res.headersSent) {
+        throw new HttpException(
+          'Failed to stream attachment',
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
+      try {
+        res.destroy(pipeErr as Error);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /** Ensure attachment belongs to this video (for review routes). */
+  private async assertAttachmentOnVideo(
+    videoId: string,
+    attachmentId: string,
+  ): Promise<void> {
+    const service = this.supabaseService.getServiceClient();
+    const { data, error } = await service
+      .from('video_attachments')
+      .select('id')
+      .eq('id', attachmentId)
+      .eq('video_id', videoId)
+      .maybeSingle();
+    if (error || !data) {
+      throw new HttpException('Attachment not found', HttpStatus.NOT_FOUND);
+    }
+  }
+
+  /** Attach reviewer profile (service role) — browser Supabase client cannot read other users' rows. */
+  private async enrichAttachmentReviewsWithReviewer(service: any, rows: any[]): Promise<any[]> {
+    const list = rows || [];
+    const userIds = [...new Set(list.map((r: any) => r.user_id).filter(Boolean))];
+    let users: any[] = [];
+    if (userIds.length > 0) {
+      const { data: u } = await service
+        .from('users')
+        .select('id, email, full_name, avatar_url')
+        .in('id', userIds);
+      users = u || [];
+    }
+    const userMap = new Map(users.map((u: any) => [u.id, u]));
+    return list.map((r: any) => {
+      const u = r.user_id ? userMap.get(r.user_id) : null;
+      const reviewer = u
+        ? {
+            user_id: u.id,
+            full_name: u.full_name ?? undefined,
+            email: u.email ?? undefined,
+            avatar_url: u.avatar_url ?? undefined,
+          }
+        : r.guest_name || r.guest_email
+          ? {
+              user_id: r.user_id || '',
+              full_name: (r.guest_name as string)?.trim() || undefined,
+              email: (r.guest_email as string)?.trim() || undefined,
+              avatar_url: undefined,
+            }
+          : undefined;
+      return { ...r, reviewer };
     });
+  }
+
+  @Get('attachments/:attachmentId/reviews')
+  async getAttachmentReviews(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('attachmentId') attachmentId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    await this.assertAttachmentOnVideo(videoId, attachmentId);
+    const service = this.supabaseService.getServiceClient();
+    const { data: reviews, error } = await service
+      .from('video_attachment_reviews')
+      .select('*')
+      .eq('video_attachment_id', attachmentId)
+      .order('created_at', { ascending: false });
+    if (error) {
+      this.logger.warn(`getAttachmentReviews: ${error.message}`);
+      return { reviews: [] };
+    }
+    const enriched = await this.enrichAttachmentReviewsWithReviewer(service, reviews || []);
+    return { reviews: enriched };
+  }
+
+  @Post('attachments/:attachmentId/reviews/voice')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: multer.memoryStorage(),
+      limits: { fileSize: getMaxUploadBytes() },
+    }),
+  )
+  async uploadAttachmentReviewVoice(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('attachmentId') attachmentId: string,
+    @Request() req: any,
+    @UploadedFile() file: Express.Multer.File,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    await this.assertAttachmentOnVideo(videoId, attachmentId);
+    if (!file?.buffer || !Buffer.isBuffer(file.buffer)) {
+      throw new BadRequestException('No file provided');
+    }
+    const mime = file.mimetype || 'application/octet-stream';
+    const normalized = normalizeReviewVoiceMimeType(mime);
+    const ext = fileExtensionForAudioMime(normalized);
+    const userId = req.user.userId;
+    const key = `video-attachment-review-voice/${projectId}/${videoId}/${attachmentId}/${userId}/${Date.now()}.${ext}`;
+    const uploaded = await uploadReviewVoiceToB2({
+      b2: this.b2Service,
+      buffer: file.buffer,
+      mimeType: mime,
+      storageKey: key,
+    });
+    const duration = parseOptionalVoiceDurationSec(req.body as Record<string, unknown>);
+    return {
+      voice_note_url: uploaded.voice_note_url,
+      voice_note_mime_type: uploaded.voice_note_mime_type,
+      ...(duration != null ? { voice_note_duration_sec: duration } : {}),
+    };
+  }
+
+  @Post('attachments/:attachmentId/reviews')
+  async createAttachmentReview(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('attachmentId') attachmentId: string,
+    @Request() req: any,
+    @Body()
+    body: {
+      content?: string;
+      parent_id?: string;
+      timestamp_seconds?: number | null;
+      position_x?: number;
+      position_y?: number;
+      marker_width?: number;
+      marker_height?: number;
+      annotations?: unknown;
+      voice_note_url?: string;
+      voice_note_mime_type?: string;
+      voice_note_duration_sec?: number | null;
+    },
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    await this.assertAttachmentOnVideo(videoId, attachmentId);
+    const content = typeof body.content === 'string' ? body.content.trim() : '';
+    const voiceUrl = typeof body.voice_note_url === 'string' ? body.voice_note_url.trim() : '';
+    const hasVoice = voiceUrl.length > 0;
+    if (!content && !hasVoice) {
+      throw new BadRequestException('Content or voice note is required');
+    }
+    let voiceMime: string | null = null;
+    if (hasVoice) {
+      const rawMime = typeof body.voice_note_mime_type === 'string' ? body.voice_note_mime_type.trim() : '';
+      try {
+        voiceMime = rawMime ? normalizeReviewVoiceMimeType(rawMime) : null;
+      } catch {
+        voiceMime = null;
+      }
+    }
+    let voiceDur: number | null = null;
+    if (body.voice_note_duration_sec != null) {
+      const n = Number(body.voice_note_duration_sec);
+      if (Number.isFinite(n) && n >= 0 && n <= 4 * 3600) {
+        voiceDur = Math.round(n * 1000) / 1000;
+      }
+    }
+    const service = this.supabaseService.getServiceClient();
+    const insertPayload: Record<string, unknown> = {
+      video_id: videoId,
+      video_attachment_id: attachmentId,
+      user_id: req.user.userId,
+      content,
+      parent_id: body.parent_id || null,
+      timestamp_seconds: body.timestamp_seconds ?? null,
+      position_x: body.position_x ?? null,
+      position_y: body.position_y ?? null,
+      marker_width: body.marker_width ?? null,
+      marker_height: body.marker_height ?? null,
+      annotations: body.annotations ?? null,
+      resolved: false,
+      voice_note_url: hasVoice ? voiceUrl : null,
+      voice_note_mime_type: hasVoice ? voiceMime : null,
+      voice_note_duration_sec: hasVoice ? voiceDur : null,
+    };
+    const { data: review, error } = await service
+      .from('video_attachment_reviews')
+      .insert(insertPayload)
+      .select()
+      .single();
+    if (error) {
+      this.logger.error(`createAttachmentReview: ${error.message}`);
+      throw new HttpException(
+        error.message || 'Failed to create review',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+    const [withReviewer] = await this.enrichAttachmentReviewsWithReviewer(service, [review]);
+    return { review: withReviewer ?? review };
+  }
+
+  @Patch('attachments/:attachmentId/reviews/:reviewId')
+  async updateAttachmentReview(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('attachmentId') attachmentId: string,
+    @Param('reviewId') reviewId: string,
+    @Request() req: any,
+    @Body() body: { resolved?: boolean; content?: string },
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    await this.assertAttachmentOnVideo(videoId, attachmentId);
+    const updates: Record<string, unknown> = {};
+    if (typeof body.resolved === 'boolean') {
+      updates.resolved = body.resolved;
+    }
+    if (typeof body.content === 'string') {
+      const trimmed = body.content.trim();
+      if (trimmed) {
+        updates.content = trimmed;
+      }
+    }
+    if (Object.keys(updates).length === 0) {
+      throw new BadRequestException('No valid fields to update');
+    }
+    const service = this.supabaseService.getServiceClient();
+    const { data: review, error } = await service
+      .from('video_attachment_reviews')
+      .update(updates)
+      .eq('id', reviewId)
+      .eq('video_attachment_id', attachmentId)
+      .select()
+      .maybeSingle();
+    if (error) {
+      this.logger.error(`updateAttachmentReview: ${error.message}`);
+      throw new HttpException(
+        error.message || 'Failed to update review',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+    if (!review) {
+      throw new HttpException('Review not found', HttpStatus.NOT_FOUND);
+    }
+    const [withReviewer] = await this.enrichAttachmentReviewsWithReviewer(service, [review]);
+    return { review: withReviewer ?? review };
+  }
+
+  @Delete('attachments/:attachmentId/reviews/:reviewId')
+  async deleteAttachmentReview(
+    @Param('projectId') projectId: string,
+    @Param('videoId') videoId: string,
+    @Param('attachmentId') attachmentId: string,
+    @Param('reviewId') reviewId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureVideoAccess(projectId, videoId, req.user.userId, accessToken);
+    await this.assertAttachmentOnVideo(videoId, attachmentId);
+    const service = this.supabaseService.getServiceClient();
+    const { error } = await service
+      .from('video_attachment_reviews')
+      .delete()
+      .eq('id', reviewId)
+      .eq('video_attachment_id', attachmentId);
+    if (error) {
+      this.logger.error(`deleteAttachmentReview: ${error.message}`);
+      throw new HttpException(
+        error.message || 'Failed to delete review',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+    return { success: true };
   }
 
   @Post('attachments')
