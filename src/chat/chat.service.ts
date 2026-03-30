@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ChatInboxService } from './chat-inbox.service';
 import { ChatChannelsService } from './chat-channels.service';
+import { ChatCategoriesService } from './chat-categories.service';
 import { ChatMessagesService } from './chat-messages.service';
 import { ChatPinsService } from './chat-pins.service';
 import { ChatReactionsService } from './chat-reactions.service';
@@ -14,6 +15,10 @@ import { UpdateMessageDto } from './dto/update-message.dto';
 import { MarkInboxReadBulkDto } from './dto/mark-inbox-read-bulk.dto';
 import { MarkInboxChannelReadDto } from './dto/mark-inbox-channel-read.dto';
 import { AddReactionDto } from './dto/add-reaction.dto';
+import { CreateChannelCategoryDto } from './dto/create-channel-category.dto';
+import { UpdateChannelCategoryDto } from './dto/update-channel-category.dto';
+import { ReorderChannelCategoriesDto } from './dto/reorder-channel-categories.dto';
+import { ReorderChannelsSidebarDto } from './dto/reorder-channels-sidebar.dto';
 import { ConfigService } from '@nestjs/config';
 import { Logger } from '@nestjs/common';
 
@@ -32,6 +37,7 @@ import { Logger } from '@nestjs/common';
 export class ChatService {
   constructor(
     private readonly chatInboxService: ChatInboxService,
+    private readonly chatCategoriesService: ChatCategoriesService,
     private readonly chatChannelsService: ChatChannelsService,
     private readonly chatMessagesService: ChatMessagesService,
     private readonly chatPinsService: ChatPinsService,
@@ -113,6 +119,64 @@ export class ChatService {
     );
   }
 
+  async listChannelCategories(projectId: string, userId: string) {
+    return this.chatCategoriesService.listCategories(projectId, userId);
+  }
+
+  async createChannelCategory(
+    projectId: string,
+    userId: string,
+    dto: CreateChannelCategoryDto,
+  ) {
+    return this.chatCategoriesService.createCategory(projectId, userId, dto);
+  }
+
+  async updateChannelCategory(
+    projectId: string,
+    categoryId: string,
+    userId: string,
+    dto: UpdateChannelCategoryDto,
+  ) {
+    return this.chatCategoriesService.updateCategory(
+      projectId,
+      categoryId,
+      userId,
+      dto,
+    );
+  }
+
+  async deleteChannelCategory(
+    projectId: string,
+    categoryId: string,
+    userId: string,
+  ) {
+    return this.chatCategoriesService.deleteCategory(
+      projectId,
+      categoryId,
+      userId,
+    );
+  }
+
+  async reorderChannelCategories(
+    projectId: string,
+    userId: string,
+    dto: ReorderChannelCategoriesDto,
+  ) {
+    return this.chatCategoriesService.reorderCategories(projectId, userId, dto);
+  }
+
+  async reorderChannelsSidebar(
+    projectId: string,
+    userId: string,
+    dto: ReorderChannelsSidebarDto,
+  ) {
+    return this.chatCategoriesService.reorderChannelsSidebar(
+      projectId,
+      userId,
+      dto,
+    );
+  }
+
   async getInboxForProject(
     projectId: string,
     userId: string,
@@ -176,7 +240,11 @@ export class ChatService {
     channelId: string,
     userId: string,
     accessToken?: string,
-    options?: { limit?: number; before_id?: string },
+    options?: {
+      limit?: number;
+      before_id?: string;
+      anchor_message_id?: string;
+    },
   ) {
     return this.chatMessagesService.getMessagesForChannel(
       projectId,

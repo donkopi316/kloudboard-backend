@@ -5,6 +5,7 @@ import { ChatService } from './chat.service';
 import { ChatAccessService } from './chat-access.service';
 import { ChatInboxService } from './chat-inbox.service';
 import { ChatChannelsService } from './chat-channels.service';
+import { ChatCategoriesService } from './chat-categories.service';
 import { ChatMessagesService } from './chat-messages.service';
 import { ChatPinsService } from './chat-pins.service';
 import { ChatReactionsService } from './chat-reactions.service';
@@ -18,6 +19,7 @@ import { StorageModule } from '../storage/storage.module';
   providers: [
     ChatAccessService,
     ChatInboxService,
+    ChatCategoriesService,
     ChatChannelsService,
     ChatMessagesService,
     ChatPinsService,
