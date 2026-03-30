@@ -1,22 +1,24 @@
 import {
+  BadRequestException,
+  Body,
   Controller,
   Get,
-  Post,
-  Param,
-  Body,
   Headers,
   HttpException,
   HttpStatus,
   Logger,
+  Param,
+  Post,
+  Query,
+  Request,
+  StreamableFile,
   UseInterceptors,
   UploadedFile,
-  Request,
-  BadRequestException,
 } from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
 import * as multer from "multer";
 import { SupabaseService } from "../supabase/supabase.service";
-import { B2Service } from "../storage/b2.service";
+import { B2Service, B2_BUCKETS, type B2Bucket } from "../storage/b2.service";
 import { getMaxUploadBytes } from "../common/upload-limits";
 import {
   fileExtensionForAudioMime,
@@ -140,6 +142,89 @@ export class DriveFileReviewsGuestController {
     });
 
     return { reviews: enriched };
+  }
+
+  /**
+   * Stream a review voice file from B2 for guest viewers (private bucket URLs
+   * are not playable in the browser without going through the API).
+   */
+  @Get("voice-file-proxy")
+  async proxyVoiceFileForGuest(
+    @Param("projectId") projectId: string,
+    @Param("fileId") fileId: string,
+    @Query("url") urlParam: string,
+    @Headers("x-review-share-token") xReviewShareToken: string | undefined,
+  ) {
+    await this.validateShareToken(projectId, fileId, xReviewShareToken);
+
+    if (!urlParam || typeof urlParam !== "string") {
+      throw new BadRequestException("Missing url");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(urlParam.trim());
+    } catch {
+      throw new BadRequestException("Invalid url");
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new BadRequestException("Invalid protocol");
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!host.includes("backblazeb2.com")) {
+      throw new BadRequestException("Origin not allowed");
+    }
+    const pathParts = parsed.pathname.replace(/^\//, "").split("/").filter(Boolean);
+    const allowedBuckets: B2Bucket[] = [
+      B2_BUCKETS.CHAT_ATTACHMENTS,
+      B2_BUCKETS.DRIVE_FILES,
+      B2_BUCKETS.DOCUMENT_IMAGES,
+    ];
+
+    let bucket: B2Bucket;
+    let key: string;
+
+    if (pathParts[0] === "file") {
+      const candidateBucket = pathParts[1] as B2Bucket | undefined;
+      if (!candidateBucket || !allowedBuckets.includes(candidateBucket)) {
+        throw new BadRequestException("Origin not allowed");
+      }
+      if (pathParts.length < 3) {
+        throw new BadRequestException("Invalid attachment path");
+      }
+      bucket = candidateBucket;
+      key = pathParts.slice(2).join("/");
+    } else {
+      const candidateBucket = pathParts[0] as B2Bucket | undefined;
+      if (!candidateBucket || !allowedBuckets.includes(candidateBucket)) {
+        throw new BadRequestException("Origin not allowed");
+      }
+      if (pathParts.length < 2) {
+        throw new BadRequestException("Invalid attachment path");
+      }
+      bucket = candidateBucket;
+      key = pathParts.slice(1).join("/");
+    }
+
+    const { buffer, contentType } = await this.b2Service.getObjectBuffer(
+      bucket,
+      key,
+    );
+
+    const lower = key.toLowerCase();
+    const fallbackContentType = (() => {
+      if (lower.endsWith(".webm")) return "audio/webm";
+      if (lower.endsWith(".m4a") || lower.endsWith(".mp4")) return "audio/mp4";
+      if (lower.endsWith(".mp3")) return "audio/mpeg";
+      if (lower.endsWith(".wav")) return "audio/wav";
+      if (lower.endsWith(".ogg")) return "audio/ogg";
+      return "application/octet-stream";
+    })();
+    const resolvedContentType = contentType || fallbackContentType;
+
+    return new StreamableFile(buffer, {
+      type: resolvedContentType,
+      disposition: "inline",
+    });
   }
 
   @Post("voice")
