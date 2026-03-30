@@ -23,6 +23,10 @@ import { ChatAccessService } from './chat-access.service';
 import { CreateDmDto } from './dto/create-dm.dto';
 import { CreateChannelDto } from './dto/create-channel.dto';
 import { UpdateChannelDto } from './dto/update-channel.dto';
+import { CreateChannelCategoryDto } from './dto/create-channel-category.dto';
+import { UpdateChannelCategoryDto } from './dto/update-channel-category.dto';
+import { ReorderChannelCategoriesDto } from './dto/reorder-channel-categories.dto';
+import { ReorderChannelsSidebarDto } from './dto/reorder-channels-sidebar.dto';
 import { CreateMessageDto } from './dto/create-message.dto';
 import { UpdateMessageDto } from './dto/update-message.dto';
 import { MarkInboxReadBulkDto } from './dto/mark-inbox-read-bulk.dto';
@@ -127,6 +131,165 @@ export class ProjectsChatController {
     }
   }
 
+  @Post('channels/reorder')
+  async reorderChannelsSidebar(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() dto: ReorderChannelsSidebarDto,
+  ) {
+    try {
+      extractAccessToken(req);
+      return await this.chatService.reorderChannelsSidebar(
+        projectId,
+        req.user.userId,
+        dto,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      if (
+        message.includes('not have access') ||
+        message.includes('Only project owners')
+      ) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to reorder channels',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Get('categories')
+  async listChannelCategories(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+  ) {
+    try {
+      extractAccessToken(req);
+      return await this.chatService.listChannelCategories(
+        projectId,
+        req.user.userId,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not have access')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to list categories',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Post('categories/reorder')
+  async reorderChannelCategories(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() dto: ReorderChannelCategoriesDto,
+  ) {
+    try {
+      extractAccessToken(req);
+      return await this.chatService.reorderChannelCategories(
+        projectId,
+        req.user.userId,
+        dto,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('Only project owners')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to reorder categories',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Post('categories')
+  async createChannelCategory(
+    @Param('projectId') projectId: string,
+    @Request() req: any,
+    @Body() dto: CreateChannelCategoryDto,
+  ) {
+    try {
+      extractAccessToken(req);
+      return await this.chatService.createChannelCategory(
+        projectId,
+        req.user.userId,
+        dto,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('Only project owners')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to create category',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Patch('categories/:categoryId')
+  async updateChannelCategory(
+    @Param('projectId') projectId: string,
+    @Param('categoryId') categoryId: string,
+    @Request() req: any,
+    @Body() dto: UpdateChannelCategoryDto,
+  ) {
+    try {
+      extractAccessToken(req);
+      return await this.chatService.updateChannelCategory(
+        projectId,
+        categoryId,
+        req.user.userId,
+        dto,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('not found')) {
+        throw new HttpException(message, HttpStatus.NOT_FOUND);
+      }
+      if (message.includes('Only project owners')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to update category',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
+  @Delete('categories/:categoryId')
+  async deleteChannelCategory(
+    @Param('projectId') projectId: string,
+    @Param('categoryId') categoryId: string,
+    @Request() req: any,
+  ) {
+    try {
+      extractAccessToken(req);
+      return await this.chatService.deleteChannelCategory(
+        projectId,
+        categoryId,
+        req.user.userId,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('Only project owners')) {
+        throw new HttpException(message, HttpStatus.FORBIDDEN);
+      }
+      throw new HttpException(
+        message || 'Failed to delete category',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
   @Patch('channels/:channelId')
   async updateChannel(
     @Param('projectId') projectId: string,
@@ -151,6 +314,7 @@ export class ProjectsChatController {
       if (
         message.includes('not have access') ||
         message.includes('Only project owner') ||
+        message.includes('Only project owners') ||
         message.includes('cannot be updated')
       ) {
         throw new HttpException(message, HttpStatus.FORBIDDEN);
@@ -259,15 +423,24 @@ export class ProjectsChatController {
     @Request() req: any,
     @Query('limit') limit?: string,
     @Query('before_id') beforeId?: string,
+    @Query('anchor_message_id') anchorMessageId?: string,
   ) {
     try {
       const accessToken = extractAccessToken(req);
-      const options: { limit?: number; before_id?: string } = {};
+      const options: {
+        limit?: number;
+        before_id?: string;
+        anchor_message_id?: string;
+      } = {};
       if (limit != null && limit !== '') {
         const n = parseInt(limit, 10);
         if (!Number.isNaN(n)) options.limit = n;
       }
-      if (beforeId != null && beforeId !== '') options.before_id = beforeId;
+      if (anchorMessageId != null && anchorMessageId !== '') {
+        options.anchor_message_id = anchorMessageId;
+      } else if (beforeId != null && beforeId !== '') {
+        options.before_id = beforeId;
+      }
       return await this.chatService.getMessagesForChannel(
         projectId,
         channelId,

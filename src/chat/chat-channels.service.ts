@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
 import { ChatAccessService } from './chat-access.service';
+import { ChatCategoriesService } from './chat-categories.service';
 import { CreateDmDto } from './dto/create-dm.dto';
 import { CreateChannelDto } from './dto/create-channel.dto';
 import { UpdateChannelDto } from './dto/update-channel.dto';
@@ -14,6 +15,7 @@ export class ChatChannelsService {
   constructor(
     private supabaseService: SupabaseService,
     private chatAccessService: ChatAccessService,
+    private chatCategoriesService: ChatCategoriesService,
   ) {}
 
   async createOrGetDm(
@@ -143,6 +145,16 @@ export class ChatChannelsService {
       throw new ForbiddenException('Only project owners can create channels');
     }
 
+    const categoryId = await this.chatCategoriesService.assertCategoryInProject(
+      projectId,
+      createChannelDto.category_id,
+    );
+    const sidebarPosition =
+      await this.chatCategoriesService.nextSidebarPosition(
+        projectId,
+        categoryId,
+      );
+
     const { data: channel, error: channelError } = await supabase
       .from('chat_channels')
       .insert({
@@ -151,6 +163,8 @@ export class ChatChannelsService {
         name: createChannelDto.name,
         description: createChannelDto.description || null,
         created_by: userId,
+        category_id: categoryId,
+        sidebar_position: sidebarPosition,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       })
@@ -250,14 +264,56 @@ export class ChatChannelsService {
       membersByChannel.get(member.channel_id)!.push(member);
     });
 
-    const channels = allChannels
+    let channels = allChannels
       .filter((channel) => userMemberChannelIds.has(channel.id))
       .map((channel) => ({
         ...channel,
         members: membersByChannel.get(channel.id) || [],
       }));
 
+    const { data: categoryRows } = await supabase
+      .from('channel_categories')
+      .select('id, position')
+      .eq('project_id', projectId);
+
+    channels = this.sortChannelsForSidebar(
+      channels,
+      categoryRows || [],
+    );
+
     return { channels };
+  }
+
+  private sortChannelsForSidebar(
+    channels: Array<Record<string, unknown>>,
+    categoryRows: Array<{ id: string; position: number }>,
+  ) {
+    const catPos = new Map(categoryRows.map((c) => [c.id, c.position]));
+    const positions = categoryRows.map((c) => c.position);
+    const maxCatPos = positions.length ? Math.max(...positions) : -1;
+    const uncategorizedOrder = maxCatPos + 1;
+
+    const rank = (ch: Record<string, unknown>): [number, number, number, string] => {
+      if (ch.type === 'dm') {
+        return [2, 0, 0, String(ch.created_at ?? '')];
+      }
+      const catKey = ch.category_id
+        ? (catPos.get(String(ch.category_id)) ?? 1_000_000)
+        : uncategorizedOrder;
+      const sp = Number(ch.sidebar_position) || 0;
+      return [0, catKey, sp, String(ch.created_at ?? '')];
+    };
+
+    return [...channels].sort((a, b) => {
+      const ka = rank(a);
+      const kb = rank(b);
+      for (let i = 0; i < 3; i++) {
+        const na = ka[i] as number;
+        const nb = kb[i] as number;
+        if (na !== nb) return na - nb;
+      }
+      return ka[3].localeCompare(kb[3]);
+    });
   }
 
   async updateChannel(
@@ -294,6 +350,15 @@ export class ChatChannelsService {
       );
     }
 
+    const categoryOrOrderChange =
+      updateChannelDto.category_id !== undefined ||
+      updateChannelDto.sidebar_position !== undefined;
+    if (categoryOrOrderChange && !isOwner) {
+      throw new ForbiddenException(
+        'Only project owners can change channel category or sidebar order',
+      );
+    }
+
     const payload: Record<string, unknown> = {
       updated_at: new Date().toISOString(),
     };
@@ -305,6 +370,19 @@ export class ChatChannelsService {
         updateChannelDto.description === ''
           ? null
           : (updateChannelDto.description?.trim() ?? null);
+    }
+    if (updateChannelDto.category_id !== undefined) {
+      const cid =
+        updateChannelDto.category_id === null
+          ? null
+          : await this.chatCategoriesService.assertCategoryInProject(
+              projectId,
+              updateChannelDto.category_id,
+            );
+      payload.category_id = cid;
+    }
+    if (updateChannelDto.sidebar_position !== undefined) {
+      payload.sidebar_position = updateChannelDto.sidebar_position;
     }
 
     const { data: updated, error: updateError } = await supabase

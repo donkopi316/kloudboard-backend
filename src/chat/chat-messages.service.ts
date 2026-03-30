@@ -204,7 +204,12 @@ export class ChatMessagesService {
     channelId: string,
     userId: string,
     _accessToken?: string,
-    options?: { limit?: number; before_id?: string },
+    options?: {
+      limit?: number;
+      before_id?: string;
+      /** When set, returns a chronological window around this root message; ignores before_id. */
+      anchor_message_id?: string;
+    },
   ) {
     const supabase = this.supabaseService.getServiceClient();
 
@@ -266,6 +271,65 @@ export class ChatMessagesService {
       Math.max(1, options?.limit ?? ChatMessagesService.DEFAULT_MESSAGE_LIMIT),
       ChatMessagesService.MAX_MESSAGE_LIMIT,
     );
+
+    // Jump-to-message / search: window around a root message (mutually exclusive with before_id).
+    if (options?.anchor_message_id) {
+      const anchorId = options.anchor_message_id;
+      const { data: anchorRow, error: anchorErr } = await supabase
+        .from('channel_messages')
+        .select('sort_index')
+        .eq('id', anchorId)
+        .eq('channel_id', channelId)
+        .eq('is_deleted', false)
+        .is('parent_id', null)
+        .maybeSingle();
+
+      if (anchorErr || !anchorRow || anchorRow.sort_index == null) {
+        return { messages: [], hasMore: false };
+      }
+
+      const anchorSort = anchorRow.sort_index as number;
+      const leftCount = Math.ceil(limit / 2);
+      const rightCount = limit - leftCount;
+
+      const { data: leftRaw, error: leftErr } = await supabase
+        .from('channel_messages')
+        .select('*')
+        .eq('channel_id', channelId)
+        .eq('is_deleted', false)
+        .is('parent_id', null)
+        .lte('sort_index', anchorSort)
+        .order('sort_index', { ascending: false })
+        .limit(leftCount);
+
+      const { data: rightRaw, error: rightErr } = await supabase
+        .from('channel_messages')
+        .select('*')
+        .eq('channel_id', channelId)
+        .eq('is_deleted', false)
+        .is('parent_id', null)
+        .gt('sort_index', anchorSort)
+        .order('sort_index', { ascending: true })
+        .limit(rightCount);
+
+      if (leftErr || rightErr) {
+        throw new Error(
+          `Failed to fetch messages: ${leftErr?.message || rightErr?.message}`,
+        );
+      }
+
+      const leftChrono = [...(leftRaw ?? [])].reverse();
+      const rightChrono = rightRaw ?? [];
+      const messages = [...leftChrono, ...rightChrono];
+
+      const hasMore =
+        (leftRaw?.length ?? 0) >= leftCount ||
+        (rightRaw?.length ?? 0) >= rightCount;
+
+      await this.markChannelMessagesRead(supabase, channelId, userId);
+      return { messages, hasMore };
+    }
+
     const fetchLimit = limit + 1;
 
     let query = supabase
@@ -300,20 +364,35 @@ export class ChatMessagesService {
     const hasMore = (rawMessages?.length ?? 0) > limit;
     const messages = (rawMessages ?? []).slice(0, limit).reverse();
 
-    await supabase
-      .from('channel_members')
-      .update({ last_read_at: new Date().toISOString() })
-      .eq('channel_id', channelId)
-      .eq('user_id', userId);
-
-    await supabase
-      .from('chat_inbox')
-      .update({ read: true })
-      .eq('channel_id', channelId)
-      .eq('user_id', userId)
-      .eq('read', false);
+    await this.markChannelMessagesRead(supabase, channelId, userId);
 
     return { messages, hasMore };
+  }
+
+  private async markChannelMessagesRead(
+    supabase: ReturnType<SupabaseService['getServiceClient']>,
+    channelId: string,
+    userId: string,
+  ) {
+    try {
+      await supabase
+        .from('channel_members')
+        .update({ last_read_at: new Date().toISOString() })
+        .eq('channel_id', channelId)
+        .eq('user_id', userId);
+    } catch {
+      /* channel_members may be missing */
+    }
+    try {
+      await supabase
+        .from('chat_inbox')
+        .update({ read: true })
+        .eq('channel_id', channelId)
+        .eq('user_id', userId)
+        .eq('read', false);
+    } catch {
+      /* chat_inbox may be missing */
+    }
   }
 
   async getAttachmentsForChannel(

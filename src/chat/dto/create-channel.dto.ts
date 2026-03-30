@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsArray } from 'class-validator';
+import { IsString, IsOptional, IsArray, IsUUID } from 'class-validator';
 
 export class CreateChannelDto {
   @IsString()
@@ -7,6 +7,10 @@ export class CreateChannelDto {
   @IsOptional()
   @IsString()
   description?: string;
+
+  @IsOptional()
+  @IsUUID()
+  category_id?: string;
 
   @IsArray()
   @IsString({ each: true })

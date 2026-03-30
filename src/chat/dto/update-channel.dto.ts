@@ -1,4 +1,12 @@
-import { IsOptional, IsString, MaxLength, ValidateIf } from 'class-validator';
+import {
+  IsInt,
+  IsOptional,
+  IsString,
+  MaxLength,
+  Min,
+  ValidateIf,
+  IsUUID,
+} from 'class-validator';
 
 export class UpdateChannelDto {
   @IsOptional()
@@ -10,4 +18,15 @@ export class UpdateChannelDto {
   @ValidateIf((_o, v) => v != null)
   @IsString()
   description?: string | null;
+
+  /** Omit to leave unchanged; set null to uncategorize (owners only). */
+  @IsOptional()
+  @ValidateIf((_o, v) => v != null)
+  @IsUUID()
+  category_id?: string | null;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  sidebar_position?: number;
 }
