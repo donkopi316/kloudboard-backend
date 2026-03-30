@@ -43,9 +43,14 @@ export function parseOptionalVoiceDurationSec(
   body: Record<string, unknown> | undefined,
 ): number | null {
   if (!body) return null;
-  const v = body.duration_sec;
+  let v: unknown = body.duration_sec;
+  // Multer/busboy sometimes yields duplicate fields as an array
+  if (Array.isArray(v)) {
+    v = v[0];
+  }
   if (v === undefined || v === null || v === '') return null;
-  const n = typeof v === 'string' ? parseFloat(v) : Number(v);
+  const s = typeof v === 'string' ? v.trim() : v;
+  const n = typeof s === 'string' ? parseFloat(s) : Number(s);
   if (!Number.isFinite(n) || n < 0 || n > 4 * 3600) return null;
   return Math.round(n * 1000) / 1000;
 }
