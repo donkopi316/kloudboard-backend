@@ -1,13 +1,20 @@
-import { Injectable, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  BadRequestException,
+  HttpException,
+  HttpStatus,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { getMaxUploadBytes } from '../common/upload-limits';
 import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  type GetObjectCommandInput,
   DeleteObjectCommand,
   HeadObjectCommand,
 } from '@aws-sdk/client-s3';
+import { Readable } from 'stream';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 export const B2_BUCKETS = {
@@ -265,5 +272,66 @@ export class B2Service {
       buffer,
       contentType: result.ContentType ?? undefined,
     };
+  }
+
+  /**
+   * Stream an object from B2 without buffering the whole file.
+   * Pass `rangeHeader` as the raw Range header value (e.g. bytes=0-1048575).
+   */
+  async getObjectStream(
+    bucket: B2Bucket,
+    key: string,
+    rangeHeader?: string,
+  ): Promise<{
+    body: Readable;
+    statusCode: number;
+    contentType?: string;
+    contentLength?: number;
+    contentRange?: string;
+    etag?: string;
+  }> {
+    if (key.includes('..') || key.startsWith('/')) {
+      throw new BadRequestException('Invalid key');
+    }
+    const input: GetObjectCommandInput = { Bucket: bucket, Key: key };
+    const trimmed = rangeHeader?.trim();
+    if (trimmed && /^bytes=/i.test(trimmed)) {
+      input.Range = trimmed;
+    }
+    try {
+      const result = await this.s3Client.send(new GetObjectCommand(input));
+      if (!result.Body) {
+        throw new BadRequestException('Empty object');
+      }
+      const body = Readable.from(
+        result.Body as AsyncIterable<Uint8Array>,
+      );
+      const httpStatus = result.$metadata?.httpStatusCode;
+      const statusCode =
+        httpStatus === 206 || result.ContentRange
+          ? 206
+          : httpStatus && httpStatus >= 200 && httpStatus < 300
+            ? httpStatus
+            : 200;
+      return {
+        body,
+        statusCode,
+        contentType: result.ContentType ?? undefined,
+        contentLength:
+          result.ContentLength !== undefined
+            ? Number(result.ContentLength)
+            : undefined,
+        contentRange: result.ContentRange ?? undefined,
+        etag: result.ETag ?? undefined,
+      };
+    } catch (err: unknown) {
+      const code = (err as { name?: string })?.name;
+      const status = (err as { $metadata?: { httpStatusCode?: number } })
+        ?.$metadata?.httpStatusCode;
+      if (code === 'InvalidRange' || status === 416) {
+        throw new HttpException('', HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE);
+      }
+      throw err;
+    }
   }
 }

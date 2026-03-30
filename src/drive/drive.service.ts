@@ -3,6 +3,8 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { getDriveProjectStorageCapBytes } from '../common/drive-project-storage-cap';
+import { getMaxUploadBytes } from '../common/upload-limits';
 import { SupabaseService } from '../supabase/supabase.service';
 import { B2Service, B2_BUCKETS } from '../storage/b2.service';
 
@@ -490,8 +492,8 @@ export class DriveService {
       (sum: number, f: any) => sum + (f?.size || 0),
       0,
     );
-    const DEFAULT_LIMIT = 10 * 1024 * 1024 * 1024;
-    if (usedBytes + buffer.length > DEFAULT_LIMIT) {
+    const storageCapBytes = getDriveProjectStorageCapBytes();
+    if (usedBytes + buffer.length > storageCapBytes) {
       throw new BadRequestException(
         "You're out of storage. Free up space or add more storage.",
       );
@@ -865,16 +867,7 @@ export class DriveService {
       throw new BadRequestException('No file provided');
     }
 
-    const ONE_GB = 1024 * 1024 * 1024;
-    const DEFAULT_MAX_FILE_SIZE_BYTES = ONE_GB;
-    const rawLimit =
-      process.env.DRIVE_MAX_FILE_SIZE_BYTES ||
-      process.env.NEXT_PUBLIC_DRIVE_MAX_FILE_SIZE_BYTES;
-    const parsedLimit = rawLimit ? Number(rawLimit) : NaN;
-    const maxFileSizeBytes =
-      Number.isFinite(parsedLimit) && parsedLimit > 0
-        ? Math.min(parsedLimit, 5 * ONE_GB)
-        : DEFAULT_MAX_FILE_SIZE_BYTES;
+    const maxFileSizeBytes = getMaxUploadBytes();
 
     if (file.size > maxFileSizeBytes) {
       throw new BadRequestException(
@@ -917,8 +910,8 @@ export class DriveService {
       (sum, f: any) => sum + (f?.size || 0),
       0,
     );
-    const DEFAULT_LIMIT = 10 * 1024 * 1024 * 1024;
-    if (usedBytes + file.size > DEFAULT_LIMIT) {
+    const storageCapBytes = getDriveProjectStorageCapBytes();
+    if (usedBytes + file.size > storageCapBytes) {
       return {
         error: 'Storage limit reached',
         code: 'STORAGE_LIMIT_EXCEEDED',
