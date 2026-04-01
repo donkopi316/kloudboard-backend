@@ -302,15 +302,19 @@ export class VideosController {
 
     const checklistItems = checklistResult.data || [];
 
-    // Attachments with public URLs (matches getAttachments behaviour)
-    const attachments =
-      (attachmentsResult.data || []).map((row: any) => ({
+    const attachments = await Promise.all(
+      (attachmentsResult.data || []).map(async (row: any) => ({
         ...row,
         file_url:
           row.storage_bucket && row.storage_key
-            ? this.b2Service.getPublicUrl(row.storage_bucket as any, row.storage_key)
+            ? await this.b2Service.getSignedDownloadUrl(
+                row.storage_bucket as any,
+                row.storage_key,
+                3600,
+              )
             : null,
-      })) || [];
+      })),
+    );
 
     // Labels with joined project_labels
     const labelRows = labelsResult.data || [];
@@ -996,12 +1000,19 @@ export class VideosController {
     const service = this.supabaseService.getServiceClient();
     const { data: rows, error } = await service.from('video_attachments').select('*').eq('video_id', videoId).order('created_at', { ascending: false });
     if (error) return { attachments: [] };
-    const attachments = (rows || []).map((row: any) => ({
-      ...row,
-      file_url: row.storage_bucket && row.storage_key
-        ? this.b2Service.getPublicUrl(row.storage_bucket as any, row.storage_key)
-        : null,
-    }));
+    const attachments = await Promise.all(
+      (rows || []).map(async (row: any) => ({
+        ...row,
+        file_url:
+          row.storage_bucket && row.storage_key
+            ? await this.b2Service.getSignedDownloadUrl(
+                row.storage_bucket as any,
+                row.storage_key,
+                3600,
+              )
+            : null,
+      })),
+    );
     return { attachments };
   }
 
@@ -1166,7 +1177,11 @@ export class VideosController {
     const userId = req.user.userId;
 
     const bucket = B2_BUCKETS.DRIVE_FILES;
-    const fileUrl = this.b2Service.getPublicUrl(bucket as any, storagePath);
+    const fileUrl = await this.b2Service.getSignedDownloadUrl(
+      bucket as any,
+      storagePath,
+      3600,
+    );
 
     const service = this.supabaseService.getServiceClient();
     const { data: row, error } = await service
