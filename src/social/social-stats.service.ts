@@ -1390,17 +1390,19 @@ export class SocialStatsService {
     const followersCount = profile.followers_count ?? 0;
     const mediaCount = profile.media_count ?? 0;
 
-    let totalReach = 0;
+    let totalImpressions = 0;
     try {
-      const insightsUrl = `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=reach,impressions&period=days_28&access_token=${encodeURIComponent(accessToken)}`;
+      const insightsUrl = `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=impressions&period=days_28&access_token=${encodeURIComponent(accessToken)}`;
       const insightsRes = await fetch(insightsUrl);
       if (insightsRes.ok) {
         const insights = (await insightsRes.json()) as {
           data?: Array<{ name?: string; values?: Array<{ value?: string }> }>;
         };
         for (const item of insights.data ?? []) {
-          const val = item.values?.[0]?.value;
-          if (val != null) totalReach += parseInt(String(val), 10) || 0;
+          if (item.name === 'impressions') {
+            const val = item.values?.[0]?.value;
+            if (val != null) totalImpressions += parseInt(String(val), 10) || 0;
+          }
         }
       }
     } catch (e) {
@@ -1414,7 +1416,7 @@ export class SocialStatsService {
     const row = {
       connection_id: igConnectionId,
       subscribers_count: followersCount,
-      total_views: totalReach,
+      total_views: totalImpressions,
       total_watch_hours: 0,
       total_videos: mediaCount,
       estimated_revenue: 0,
@@ -1479,9 +1481,7 @@ export class SocialStatsService {
       const hasToken = row?.access_token != null || row?.refresh_token != null;
       if (!uid || !platform || !hasToken || !connectionId) continue;
       if (!byUser.has(uid)) byUser.set(uid, []);
-      if (!byUser.get(uid)!.some((t) => t.platform === platform)) {
-        byUser.get(uid)!.push({ platform, connectionId });
-      }
+      byUser.get(uid)!.push({ platform, connectionId });
     }
 
     let done = 0;
@@ -1522,11 +1522,19 @@ export class SocialStatsService {
 
           // Prevent analytics from showing a blank window by storing a fallback snapshot row
           // stamped with `fetched_at=now`.
+          // For YouTube: only copy from a real daily-analytics row (period_start NOT NULL)
+          // to avoid writing cumulative lifetime totals into a daily bucket.
           try {
-            const { data: latest } = await supabase
+            let latestQuery = supabase
               .from('social_channel_stats')
               .select('subscribers_count,total_views,total_watch_hours,total_videos,estimated_revenue,ad_revenue,likes_count,comments_count,shares_count')
-              .eq('connection_id', connectionId)
+              .eq('connection_id', connectionId);
+
+            if (platform === 'youtube') {
+              latestQuery = latestQuery.not('period_start', 'is', null);
+            }
+
+            const { data: latest } = await latestQuery
               .order('fetched_at', { ascending: false })
               .limit(1)
               .maybeSingle();
@@ -1667,11 +1675,10 @@ export class SocialStatsService {
    * For Google (Calendar), also clear users.google_refresh_token since that is where the token is stored.
    * social_channel_stats rows are removed by FK ON DELETE CASCADE.
    */
-  async disconnect(userId: string, platform: string): Promise<{ deleted: boolean }> {
+  async disconnect(userId: string, platform: string, projectId?: string): Promise<{ deleted: boolean }> {
     const p = platform.toLowerCase();
     const supabase = this.supabase.getServiceClient();
 
-    // Google Calendar stores the token in users.google_refresh_token, not social_connections.
     if (p === 'google') {
       const { error: updateError } = await supabase
         .from('users')
@@ -1689,12 +1696,19 @@ export class SocialStatsService {
       return { deleted: true };
     }
 
-    const { data, error } = await supabase
+    let query = supabase
       .from('social_connections')
       .delete()
       .eq('user_id', userId)
-      .eq('platform', p)
-      .select('id');
+      .eq('platform', p);
+
+    if (projectId && projectId.trim()) {
+      query = query.eq('project_id', projectId.trim());
+    } else {
+      query = query.is('project_id', null);
+    }
+
+    const { data, error } = await query.select('id');
 
     if (error) {
       this.logger.warn(`[disconnect] Delete failed for user ${userId} platform ${p}:`, error.message);

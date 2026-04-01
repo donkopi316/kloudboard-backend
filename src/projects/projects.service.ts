@@ -719,6 +719,19 @@ export class ProjectsService {
     return { success: true, data: data?.[0] };
   }
 
+  async getVideosForCalendar(projectId: string) {
+    const service = this.supabaseService.getServiceClient();
+    const { data, error } = await service
+      .from('videos')
+      .select('id, title, due_date, status')
+      .eq('project_id', projectId)
+      .not('due_date', 'is', null);
+    if (error) {
+      throw new Error(`Failed to fetch video deadlines: ${error.message}`);
+    }
+    return { videos: data || [] };
+  }
+
   async getVideos(
     projectId: string,
     userId: string,

@@ -120,16 +120,22 @@ export class EventsService {
     return perms?.[permission] === true;
   }
 
-  async getEvents(projectId: string, userId: string, accessToken?: string) {
+  async getEvents(projectId: string, userId: string, accessToken?: string, fromDate?: string, toDate?: string) {
     try {
       const supabase = accessToken
         ? await this.supabaseService.getAuthenticatedClient(accessToken)
         : this.supabaseService.getClient();
 
-      const { data: events, error } = await supabase
+      let query = supabase
         .from('calendar_events')
         .select('*')
-        .eq('project_id', projectId)
+        .eq('project_id', projectId);
+
+      if (fromDate && toDate) {
+        query = query.or(`is_recurring.eq.true,and(event_date.gte.${fromDate},event_date.lte.${toDate})`);
+      }
+
+      const { data: events, error } = await query
         .order('event_date', { ascending: true });
 
       if (error) {
@@ -137,8 +143,8 @@ export class EventsService {
       }
 
       const now = new Date();
-      const horizonStart = new Date(now.getTime() - 6 * 30 * 24 * 60 * 60 * 1000);
-      const horizonEnd = new Date(now.getTime() + 12 * 30 * 24 * 60 * 60 * 1000);
+      const horizonStart = fromDate ? new Date(fromDate) : new Date(now.getTime() - 6 * 30 * 24 * 60 * 60 * 1000);
+      const horizonEnd = toDate ? new Date(toDate) : new Date(now.getTime() + 12 * 30 * 24 * 60 * 60 * 1000);
 
       const expanded: any[] = [];
       for (const row of events || []) {
