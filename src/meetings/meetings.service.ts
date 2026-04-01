@@ -102,7 +102,7 @@ export class MeetingsService {
   }
 
 
-  async getMeetings(projectId: string, userId: string, accessToken?: string) {
+  async getMeetings(projectId: string, userId: string, accessToken?: string, fromDate?: string, toDate?: string) {
     try {
       let supabase: Awaited<ReturnType<SupabaseService['getServiceClient']>> | Awaited<ReturnType<SupabaseService['getAuthenticatedClient']>> | ReturnType<SupabaseService['getClient']>;
       try {
@@ -150,10 +150,16 @@ export class MeetingsService {
         }
       }
 
-      const { data: meetings, error } = await supabase
+      let meetingsQuery = supabase
         .from('meetings')
         .select('*')
-        .eq('project_id', projectId)
+        .eq('project_id', projectId);
+
+      if (fromDate && toDate) {
+        meetingsQuery = meetingsQuery.or(`is_recurring.eq.true,and(scheduled_for.gte.${fromDate},scheduled_for.lte.${toDate})`);
+      }
+
+      const { data: meetings, error } = await meetingsQuery
         .order('scheduled_for', { ascending: true });
 
       if (error) {
@@ -164,8 +170,8 @@ export class MeetingsService {
       const list = meetings ?? [];
 
       const now = new Date();
-      const horizonStart = new Date(now.getTime() - 6 * 30 * 24 * 60 * 60 * 1000);
-      const horizonEnd = new Date(now.getTime() + 12 * 30 * 24 * 60 * 60 * 1000);
+      const horizonStart = fromDate ? new Date(fromDate) : new Date(now.getTime() - 6 * 30 * 24 * 60 * 60 * 1000);
+      const horizonEnd = toDate ? new Date(toDate) : new Date(now.getTime() + 12 * 30 * 24 * 60 * 60 * 1000);
 
       const expanded: any[] = [];
       for (const row of list) {

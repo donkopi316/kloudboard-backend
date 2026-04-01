@@ -198,6 +198,8 @@ export class ChatMessagesService {
 
   private static readonly DEFAULT_MESSAGE_LIMIT = 50;
   private static readonly MAX_MESSAGE_LIMIT = 100;
+  private static readonly MESSAGE_LIST_COLUMNS =
+    'id, channel_id, user_id, content, parent_id, is_edited, is_deleted, created_at, updated_at, attachments, sort_index, client_id, type' as const;
 
   async getMessagesForChannel(
     projectId: string,
@@ -213,26 +215,28 @@ export class ChatMessagesService {
   ) {
     const supabase = this.supabaseService.getServiceClient();
 
-    const { data: channel, error: channelError } = await supabase
-      .from('chat_channels')
-      .select('id, project_id')
-      .eq('id', channelId)
-      .eq('project_id', projectId)
-      .maybeSingle();
+    const [channelResult, , memberResult] = await Promise.all([
+      supabase
+        .from('chat_channels')
+        .select('id, project_id, created_by')
+        .eq('id', channelId)
+        .eq('project_id', projectId)
+        .maybeSingle(),
+      this.chatAccessService.verifyProjectAccess(projectId, userId),
+      supabase
+        .from('channel_members')
+        .select('id, user_id, channel_id')
+        .eq('channel_id', channelId)
+        .eq('user_id', userId)
+        .maybeSingle(),
+    ]);
 
+    const { data: channel, error: channelError } = channelResult;
     if (channelError || !channel) {
       throw new NotFoundException('Channel not found in this project');
     }
 
-    await this.chatAccessService.verifyProjectAccess(projectId, userId);
-
-    const { data: member, error: memberCheckError } = await supabase
-      .from('channel_members')
-      .select('id, user_id, channel_id')
-      .eq('channel_id', channelId)
-      .eq('user_id', userId)
-      .maybeSingle();
-
+    const { data: member, error: memberCheckError } = memberResult;
     if (memberCheckError) {
       throw new Error(
         `Failed to verify channel membership: ${memberCheckError.message}`,
@@ -240,13 +244,7 @@ export class ChatMessagesService {
     }
 
     if (!member) {
-      const { data: channelData } = await supabase
-        .from('chat_channels')
-        .select('created_by')
-        .eq('id', channelId)
-        .single();
-
-      if (channelData && channelData.created_by === userId) {
+      if (channel.created_by === userId) {
         const { error: addMemberError } = await supabase
           .from('channel_members')
           .insert({
@@ -294,7 +292,7 @@ export class ChatMessagesService {
 
       const { data: leftRaw, error: leftErr } = await supabase
         .from('channel_messages')
-        .select('*')
+        .select(ChatMessagesService.MESSAGE_LIST_COLUMNS)
         .eq('channel_id', channelId)
         .eq('is_deleted', false)
         .is('parent_id', null)
@@ -304,7 +302,7 @@ export class ChatMessagesService {
 
       const { data: rightRaw, error: rightErr } = await supabase
         .from('channel_messages')
-        .select('*')
+        .select(ChatMessagesService.MESSAGE_LIST_COLUMNS)
         .eq('channel_id', channelId)
         .eq('is_deleted', false)
         .is('parent_id', null)
@@ -326,7 +324,7 @@ export class ChatMessagesService {
         (leftRaw?.length ?? 0) >= leftCount ||
         (rightRaw?.length ?? 0) >= rightCount;
 
-      await this.markChannelMessagesRead(supabase, channelId, userId);
+      this.markChannelMessagesRead(supabase, channelId, userId).catch(() => {});
       return { messages, hasMore };
     }
 
@@ -334,7 +332,7 @@ export class ChatMessagesService {
 
     let query = supabase
       .from('channel_messages')
-      .select('*')
+      .select(ChatMessagesService.MESSAGE_LIST_COLUMNS)
       .eq('channel_id', channelId)
       .eq('is_deleted', false)
       .is('parent_id', null)
@@ -364,7 +362,7 @@ export class ChatMessagesService {
     const hasMore = (rawMessages?.length ?? 0) > limit;
     const messages = (rawMessages ?? []).slice(0, limit).reverse();
 
-    await this.markChannelMessagesRead(supabase, channelId, userId);
+    this.markChannelMessagesRead(supabase, channelId, userId).catch(() => {});
 
     return { messages, hasMore };
   }

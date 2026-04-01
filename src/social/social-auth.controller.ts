@@ -237,21 +237,22 @@ export class SocialAuthController {
   }
 
   @Post(':platform/disconnect')
-  async disconnectPost(@Param('platform') platform: string, @Request() req: any) {
-    return this.disconnect(platform, req);
+  async disconnectPost(@Param('platform') platform: string, @Request() req: any, @Query('projectId') projectId?: string) {
+    return this.disconnect(platform, req, projectId);
   }
 
   @Delete(':platform/disconnect')
-  async disconnectDelete(@Param('platform') platform: string, @Request() req: any) {
-    return this.disconnect(platform, req);
+  async disconnectDelete(@Param('platform') platform: string, @Request() req: any, @Query('projectId') projectId?: string) {
+    return this.disconnect(platform, req, projectId);
   }
 
-  private async disconnect(platform: string, req: any) {
+  private async disconnect(platform: string, req: any, projectId?: string) {
     const p = platform.toLowerCase();
     if (!VALID_PLATFORMS.includes(p)) throw new HttpException('Invalid platform', HttpStatus.BAD_REQUEST);
     const userId = req.user?.userId;
     if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
-    const { deleted } = await this.statsService.disconnect(userId, p);
+    const pid = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
+    const { deleted } = await this.statsService.disconnect(userId, p, pid);
     if (!deleted) {
       throw new HttpException(
         { error: 'no_connection', message: `No ${p} account connected to disconnect` },

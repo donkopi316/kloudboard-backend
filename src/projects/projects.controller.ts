@@ -158,6 +158,8 @@ export class ProjectsController {
     @Query('meetings') meetingsFlag?: string,
     @Query('events') eventsFlag?: string,
     @Query('expenses') expensesFlag?: string,
+    @Query('from') fromDate?: string,
+    @Query('to') toDate?: string,
   ) {
     const start = Date.now();
     const toBool = (value?: string) =>
@@ -182,19 +184,19 @@ export class ProjectsController {
 
       promises.push(
         includeVideos
-          ? this.projectsService.getVideos(projectId, userId, accessToken)
+          ? this.projectsService.getVideosForCalendar(projectId)
           : Promise.resolve(null),
       );
 
       promises.push(
         includeMeetings
-          ? this.meetingsService.getMeetings(projectId, userId, accessToken)
+          ? this.meetingsService.getMeetings(projectId, userId, accessToken, fromDate, toDate)
           : Promise.resolve(null),
       );
 
       promises.push(
         includeEvents
-          ? this.eventsService.getEvents(projectId, userId, accessToken)
+          ? this.eventsService.getEvents(projectId, userId, accessToken, fromDate, toDate)
           : Promise.resolve(null),
       );
 
