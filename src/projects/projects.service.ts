@@ -811,19 +811,46 @@ export class ProjectsService {
       return { ...v, assignees };
     });
 
+    const SUPABASE_VIDEO_ATTACHMENTS_BUCKET = 'video-attachments';
+    const attachmentSignedExpiry = 3600;
+    const attachmentsWithUrls = await Promise.all(
+      (attachmentRows || []).map(async (row: any) => {
+        let fileUrl: string | null = null;
+        if (row.storage_bucket && row.storage_key) {
+          if (row.storage_bucket === SUPABASE_VIDEO_ATTACHMENTS_BUCKET) {
+            const { data: signed } = await service.storage
+              .from(SUPABASE_VIDEO_ATTACHMENTS_BUCKET)
+              .createSignedUrl(row.storage_key, attachmentSignedExpiry);
+            fileUrl = signed?.signedUrl ?? null;
+          } else {
+            try {
+              fileUrl = await this.b2Service.getSignedDownloadUrl(
+                row.storage_bucket as any,
+                row.storage_key,
+                attachmentSignedExpiry,
+              );
+            } catch {
+              fileUrl = null;
+            }
+          }
+        }
+        return {
+          video_id: row.video_id,
+          attachment: {
+            id: row.id,
+            file_url: fileUrl,
+            file_type: row.file_type,
+            name: row.name,
+            is_cover: row.is_cover ?? false,
+          },
+        };
+      }),
+    );
+
     const attachmentsByVideo = new Map<string, any[]>();
-    for (const row of attachmentRows || []) {
-      if (!attachmentsByVideo.has(row.video_id)) attachmentsByVideo.set(row.video_id, []);
-      const fileUrl = row.storage_bucket && row.storage_key
-        ? this.b2Service.getPublicUrl(row.storage_bucket as any, row.storage_key)
-        : null;
-      attachmentsByVideo.get(row.video_id)!.push({
-        id: row.id,
-        file_url: fileUrl,
-        file_type: row.file_type,
-        name: row.name,
-        is_cover: row.is_cover ?? false,
-      });
+    for (const { video_id, attachment } of attachmentsWithUrls) {
+      if (!attachmentsByVideo.has(video_id)) attachmentsByVideo.set(video_id, []);
+      attachmentsByVideo.get(video_id)!.push(attachment);
     }
     const videosWithAttachments = videosWithAssignees.map((v: any) => {
       const att = attachmentsByVideo.get(v.id) || [];

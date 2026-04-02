@@ -38,6 +38,9 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { ProjectsService } from './projects.service';
 import type { Response } from 'express';
 import { pipeline } from 'stream/promises';
+import { extractVideoPosterJpeg } from '../common/video-poster.util';
+
+const SUPABASE_VIDEO_ATTACHMENTS_BUCKET = 'video-attachments';
 
 const ATTACHMENT_IMAGE_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const ATTACHMENT_IMAGE_CACHE_MAX = 30;
@@ -308,10 +311,10 @@ export class VideosController {
         file_url:
           row.storage_bucket && row.storage_key
             ? await this.b2Service.getSignedDownloadUrl(
-                row.storage_bucket as any,
-                row.storage_key,
-                3600,
-              )
+              row.storage_bucket as any,
+              row.storage_key,
+              3600,
+            )
             : null,
       })),
     );
@@ -1006,10 +1009,10 @@ export class VideosController {
         file_url:
           row.storage_bucket && row.storage_key
             ? await this.b2Service.getSignedDownloadUrl(
-                row.storage_bucket as any,
-                row.storage_key,
-                3600,
-              )
+              row.storage_bucket as any,
+              row.storage_key,
+              3600,
+            )
             : null,
       })),
     );
@@ -1266,6 +1269,71 @@ export class VideosController {
     if (error || !row || !row.storage_bucket || !row.storage_key) {
       throw new HttpException('Attachment not found', HttpStatus.NOT_FOUND);
     }
+
+    const fileTypeLower = (row.file_type || '').toLowerCase();
+    const isVideo =
+      fileTypeLower.startsWith('video/') ||
+      (!row.file_type &&
+        /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(row.storage_key));
+
+    if (isVideo) {
+      let signedUrl: string;
+      try {
+        if (row.storage_bucket === SUPABASE_VIDEO_ATTACHMENTS_BUCKET) {
+          const { data: signed, error: signErr } = await service.storage
+            .from(SUPABASE_VIDEO_ATTACHMENTS_BUCKET)
+            .createSignedUrl(row.storage_key, 3600);
+          if (signErr || !signed?.signedUrl) {
+            throw new Error(signErr?.message || 'Supabase signed URL failed');
+          }
+          signedUrl = signed.signedUrl;
+        } else {
+          signedUrl = await this.b2Service.getSignedDownloadUrl(
+            row.storage_bucket as any,
+            row.storage_key,
+            3600,
+          );
+        }
+      } catch (e) {
+        this.logger.warn(
+          `getAttachmentImage signed URL for video attachment=${attachmentId}: ${e}`,
+        );
+        throw new HttpException(
+          'Failed to prepare video preview',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+
+      let buffer: Buffer;
+      try {
+        buffer = await extractVideoPosterJpeg(signedUrl);
+      } catch (e) {
+        this.logger.warn(
+          `getAttachmentImage ffmpeg poster attachment=${attachmentId}: ${e}`,
+        );
+        throw new HttpException(
+          'Video preview unavailable (ffmpeg)',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+
+      const type = 'image/jpeg';
+      while (VideosController.attachmentImageCacheKeys.length >= ATTACHMENT_IMAGE_CACHE_MAX) {
+        const evictKey = VideosController.attachmentImageCacheKeys.shift();
+        if (evictKey) VideosController.attachmentImageCache.delete(evictKey);
+      }
+      VideosController.attachmentImageCache.set(cacheKey, {
+        buffer,
+        contentType: type,
+        ts: now,
+      });
+      VideosController.attachmentImageCacheKeys.push(cacheKey);
+      return new StreamableFile(buffer, {
+        type,
+        disposition: 'inline',
+      });
+    }
+
     const { buffer, contentType } = await this.b2Service.getObjectBuffer(
       row.storage_bucket as any,
       row.storage_key,
@@ -1396,18 +1464,18 @@ export class VideosController {
       const u = r.user_id ? userMap.get(r.user_id) : null;
       const reviewer = u
         ? {
-            user_id: u.id,
-            full_name: u.full_name ?? undefined,
-            email: u.email ?? undefined,
-            avatar_url: u.avatar_url ?? undefined,
-          }
+          user_id: u.id,
+          full_name: u.full_name ?? undefined,
+          email: u.email ?? undefined,
+          avatar_url: u.avatar_url ?? undefined,
+        }
         : r.guest_name || r.guest_email
           ? {
-              user_id: r.user_id || '',
-              full_name: (r.guest_name as string)?.trim() || undefined,
-              email: (r.guest_email as string)?.trim() || undefined,
-              avatar_url: undefined,
-            }
+            user_id: r.user_id || '',
+            full_name: (r.guest_name as string)?.trim() || undefined,
+            email: (r.guest_email as string)?.trim() || undefined,
+            avatar_url: undefined,
+          }
           : undefined;
       return { ...r, reviewer };
     });
