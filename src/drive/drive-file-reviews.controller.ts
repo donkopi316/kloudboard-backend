@@ -28,6 +28,7 @@ import {
   parseOptionalVoiceDurationSec,
   uploadReviewVoiceToB2,
 } from '../common/review-voice-upload';
+import { ReviewPresenceService } from './review-presence.service';
 
 @Controller('api/projects/:projectId/drive/files/:fileId/reviews')
 @UseGuards(SupabaseAuthGuard)
@@ -37,6 +38,7 @@ export class DriveFileReviewsController {
   constructor(
     private readonly supabaseService: SupabaseService,
     private readonly b2Service: B2Service,
+    private readonly reviewPresenceService: ReviewPresenceService,
   ) {}
 
   private async ensureFileAccess(projectId: string, fileId: string, userId: string, accessToken?: string) {
@@ -87,6 +89,64 @@ export class DriveFileReviewsController {
           : undefined;
       return { ...r, reviewer };
     });
+  }
+
+  /** Who else is viewing this file review (in-memory; best-effort per server instance). */
+  @Get('presence')
+  async getReviewPresence(
+    @Param('projectId') projectId: string,
+    @Param('fileId') fileId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureFileAccess(projectId, fileId, req.user.userId, accessToken);
+    const viewers = this.reviewPresenceService.getViewers(
+      projectId,
+      fileId,
+      req.user.userId,
+    );
+    return { viewers };
+  }
+
+  @Post('presence')
+  async postReviewPresence(
+    @Param('projectId') projectId: string,
+    @Param('fileId') fileId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureFileAccess(projectId, fileId, req.user.userId, accessToken);
+    const service = this.supabaseService.getServiceClient();
+    const { data: u } = await service
+      .from('users')
+      .select('full_name, avatar_url')
+      .eq('id', req.user.userId)
+      .maybeSingle();
+    const fullName =
+      typeof u?.full_name === 'string' && u.full_name.trim()
+        ? u.full_name.trim()
+        : 'User';
+    const avatarUrl =
+      typeof u?.avatar_url === 'string' && u.avatar_url.trim()
+        ? u.avatar_url.trim()
+        : undefined;
+    this.reviewPresenceService.heartbeat(projectId, fileId, req.user.userId, {
+      fullName,
+      avatarUrl,
+    });
+    return { ok: true };
+  }
+
+  @Post('presence/leave')
+  async leaveReviewPresence(
+    @Param('projectId') projectId: string,
+    @Param('fileId') fileId: string,
+    @Request() req: any,
+  ) {
+    const accessToken = extractAccessToken(req);
+    await this.ensureFileAccess(projectId, fileId, req.user.userId, accessToken);
+    this.reviewPresenceService.leave(projectId, fileId, req.user.userId);
+    return { ok: true };
   }
 
   @Get()
