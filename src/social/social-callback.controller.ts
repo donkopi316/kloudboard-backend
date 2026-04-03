@@ -50,6 +50,43 @@ function formatFetchError(err: unknown): string {
   return parts.join(' | ');
 }
 
+/** User-facing copy for Instagram OAuth popup / dashboard toasts (codes stay stable for logs). */
+const IG_OAUTH_MSG = {
+  invalidState:
+    'Your login session expired or was interrupted. Close this window and tap Connect or Reconnect again.',
+  notConfigured:
+    'Instagram connection is not configured on the server (missing INSTAGRAM_CLIENT_ID / INSTAGRAM_CLIENT_SECRET).',
+  tokenNetwork:
+    'Could not reach Meta to complete login. Check your network, firewall, DNS, or VPN, then try again.',
+  tokenMetaRejected: (detail: string) =>
+    `Meta rejected the login exchange.${detail ? ` ${detail}` : ' Verify the app secret matches your Meta app and your redirect URI is whitelisted exactly.'}`,
+  noAccessToken:
+    'Meta did not return an access token. Try connecting again. If it keeps happening, confirm your Meta app is in Development/Live and test users are added when required.',
+  facebookAccounts:
+    'We could not load your Facebook Pages. Confirm you granted access to the Pages you manage during login, and that this Facebook account owns or administers a Page.',
+  noProfessionalInstagram:
+    'No Instagram professional account is linked to a Facebook Page. In Instagram, switch this profile to Business or Creator, link it to a Facebook Page you manage, then try again.',
+  instagramProfile:
+    'We could not load your Instagram profile from Meta. Try again shortly. If it continues, confirm your Instagram is Business or Creator and linked to your Facebook Page.',
+  migration:
+    'The database needs an update for social connections. Please contact support or your administrator.',
+  saveFailed:
+    'We could not save your Instagram connection. Try again in a moment.',
+} as const;
+
+function parseFacebookGraphUserMessage(errBody: string): string | undefined {
+  try {
+    const j = JSON.parse(errBody) as {
+      error?: { message?: string; error_user_msg?: string };
+    };
+    const m = j?.error?.error_user_msg || j?.error?.message;
+    if (m && typeof m === 'string' && m.trim()) return m.trim();
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 @Controller('api/social')
 export class SocialCallbackController {
   constructor(
@@ -79,9 +116,34 @@ export class SocialCallbackController {
     }
     if (error) {
       const errMsg = error === 'access_denied' ? 'cancelled' : errorDescription || error;
+      if (p === 'instagram') {
+        const desc =
+          error === 'access_denied'
+            ? 'You cancelled Instagram login. Tap Connect again when you are ready to authorize Kloudboard.'
+            : (errorDescription?.trim() ||
+              `Meta reported an error (${error}). Try again or check your Meta app settings.`);
+        return this.redirectWithError(
+          res,
+          errMsg,
+          this.getOAuthClosingPath(p),
+          undefined,
+          desc,
+          'instagram',
+        );
+      }
       return this.redirectWithError(res, errMsg, this.getOAuthClosingPath(p));
     }
     if (!code || !state) {
+      if (p === 'instagram') {
+        return this.redirectWithError(
+          res,
+          'missing_code_or_state',
+          this.getOAuthClosingPath(p),
+          undefined,
+          'Instagram login did not return a complete response. Close the window and tap Connect again.',
+          'instagram',
+        );
+      }
       return this.redirectWithError(res, 'missing_code_or_state', this.getOAuthClosingPath(p));
     }
 
@@ -105,12 +167,30 @@ export class SocialCallbackController {
           Buffer.from(state, 'base64url').toString('utf8'),
         ) as StatePayload;
       } catch {
-        return this.redirectWithError(res, 'invalid_state', this.getDefaultPath(p));
+        return p === 'instagram'
+          ? this.redirectWithError(
+            res,
+            'invalid_state',
+            this.getOAuthClosingPath(p),
+            undefined,
+            IG_OAUTH_MSG.invalidState,
+            'instagram',
+          )
+          : this.redirectWithError(res, 'invalid_state', this.getDefaultPath(p));
       }
     }
     const userId = payload?.userId;
     if (!userId) {
-      return this.redirectWithError(res, 'invalid_state', this.getDefaultPath(p));
+      return p === 'instagram'
+        ? this.redirectWithError(
+          res,
+          'invalid_state',
+          this.getOAuthClosingPath(p),
+          undefined,
+          IG_OAUTH_MSG.invalidState,
+          'instagram',
+        )
+        : this.redirectWithError(res, 'invalid_state', this.getDefaultPath(p));
     }
     const statePlatform = (payload.platform || p) as string;
 
@@ -487,13 +567,13 @@ export class SocialCallbackController {
   ): Promise<void> {
     const userId = payload.userId;
     if (!userId) {
-      return this.redirectWithError(res, 'invalid_state', this.getOAuthClosingPath('instagram'));
+      return this.redirectInstagramOAuthError(res, 'invalid_state', IG_OAUTH_MSG.invalidState);
     }
 
     const clientId = this.config.get<string>('INSTAGRAM_CLIENT_ID');
     const clientSecret = this.config.get<string>('INSTAGRAM_CLIENT_SECRET');
     if (!clientId || !clientSecret) {
-      return this.redirectWithError(res, 'not_configured', this.getOAuthClosingPath('instagram'));
+      return this.redirectInstagramOAuthError(res, 'not_configured', IG_OAUTH_MSG.notConfigured);
     }
 
     const explicitRedirect = this.config.get<string>('INSTAGRAM_REDIRECT_URI')?.trim();
@@ -524,13 +604,22 @@ export class SocialCallbackController {
         formatFetchError(err),
         '(check outbound HTTPS to graph.facebook.com: firewall, DNS, proxy, or corporate SSL inspection)',
       );
-      return this.redirectWithError(res, 'token_exchange_failed', this.getOAuthClosingPath('instagram'));
+      return this.redirectInstagramOAuthError(
+        res,
+        'token_exchange_failed',
+        `${IG_OAUTH_MSG.tokenNetwork} (${formatFetchError(err)})`,
+      );
     }
 
     if (!tokenRes.ok) {
       const errBody = await tokenRes.text().catch(() => '');
       console.warn('[SocialCallback] Instagram token error:', tokenRes.status, errBody);
-      return this.redirectWithError(res, 'token_exchange_failed', this.getOAuthClosingPath('instagram'));
+      const metaMsg = parseFacebookGraphUserMessage(errBody);
+      return this.redirectInstagramOAuthError(
+        res,
+        'token_exchange_failed',
+        IG_OAUTH_MSG.tokenMetaRejected(metaMsg ? `Meta says: ${metaMsg}` : ''),
+      );
     }
 
     const tokenJson = (await tokenRes.json()) as {
@@ -540,7 +629,7 @@ export class SocialCallbackController {
     };
     const userAccessToken = tokenJson.access_token;
     if (!userAccessToken) {
-      return this.redirectWithError(res, 'no_access_token', this.getOAuthClosingPath('instagram'));
+      return this.redirectInstagramOAuthError(res, 'no_access_token', IG_OAUTH_MSG.noAccessToken);
     }
 
     let metaFacebookUserId: string | undefined;
@@ -569,7 +658,14 @@ export class SocialCallbackController {
     if (!accountsRes.ok) {
       const errBody = await accountsRes.text().catch(() => '');
       console.warn('[SocialCallback] Instagram /me/accounts error:', accountsRes.status, errBody);
-      return this.redirectWithError(res, 'facebook_accounts_error', this.getOAuthClosingPath('instagram'));
+      const metaMsg = parseFacebookGraphUserMessage(errBody);
+      return this.redirectInstagramOAuthError(
+        res,
+        'facebook_accounts_error',
+        metaMsg
+          ? `${IG_OAUTH_MSG.facebookAccounts} Meta says: ${metaMsg}`
+          : IG_OAUTH_MSG.facebookAccounts,
+      );
     }
 
     const accountsJson = (await accountsRes.json()) as {
@@ -584,7 +680,11 @@ export class SocialCallbackController {
     const pageWithInstagram = pages.find((page) => page.instagram_business_account?.id);
     if (!pageWithInstagram) {
       console.warn('[SocialCallback] No Instagram business account connected to any Facebook Page');
-      return this.redirectWithError(res, 'no_instagram_business_account', this.getOAuthClosingPath('instagram'));
+      return this.redirectInstagramOAuthError(
+        res,
+        'no_instagram_business_account',
+        IG_OAUTH_MSG.noProfessionalInstagram,
+      );
     }
 
     const pageAccessToken = pageWithInstagram.access_token || userAccessToken;
@@ -600,7 +700,14 @@ export class SocialCallbackController {
     if (!igRes.ok) {
       const errBody = await igRes.text().catch(() => '');
       console.warn('[SocialCallback] Instagram account fetch error:', igRes.status, errBody);
-      return this.redirectWithError(res, 'instagram_api_error', this.getOAuthClosingPath('instagram'));
+      const metaMsg = parseFacebookGraphUserMessage(errBody);
+      return this.redirectInstagramOAuthError(
+        res,
+        'instagram_api_error',
+        metaMsg
+          ? `${IG_OAUTH_MSG.instagramProfile} Meta says: ${metaMsg}`
+          : IG_OAUTH_MSG.instagramProfile,
+      );
     }
 
     const igJson = (await igRes.json()) as {
@@ -638,7 +745,7 @@ export class SocialCallbackController {
         const msg = upsertError.message || '';
         console.warn('[SocialCallback] Instagram social_connections upsert error:', msg, upsertError);
         if (msg.includes('does not exist') || msg.includes('relation')) {
-          return this.redirectWithError(res, 'migration_required', this.getOAuthClosingPath('instagram'));
+          return this.redirectInstagramOAuthError(res, 'migration_required', IG_OAUTH_MSG.migration);
         }
 
         const { data: existing } = await service
@@ -658,12 +765,12 @@ export class SocialCallbackController {
 
         if (fallbackError) {
           console.warn('[SocialCallback] Instagram fallback save error:', fallbackError.message);
-          return this.redirectWithError(res, 'save_failed', this.getOAuthClosingPath('instagram'));
+          return this.redirectInstagramOAuthError(res, 'save_failed', IG_OAUTH_MSG.saveFailed);
         }
       }
     } catch (e: any) {
       console.warn('[SocialCallback] Instagram error saving token:', e?.message);
-      return this.redirectWithError(res, 'save_failed', this.getOAuthClosingPath('instagram'));
+      return this.redirectInstagramOAuthError(res, 'save_failed', IG_OAUTH_MSG.saveFailed);
     }
 
     try {
@@ -862,6 +969,7 @@ export class SocialCallbackController {
     defaultPath = '/dashboard/calendar',
     paramName?: string,
     errorDescription?: string,
+    oauthPlatform?: string,
   ): void {
     const frontendUrl =
       this.config.get<string>('FRONTEND_URL') ||
@@ -874,6 +982,25 @@ export class SocialCallbackController {
     if (errorDescription) {
       redirectTo += `&error_description=${encodeURIComponent(errorDescription)}`;
     }
+    if (oauthPlatform) {
+      redirectTo += `&oauth_platform=${encodeURIComponent(oauthPlatform)}`;
+    }
     res.redirect(302, redirectTo);
+  }
+
+  /** Instagram OAuth errors: stable `error` code + human `error_description` + `oauth_platform=instagram` for UI. */
+  private redirectInstagramOAuthError(
+    res: Response,
+    errorCode: string,
+    userMessage: string,
+  ): void {
+    this.redirectWithError(
+      res,
+      errorCode,
+      this.getOAuthClosingPath('instagram'),
+      undefined,
+      userMessage,
+      'instagram',
+    );
   }
 }
