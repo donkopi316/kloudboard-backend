@@ -1721,4 +1721,36 @@ export class SocialStatsService {
     if (deleted) this.logger.log(`[disconnect] Removed connection for user ${userId} platform ${p}`);
     return { deleted };
   }
+
+  /**
+   * Meta deauthorize / data-deletion: remove all Instagram rows for a Facebook app-scoped user id.
+   */
+  async deleteInstagramConnectionsByMetaFacebookUserId(
+    metaFacebookUserId: string,
+  ): Promise<{ deleted: number }> {
+    const supabase = this.supabase.getServiceClient();
+    const { data, error } = await supabase
+      .from('social_connections')
+      .delete()
+      .eq('platform', 'instagram')
+      .eq('meta_facebook_user_id', metaFacebookUserId)
+      .select('id');
+
+    if (error) {
+      this.logger.warn(
+        `[deleteInstagramConnectionsByMetaFacebookUserId] ${error.message}`,
+      );
+      throw new HttpException(
+        { error: 'delete_failed', message: error.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+    const n = Array.isArray(data) ? data.length : 0;
+    if (n > 0) {
+      this.logger.log(
+        `[Meta Instagram] Removed ${n} connection(s) for meta_facebook_user_id`,
+      );
+    }
+    return { deleted: n };
+  }
 }

@@ -12,6 +12,7 @@ import { SupabaseService } from '../supabase/supabase.service';
 import { SocialStatsService } from './social-stats.service';
 import { getTwitterRedirectUri } from './twitter-redirect-uri.util';
 import { TwitterOAuthStateService } from './twitter-oauth-state.service';
+import { fetchSocialOutbound } from './social-outbound-fetch';
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FACEBOOK_TOKEN_URL = 'https://graph.facebook.com/v17.0/oauth/access_token';
@@ -31,6 +32,23 @@ type StatePayload = {
   codeVerifier?: string;
   projectId?: string;
 };
+
+/** Node fetch often sets `cause` (e.g. ETIMEDOUT, ENOTFOUND); log it for OAuth/token debugging. */
+function formatFetchError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const parts: string[] = [err.message || 'Error'];
+  const c = (err as Error & { cause?: unknown }).cause;
+  if (c instanceof Error) {
+    parts.push(`cause: ${c.message}`);
+    const code = (c as NodeJS.ErrnoException).code;
+    if (code) parts.push(`errno: ${code}`);
+  } else if (c != null && typeof c === 'object' && 'code' in c) {
+    parts.push(`errno: ${String((c as NodeJS.ErrnoException).code)}`);
+  } else if (c != null) {
+    parts.push(`cause: ${String(c)}`);
+  }
+  return parts.join(' | ');
+}
 
 @Controller('api/social')
 export class SocialCallbackController {
@@ -496,11 +514,16 @@ export class SocialCallbackController {
       code,
     });
 
-    let tokenRes: Awaited<ReturnType<typeof fetch>>;
+    let tokenRes: Awaited<ReturnType<typeof fetchSocialOutbound>>;
     try {
-      tokenRes = await fetch(`${FACEBOOK_TOKEN_URL}?${tokenParams.toString()}`);
+      // Use undici agent (60s connect) — global fetch defaults to 10s connect and fails to graph.facebook.com on slow/blocked routes.
+      tokenRes = await fetchSocialOutbound(`${FACEBOOK_TOKEN_URL}?${tokenParams.toString()}`);
     } catch (err) {
-      console.warn('[SocialCallback] Instagram token fetch failed:', (err as any)?.message);
+      console.warn(
+        '[SocialCallback] Instagram token fetch failed:',
+        formatFetchError(err),
+        '(check outbound HTTPS to graph.facebook.com: firewall, DNS, proxy, or corporate SSL inspection)',
+      );
       return this.redirectWithError(res, 'token_exchange_failed', this.getOAuthClosingPath('instagram'));
     }
 
@@ -520,12 +543,29 @@ export class SocialCallbackController {
       return this.redirectWithError(res, 'no_access_token', this.getOAuthClosingPath('instagram'));
     }
 
+    let metaFacebookUserId: string | undefined;
+    try {
+      const meUrl = `${FACEBOOK_GRAPH_URL}/me?fields=id&access_token=${encodeURIComponent(
+        userAccessToken,
+      )}`;
+      const meRes = await fetchSocialOutbound(meUrl);
+      if (meRes.ok) {
+        const meJson = (await meRes.json()) as { id?: string };
+        if (meJson.id) metaFacebookUserId = String(meJson.id);
+      } else {
+        const errBody = await meRes.text().catch(() => '');
+        console.warn('[SocialCallback] Instagram /me id error:', meRes.status, errBody);
+      }
+    } catch (e: any) {
+      console.warn('[SocialCallback] Instagram /me id fetch failed:', e?.message);
+    }
+
     // Fetch pages with connected Instagram business accounts.
     const accountsUrl = `${FACEBOOK_GRAPH_URL}/me/accounts?fields=name,instagram_business_account,access_token&access_token=${encodeURIComponent(
       userAccessToken,
     )}`;
 
-    const accountsRes = await fetch(accountsUrl);
+    const accountsRes = await fetchSocialOutbound(accountsUrl);
     if (!accountsRes.ok) {
       const errBody = await accountsRes.text().catch(() => '');
       console.warn('[SocialCallback] Instagram /me/accounts error:', accountsRes.status, errBody);
@@ -556,7 +596,7 @@ export class SocialCallbackController {
       igFields,
     )}&access_token=${encodeURIComponent(pageAccessToken)}`;
 
-    const igRes = await fetch(igUrl);
+    const igRes = await fetchSocialOutbound(igUrl);
     if (!igRes.ok) {
       const errBody = await igRes.text().catch(() => '');
       console.warn('[SocialCallback] Instagram account fetch error:', igRes.status, errBody);
@@ -581,6 +621,7 @@ export class SocialCallbackController {
       updated_at: now,
       last_sync_at: now,
       ...(instagramBusinessId && { platform_user_id: instagramBusinessId }),
+      ...(metaFacebookUserId && { meta_facebook_user_id: metaFacebookUserId }),
       ...(igJson.username && { platform_username: igJson.username }),
       ...(igJson.name && { platform_display_name: igJson.name }),
       ...(igJson.profile_picture_url && { platform_avatar_url: igJson.profile_picture_url }),
