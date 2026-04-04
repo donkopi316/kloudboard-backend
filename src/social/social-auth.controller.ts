@@ -15,6 +15,7 @@ const OAUTH_CONFIGS: Record<string, { authUrl: string; scopes: string[]; clientI
       'https://www.googleapis.com/auth/youtube.upload',
       'https://www.googleapis.com/auth/youtube.readonly',
       'https://www.googleapis.com/auth/youtube',
+      'https://www.googleapis.com/auth/yt-analytics.readonly',
       'https://www.googleapis.com/auth/yt-analytics-monetary.readonly',
     ],
     clientIdEnv: 'GOOGLE_CLIENT_ID',

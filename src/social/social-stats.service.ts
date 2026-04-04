@@ -422,7 +422,10 @@ export class SocialStatsService {
     url.searchParams.set('startDate', startStr);
     url.searchParams.set('endDate', endStr);
     url.searchParams.set('dimensions', 'day');
-    url.searchParams.set('metrics', 'views,subscribersGained,subscribersLost,estimatedRevenue,estimatedAdRevenue,estimatedMinutesWatched');
+    url.searchParams.set(
+      'metrics',
+      'views,subscribersGained,subscribersLost,estimatedRevenue,estimatedAdRevenue,estimatedMinutesWatched,likes,comments,shares',
+    );
     url.searchParams.set('sort', 'day');
 
     const res = await fetch(url.toString(), {
@@ -457,6 +460,9 @@ export class SocialStatsService {
     const revIdx = headers.indexOf('estimatedrevenue');
     const adRevIdx = headers.indexOf('estimatedadrevenue');
     const watchIdx = headers.indexOf('estimatedminuteswatched');
+    const likesIdx = headers.indexOf('likes');
+    const commentsIdx = headers.indexOf('comments');
+    const sharesIdx = headers.indexOf('shares');
 
     let totalRevenue = 0;
     let totalAdRevenue = 0;
@@ -475,6 +481,9 @@ export class SocialStatsService {
       const revenue = revIdx >= 0 ? (Number(row[revIdx]) || 0) : 0;
       const adRev = adRevIdx >= 0 ? (Number(row[adRevIdx]) || 0) : 0;
       const watchMinutes = watchIdx >= 0 ? (Number(row[watchIdx]) || 0) : 0;
+      const dayLikes = likesIdx >= 0 ? (Number(row[likesIdx]) || 0) : 0;
+      const dayComments = commentsIdx >= 0 ? (Number(row[commentsIdx]) || 0) : 0;
+      const dayShares = sharesIdx >= 0 ? (Number(row[sharesIdx]) || 0) : 0;
 
       totalRevenue += revenue;
       totalAdRevenue += adRev;
@@ -493,9 +502,13 @@ export class SocialStatsService {
         total_videos: 0,
         estimated_revenue: Math.round(revenue * 100) / 100,
         ad_revenue: Math.round(adRev * 100) / 100,
-        likes_count: 0,
-        comments_count: 0,
-        shares_count: 0,
+        likes_count: dayLikes,
+        comments_count: dayComments,
+        shares_count: dayShares,
+        platform_metrics: {
+          source: 'youtube_analytics',
+          period: 'day',
+        },
         period_start: periodStart,
         period_end: periodEnd,
         fetched_at: new Date().toISOString(),
@@ -751,6 +764,11 @@ export class SocialStatsService {
           period_start: periodStart,
           period_end: periodEnd,
           fetched_at: now,
+          platform_metrics: {
+            source: 'x_api_v2',
+            public_metrics_blocked: true,
+            hint: 'X Free tier often blocks public_metrics; upgrade app access in the X developer portal.',
+          },
         };
         await supabase
           .from('social_channel_stats')
@@ -809,6 +827,11 @@ export class SocialStatsService {
           period_start: periodStart,
           period_end: periodEnd,
           fetched_at: now,
+          platform_metrics: {
+            source: 'x_api_v2',
+            api_forbidden: true,
+            hint: hint || undefined,
+          },
         };
         await supabase
           .from('social_channel_stats')
@@ -872,6 +895,12 @@ export class SocialStatsService {
       period_start: periodStart,
       period_end: periodEnd,
       fetched_at: now,
+      platform_metrics: {
+        source: 'x_api_v2',
+        tweet_count: tweetCount,
+        following_count: metrics.following_count,
+        listed_count: metrics.listed_count,
+      },
     };
 
     // Upsert so we only have one row per day per connection
@@ -1146,7 +1175,7 @@ export class SocialStatsService {
     let refreshedForUserInfo = false;
     let user: TikTokProfileUser;
 
-    for (;;) {
+    for (; ;) {
       const res = await fetchTikTokUserInfoWithRetry(accessToken);
       const bodyText = await res.text().catch(() => '');
 
@@ -1298,6 +1327,11 @@ export class SocialStatsService {
       period_start: periodStart,
       period_end: periodEnd,
       fetched_at: now,
+      platform_metrics: {
+        source: 'tiktok_display',
+        account_views_not_available:
+          'TikTok Display API does not expose channel-level view totals; per-video views are synced separately.',
+      },
     };
 
     const { error: insertError } = await supabase
@@ -1329,6 +1363,242 @@ export class SocialStatsService {
     this.logger.log(
       `[refreshTikTokStats] Refreshed stats for TikTok connection ${connectionId}`,
     );
+
+    let videosSynced = 0;
+    try {
+      videosSynced = await this.syncTikTokVideosForConnection(accessToken, connectionId);
+    } catch (e) {
+      this.logger.warn(
+        `[refreshTikTokStats] TikTok video list sync failed (non-blocking): ${(e as Error)?.message}`,
+      );
+    }
+    if (videosSynced > 0) {
+      await supabase
+        .from('social_channel_stats')
+        .update({
+          platform_metrics: {
+            source: 'tiktok_display',
+            tiktok_videos_synced: videosSynced,
+            account_views_not_available:
+              'TikTok Display API does not expose channel-level view totals; per-video views are in Recent videos below.',
+          },
+        })
+        .eq('connection_id', connectionId)
+        .eq('period_start', periodStart);
+    }
+  }
+
+  /**
+   * TikTok Display API: list recent public videos and upsert into social_tiktok_videos.
+   * Paginates with small delays to respect rate limits.
+   */
+  private async syncTikTokVideosForConnection(accessToken: string, connectionId: string): Promise<number> {
+    const supabase = this.supabase.getServiceClient();
+    const fields = [
+      'id',
+      'title',
+      'create_time',
+      'cover_image_url',
+      'share_url',
+      'video_description',
+      'duration',
+      'like_count',
+      'comment_count',
+      'share_count',
+      'view_count',
+    ].join(',');
+    const baseUrl = `https://open.tiktokapis.com/v2/video/list/?fields=${encodeURIComponent(fields)}`;
+
+    const rows: Array<{
+      connection_id: string;
+      video_id: string;
+      title: string | null;
+      cover_url: string | null;
+      share_url: string | null;
+      video_created_at: string | null;
+      duration_sec: number | null;
+      view_count: number;
+      like_count: number;
+      comment_count: number;
+      share_count: number;
+      fetched_at: string;
+    }> = [];
+
+    let cursor: string | undefined;
+    let pages = 0;
+    const maxPages = 4;
+    const delayMs = 120;
+
+    while (pages < maxPages) {
+      const body: { max_count: number; cursor?: string } = { max_count: 20 };
+      if (cursor) body.cursor = cursor;
+
+      const res = await fetch(baseUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+
+      const text = await res.text();
+      let parsed: {
+        data?: { videos?: unknown[]; cursor?: string; has_more?: boolean };
+        error?: { code?: string; message?: string };
+      };
+      try {
+        parsed = JSON.parse(text) as typeof parsed;
+      } catch {
+        this.logger.warn('[syncTikTokVideosForConnection] Invalid JSON from video/list');
+        break;
+      }
+
+      if (!res.ok) {
+        this.logger.debug(
+          `[syncTikTokVideosForConnection] video/list HTTP ${res.status} ${text.slice(0, 280)}`,
+        );
+        break;
+      }
+      if (parsed?.error?.code != null && parsed.error.code !== 'ok') {
+        this.logger.debug(
+          `[syncTikTokVideosForConnection] video/list error code ${parsed.error.code} ${text.slice(0, 200)}`,
+        );
+        break;
+      }
+
+      const videos = parsed.data?.videos ?? [];
+      for (const raw of videos) {
+        const v = raw as Record<string, unknown>;
+        const id = typeof v.id === 'string' ? v.id : null;
+        if (!id) continue;
+        const createTime = v.create_time;
+        let videoCreatedAt: string | null = null;
+        if (typeof createTime === 'number') {
+          videoCreatedAt = new Date(createTime * 1000).toISOString();
+        }
+        rows.push({
+          connection_id: connectionId,
+          video_id: id,
+          title: typeof v.title === 'string' ? v.title : null,
+          cover_url: typeof v.cover_image_url === 'string' ? v.cover_image_url : null,
+          share_url: typeof v.share_url === 'string' ? v.share_url : null,
+          video_created_at: videoCreatedAt,
+          duration_sec: typeof v.duration === 'number' ? Math.round(v.duration) : null,
+          view_count: Number(v.view_count) || 0,
+          like_count: Number(v.like_count) || 0,
+          comment_count: Number(v.comment_count) || 0,
+          share_count: Number(v.share_count) || 0,
+          fetched_at: new Date().toISOString(),
+        });
+      }
+
+      cursor = typeof parsed.data?.cursor === 'string' ? parsed.data.cursor : undefined;
+      const hasMore = parsed.data?.has_more === true;
+      pages += 1;
+      if (!hasMore || !cursor || videos.length === 0) break;
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+
+    if (rows.length === 0) return 0;
+
+    const BATCH = 25;
+    for (let i = 0; i < rows.length; i += BATCH) {
+      const batch = rows.slice(i, i + BATCH);
+      const { error } = await supabase.from('social_tiktok_videos').upsert(batch, {
+        onConflict: 'connection_id,video_id',
+      });
+      if (error) {
+        this.logger.warn(`[syncTikTokVideosForConnection] Upsert batch: ${error.message}`);
+      }
+    }
+
+    this.logger.log(
+      `[syncTikTokVideosForConnection] Stored ${rows.length} TikTok videos for connection ${connectionId}`,
+    );
+    return rows.length;
+  }
+
+  /** Parse Instagram insights `period=day` payload into per-day metrics. */
+  private mergeInstagramDayInsightPayload(
+    json: unknown,
+  ): Map<string, { impressions: number; reach: number; followerTotal?: number }> {
+    const map = new Map<string, { impressions: number; reach: number; followerTotal?: number }>();
+    const j = json as {
+      data?: Array<{
+        name?: string;
+        values?: Array<{ value?: number | string; end_time?: string }>;
+      }>;
+    };
+    for (const item of j.data ?? []) {
+      const name = item.name;
+      for (const val of item.values ?? []) {
+        const end = val.end_time;
+        if (!end) continue;
+        const dayKey = end.slice(0, 10);
+        const cur = map.get(dayKey) ?? { impressions: 0, reach: 0 };
+        const n = Number(val.value);
+        const num = Number.isFinite(n) ? n : 0;
+        if (name === 'impressions') cur.impressions = num;
+        else if (name === 'reach') cur.reach = num;
+        else if (name === 'follower_count') cur.followerTotal = num;
+        map.set(dayKey, cur);
+      }
+    }
+    return map;
+  }
+
+  private async fetchInstagramDaySeries(
+    accessToken: string,
+    igUserId: string,
+  ): Promise<Map<string, { impressions: number; reach: number; followerTotal?: number }>> {
+    const until = Math.floor(Date.now() / 1000);
+    const since = until - 28 * 24 * 60 * 60;
+    const tryUrls = [
+      `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=${encodeURIComponent('impressions,reach,follower_count')}&period=day&since=${since}&until=${until}&access_token=${encodeURIComponent(accessToken)}`,
+      `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=${encodeURIComponent('impressions,reach')}&period=day&since=${since}&until=${until}&access_token=${encodeURIComponent(accessToken)}`,
+    ];
+    for (const url of tryUrls) {
+      const res = await fetch(url);
+      if (!res.ok) {
+        const t = await res.text().catch(() => '');
+        this.logger.debug(`[fetchInstagramDaySeries] ${res.status} ${t.slice(0, 200)}`);
+        continue;
+      }
+      return this.mergeInstagramDayInsightPayload(await res.json());
+    }
+    return new Map();
+  }
+
+  private async fetchInstagramDays28Summary(
+    accessToken: string,
+    igUserId: string,
+  ): Promise<Record<string, number>> {
+    const metrics = ['impressions', 'reach', 'profile_views', 'website_clicks'];
+    const url = `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=${encodeURIComponent(metrics.join(','))}&period=days_28&access_token=${encodeURIComponent(accessToken)}`;
+    const res = await fetch(url);
+    if (!res.ok) {
+      const fallbackUrl = `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=${encodeURIComponent('impressions,reach')}&period=days_28&access_token=${encodeURIComponent(accessToken)}`;
+      const res2 = await fetch(fallbackUrl);
+      if (!res2.ok) return {};
+      return this.parseInstagramSingleValueMetrics(await res2.json());
+    }
+    return this.parseInstagramSingleValueMetrics(await res.json());
+  }
+
+  private parseInstagramSingleValueMetrics(json: unknown): Record<string, number> {
+    const out: Record<string, number> = {};
+    const j = json as {
+      data?: Array<{ name?: string; values?: Array<{ value?: number | string }> }>;
+    };
+    for (const item of j.data ?? []) {
+      const n = item.name;
+      const v = item.values?.[0]?.value;
+      if (!n || v === undefined || v === null) continue;
+      const num = typeof v === 'number' ? v : parseInt(String(v), 10);
+      if (Number.isFinite(num)) out[n] = num;
+    }
+    return out;
   }
 
   /**
@@ -1390,55 +1660,104 @@ export class SocialStatsService {
     const followersCount = profile.followers_count ?? 0;
     const mediaCount = profile.media_count ?? 0;
 
-    let totalImpressions = 0;
-    try {
-      const insightsUrl = `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=impressions&period=days_28&access_token=${encodeURIComponent(accessToken)}`;
-      const insightsRes = await fetch(insightsUrl);
-      if (insightsRes.ok) {
-        const insights = (await insightsRes.json()) as {
-          data?: Array<{ name?: string; values?: Array<{ value?: string }> }>;
-        };
-        for (const item of insights.data ?? []) {
-          if (item.name === 'impressions') {
-            const val = item.values?.[0]?.value;
-            if (val != null) totalImpressions += parseInt(String(val), 10) || 0;
-          }
-        }
-      }
-    } catch (e) {
-      this.logger.warn('[refreshInstagramStats] Insights fetch failed (non-blocking):', (e as Error)?.message);
+    const days28 = await this.fetchInstagramDays28Summary(accessToken, igUserId);
+    const dayMap = await this.fetchInstagramDaySeries(accessToken, igUserId);
+
+    const sortedDays = [...dayMap.keys()].sort();
+    let prevFollowers = 0;
+    const followerDeltas = new Map<string, number>();
+    for (const day of sortedDays) {
+      const ft = dayMap.get(day)?.followerTotal;
+      if (ft == null) continue;
+      const delta = prevFollowers === 0 ? 0 : ft - prevFollowers;
+      followerDeltas.set(day, delta);
+      prevFollowers = ft;
     }
 
     const nowDate = new Date();
     const now = nowDate.toISOString();
-    const periodStart = this.getUtcDayStartIso(nowDate);
-    const periodEnd = this.getUtcDayEndIso(nowDate);
-    const row = {
-      connection_id: igConnectionId,
-      subscribers_count: followersCount,
-      total_views: totalImpressions,
-      total_watch_hours: 0,
-      total_videos: mediaCount,
-      estimated_revenue: 0,
-      ad_revenue: 0,
-      likes_count: 0,
-      comments_count: 0,
-      shares_count: 0,
-      period_start: periodStart,
-      period_end: periodEnd,
-      fetched_at: now,
-    };
+    const fetchedAt = now;
 
-    const { error: insertError } = await supabase
-      .from('social_channel_stats')
-      .upsert(row, { onConflict: 'connection_id,period_start' });
+    const dailyRows: any[] = [];
 
-    if (insertError) {
-      this.logger.warn('[refreshInstagramStats] Upsert error:', insertError.message);
-      throw new HttpException(
-        { error: 'save_failed', message: insertError.message },
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
+    if (dayMap.size === 0) {
+      const periodStart = this.getUtcDayStartIso(nowDate);
+      const periodEnd = this.getUtcDayEndIso(nowDate);
+      const impressions28 = days28.impressions ?? 0;
+      dailyRows.push({
+        connection_id: igConnectionId,
+        subscribers_count: followersCount,
+        total_views: impressions28,
+        total_watch_hours: 0,
+        total_videos: mediaCount,
+        estimated_revenue: 0,
+        ad_revenue: 0,
+        likes_count: 0,
+        comments_count: 0,
+        shares_count: 0,
+        period_start: periodStart,
+        period_end: periodEnd,
+        fetched_at: fetchedAt,
+        platform_metrics: {
+          source: 'instagram_graph',
+          period: 'fallback_single_day',
+          impressions_28d: impressions28,
+          reach_28d: days28.reach,
+          profile_views_28d: days28.profile_views,
+          website_clicks_28d: days28.website_clicks,
+          followers_total: followersCount,
+        },
+      });
+    } else {
+      const lastDay = sortedDays[sortedDays.length - 1];
+      for (const [dayStr, m] of dayMap) {
+        const periodStart = `${dayStr}T00:00:00.000Z`;
+        const periodEnd = `${dayStr}T23:59:59.999Z`;
+        const fDelta = followerDeltas.get(dayStr) ?? 0;
+        const isLast = dayStr === lastDay;
+        dailyRows.push({
+          connection_id: igConnectionId,
+          subscribers_count: fDelta,
+          total_views: m.impressions,
+          total_watch_hours: 0,
+          total_videos: mediaCount,
+          estimated_revenue: 0,
+          ad_revenue: 0,
+          likes_count: 0,
+          comments_count: 0,
+          shares_count: 0,
+          period_start: periodStart,
+          period_end: periodEnd,
+          fetched_at: fetchedAt,
+          platform_metrics: {
+            source: 'instagram_graph',
+            period: 'day',
+            reach: m.reach,
+            ...(isLast && {
+              followers_total: followersCount,
+              impressions_28d: days28.impressions,
+              reach_28d: days28.reach,
+              profile_views_28d: days28.profile_views,
+              website_clicks_28d: days28.website_clicks,
+            }),
+          },
+        });
+      }
+    }
+
+    const BATCH_SIZE = 50;
+    for (let i = 0; i < dailyRows.length; i += BATCH_SIZE) {
+      const batch = dailyRows.slice(i, i + BATCH_SIZE);
+      const { error: upsertErr } = await supabase
+        .from('social_channel_stats')
+        .upsert(batch, { onConflict: 'connection_id,period_start' });
+      if (upsertErr) {
+        this.logger.warn('[refreshInstagramStats] Upsert batch error:', upsertErr.message);
+        throw new HttpException(
+          { error: 'save_failed', message: upsertErr.message },
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
     }
 
     await supabase
@@ -1454,7 +1773,9 @@ export class SocialStatsService {
       })
       .eq('id', igConnectionId);
 
-    this.logger.log(`[refreshInstagramStats] Refreshed stats for connection ${igConnectionId}`);
+    this.logger.log(
+      `[refreshInstagramStats] Refreshed stats for connection ${igConnectionId} (${dailyRows.length} rows)`,
+    );
   }
 
   /** Run daily at 00:00 UTC. Refreshes social stats for all users with connected platforms. */
