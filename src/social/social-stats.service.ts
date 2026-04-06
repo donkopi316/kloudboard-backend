@@ -1,7 +1,8 @@
-import { Injectable, Logger, HttpException, HttpStatus } from '@nestjs/common';
+import { Injectable, Logger, HttpException, HttpStatus, ForbiddenException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
 import { SupabaseService } from '../supabase/supabase.service';
+import { NangoService } from './nango.service';
 import { fetchSocialOutbound } from './social-outbound-fetch';
 import { formatTikTokReachabilityMessage } from './social-network-hints';
 import * as dns from 'node:dns/promises';
@@ -128,6 +129,14 @@ export class SocialStatsService {
   /** Per-user lock so only one Twitter stats refresh runs at a time (avoids duplicate 403s from concurrent requests). */
   private readonly twitterRefreshLocks = new Map<string, Promise<void>>();
 
+  /** PostgREST when `nango_*` columns were never migrated on the remote DB. */
+  private static isMissingNangoSocialColumnsError(message: string): boolean {
+    return (
+      /nango_connection_id|nango_provider_config_key/i.test(message) &&
+      /schema cache|does not exist|could not find/i.test(message)
+    );
+  }
+
   /**
    * Normalize snapshots to a stable UTC day boundary so charts don't shift by timezone.
    */
@@ -150,6 +159,7 @@ export class SocialStatsService {
   constructor(
     private readonly config: ConfigService,
     private readonly supabase: SupabaseService,
+    private readonly nangoService: NangoService,
   ) { }
 
   /**
@@ -196,10 +206,10 @@ export class SocialStatsService {
       userId,
       'youtube',
       projectId,
-      'id, refresh_token',
+      'id, refresh_token, nango_connection_id, nango_provider_config_key',
     );
 
-    if (connError || !connection?.refresh_token) {
+    if (connError || !connection) {
       this.logger.warn(`[refreshYouTubeStats] No YouTube connection for user ${userId}`);
       throw new HttpException(
         { error: 'no_connection', message: 'YouTube is not connected' },
@@ -207,57 +217,87 @@ export class SocialStatsService {
       );
     }
 
-    const ytConnectionId = connection.id as string;
-    const youtubeRefreshToken = connection.refresh_token as string;
+    const nangoId = connection.nango_connection_id as string | undefined;
+    const nangoKey = connection.nango_provider_config_key as string | undefined;
+    const hasNango = !!(nangoId && nangoKey);
+    const youtubeRefreshToken = connection.refresh_token as string | undefined;
+    const hasLegacy = !!youtubeRefreshToken;
 
-    const clientId = this.config.get<string>('GOOGLE_CLIENT_ID');
-    const clientSecret = this.config.get<string>('GOOGLE_CLIENT_SECRET');
-    if (!clientId || !clientSecret) {
+    if (!hasNango && !hasLegacy) {
+      this.logger.warn(`[refreshYouTubeStats] No YouTube credentials for user ${userId}`);
       throw new HttpException(
-        { error: 'not_configured', message: 'YouTube OAuth is not configured' },
-        HttpStatus.SERVICE_UNAVAILABLE,
+        { error: 'no_connection', message: 'YouTube is not connected' },
+        HttpStatus.BAD_REQUEST,
       );
     }
 
-    const body = new URLSearchParams({
-      client_id: clientId,
-      client_secret: clientSecret,
-      refresh_token: youtubeRefreshToken,
-      grant_type: 'refresh_token',
-    });
+    const ytConnectionId = connection.id as string;
+    let accessToken: string;
 
-    const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
-    });
-
-    if (!tokenRes.ok) {
-      const errText = await tokenRes.text();
-      const isRevoked =
-        tokenRes.status === 400 && /invalid_grant|revoked|expired/i.test(errText);
-      if (isRevoked) {
-        this.logger.debug(
-          `[refreshYouTubeStats] YouTube refresh token invalid or revoked (user should reconnect): ${errText.slice(0, 280)}`,
-        );
-      } else {
-        this.logger.warn(
-          `[refreshYouTubeStats] Token refresh failed: ${tokenRes.status} ${errText}`,
+    if (hasNango) {
+      try {
+        accessToken = await this.nangoService.getOAuth2AccessToken(nangoId!, nangoKey!);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        this.logger.warn(`[refreshYouTubeStats] Nango token failed: ${msg}`);
+        throw new HttpException(
+          {
+            error: 'token_refresh_failed',
+            message: 'Failed to get YouTube access from Nango. Reconnect your account.',
+          },
+          HttpStatus.UNAUTHORIZED,
         );
       }
-      throw new HttpException(
-        { error: 'token_refresh_failed', message: 'Failed to refresh YouTube token' },
-        HttpStatus.UNAUTHORIZED,
-      );
-    }
+    } else {
+      const clientId = this.config.get<string>('GOOGLE_CLIENT_ID');
+      const clientSecret = this.config.get<string>('GOOGLE_CLIENT_SECRET');
+      if (!clientId || !clientSecret) {
+        throw new HttpException(
+          { error: 'not_configured', message: 'YouTube OAuth is not configured' },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
 
-    const tokenData = (await tokenRes.json()) as { access_token?: string };
-    const accessToken = tokenData.access_token;
-    if (!accessToken) {
-      throw new HttpException(
-        { error: 'no_access_token', message: 'Failed to get YouTube access token' },
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
+      const body = new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        refresh_token: youtubeRefreshToken!,
+        grant_type: 'refresh_token',
+      });
+
+      const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
+
+      if (!tokenRes.ok) {
+        const errText = await tokenRes.text();
+        const isRevoked =
+          tokenRes.status === 400 && /invalid_grant|revoked|expired/i.test(errText);
+        if (isRevoked) {
+          this.logger.debug(
+            `[refreshYouTubeStats] YouTube refresh token invalid or revoked (user should reconnect): ${errText.slice(0, 280)}`,
+          );
+        } else {
+          this.logger.warn(
+            `[refreshYouTubeStats] Token refresh failed: ${tokenRes.status} ${errText}`,
+          );
+        }
+        throw new HttpException(
+          { error: 'token_refresh_failed', message: 'Failed to refresh YouTube token' },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+
+      const tokenData = (await tokenRes.json()) as { access_token?: string };
+      accessToken = tokenData.access_token ?? '';
+      if (!accessToken) {
+        throw new HttpException(
+          { error: 'no_access_token', message: 'Failed to get YouTube access token' },
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
     }
 
     const channelsUrl = new URL(YOUTUBE_CHANNELS_URL);
@@ -398,6 +438,75 @@ export class SocialStatsService {
       .eq('id', ytConnectionId);
 
     this.logger.log(`[refreshYouTubeStats] Refreshed stats for connection ${ytConnectionId}`);
+  }
+
+  /**
+   * Persist Nango connection ids after Connect UI success and run an initial stats refresh.
+   */
+  async linkYouTubeNangoConnection(
+    userId: string,
+    projectId: string | undefined,
+    nangoConnectionId: string,
+    providerConfigKey: string,
+  ): Promise<void> {
+    try {
+      await this.nangoService.assertConnectionBelongsToUserById(
+        nangoConnectionId,
+        providerConfigKey,
+        userId,
+        projectId,
+      );
+    } catch (e) {
+      if (e instanceof ForbiddenException) throw e;
+      const msg = e instanceof Error ? e.message : String(e);
+      this.logger.warn(`[linkYouTubeNangoConnection] Nango validation failed: ${msg}`);
+      throw new HttpException(
+        { error: 'nango_validation_failed', message: msg },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const supabase = this.supabase.getServiceClient();
+    const now = new Date().toISOString();
+    const pid = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
+
+    const row: Record<string, unknown> = {
+      user_id: userId,
+      platform: 'youtube',
+      nango_connection_id: nangoConnectionId,
+      nango_provider_config_key: providerConfigKey,
+      refresh_token: null,
+      access_token: null,
+      token_expires_at: null,
+      is_connected: true,
+      connection_error: null,
+      updated_at: now,
+      ...(pid ? { project_id: pid } : {}),
+    };
+
+    const { error: upsertError } = await supabase
+      .from('social_connections')
+      .upsert(row, { onConflict: 'user_id,platform,project_id' });
+
+    if (upsertError) {
+      this.logger.warn(`[linkYouTubeNangoConnection] upsert: ${upsertError.message}`);
+      if (SocialStatsService.isMissingNangoSocialColumnsError(upsertError.message)) {
+        throw new HttpException(
+          {
+            error: 'schema_migration_required',
+            message:
+              'Database is missing Nango columns on social_connections. In Supabase → SQL Editor, run scripts/run-in-supabase-sql-editor-nango-columns.sql (or migration 20260404120000_add_nango_to_social_connections.sql), then retry.',
+          },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      throw new HttpException(
+        { error: 'save_failed', message: upsertError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await this.refreshYouTubeStats(userId, pid);
   }
 
   /**
@@ -1987,7 +2096,10 @@ export class SocialStatsService {
     return deduped.map((row: any) => ({
       ...row,
       platform: typeof row?.platform === 'string' ? row.platform.toLowerCase() : row?.platform,
-      is_connected: row?.is_connected === true || !!row?.access_token,
+      is_connected:
+        row?.is_connected === true ||
+        !!row?.access_token ||
+        !!(row?.nango_connection_id && row?.nango_provider_config_key),
     }));
   }
 
@@ -2017,30 +2129,88 @@ export class SocialStatsService {
       return { deleted: true };
     }
 
-    let query = supabase
+    let disconnectSelect = supabase
       .from('social_connections')
-      .delete()
+      .select('id, nango_connection_id, nango_provider_config_key')
       .eq('user_id', userId)
       .eq('platform', p);
 
     if (projectId && projectId.trim()) {
-      query = query.eq('project_id', projectId.trim());
+      disconnectSelect = disconnectSelect.eq('project_id', projectId.trim());
     } else {
-      query = query.is('project_id', null);
+      disconnectSelect = disconnectSelect.is('project_id', null);
     }
 
-    const { data, error } = await query.select('id');
+    let { data: rows, error: selectError } = await disconnectSelect;
+    let rowsToDisconnect: Array<{
+      id: string;
+      nango_connection_id?: string | null;
+      nango_provider_config_key?: string | null;
+    }> = (rows ?? []) as Array<{
+      id: string;
+      nango_connection_id?: string | null;
+      nango_provider_config_key?: string | null;
+    }>;
 
-    if (error) {
-      this.logger.warn(`[disconnect] Delete failed for user ${userId} platform ${p}:`, error.message);
+    // DB may not have Nango columns until migration `20260404120000_add_nango_to_social_connections` is applied.
+    if (
+      selectError &&
+      /nango_connection_id|nango_provider_config_key/i.test(selectError.message) &&
+      /does not exist/i.test(selectError.message)
+    ) {
+      this.logger.warn(
+        `[disconnect] Nango columns missing on social_connections; apply migration add_nango_to_social_connections. Disconnecting DB row only.`,
+      );
+      let fallback = supabase.from('social_connections').select('id').eq('user_id', userId).eq('platform', p);
+      if (projectId && projectId.trim()) {
+        fallback = fallback.eq('project_id', projectId.trim());
+      } else {
+        fallback = fallback.is('project_id', null);
+      }
+      const r2 = await fallback;
+      selectError = r2.error;
+      rowsToDisconnect = (r2.data ?? []) as typeof rowsToDisconnect;
+    }
+
+    if (selectError) {
+      this.logger.warn(`[disconnect] Select failed for user ${userId} platform ${p}:`, selectError.message);
       throw new HttpException(
-        { error: 'disconnect_failed', message: error.message },
+        { error: 'disconnect_failed', message: selectError.message },
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
-    const deleted = Array.isArray(data) && data.length > 0;
-    if (deleted) this.logger.log(`[disconnect] Removed connection for user ${userId} platform ${p}`);
-    return { deleted };
+
+    if (!rowsToDisconnect.length) {
+      return { deleted: false };
+    }
+
+    if (p === 'youtube') {
+      for (const row of rowsToDisconnect) {
+        const nc = row.nango_connection_id;
+        const pk = row.nango_provider_config_key;
+        if (nc && pk) {
+          await this.nangoService.deleteConnection(nc, pk).catch((e) => {
+            this.logger.warn(
+              `[disconnect] Nango delete failed (continuing with DB delete): ${e instanceof Error ? e.message : String(e)}`,
+            );
+          });
+        }
+      }
+    }
+
+    const ids = rowsToDisconnect.map((r) => r.id);
+    const { error: deleteError } = await supabase.from('social_connections').delete().in('id', ids);
+
+    if (deleteError) {
+      this.logger.warn(`[disconnect] Delete failed for user ${userId} platform ${p}:`, deleteError.message);
+      throw new HttpException(
+        { error: 'disconnect_failed', message: deleteError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    this.logger.log(`[disconnect] Removed connection for user ${userId} platform ${p}`);
+    return { deleted: true };
   }
 
   /**

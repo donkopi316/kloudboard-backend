@@ -1,7 +1,20 @@
-import { Controller, Delete, Get, Post, Param, Query, UseGuards, Request, HttpException, HttpStatus } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Post,
+  Param,
+  Query,
+  UseGuards,
+  Request,
+  HttpException,
+  HttpStatus,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SocialStatsService } from './social-stats.service';
+import { NangoService } from './nango.service';
 import { getTwitterRedirectUri } from './twitter-redirect-uri.util';
 import { TwitterOAuthStateService } from './twitter-oauth-state.service';
 import * as crypto from 'crypto';
@@ -64,6 +77,7 @@ export class SocialAuthController {
   constructor(
     private readonly config: ConfigService,
     private readonly statsService: SocialStatsService,
+    private readonly nangoService: NangoService,
     private readonly twitterState: TwitterOAuthStateService,
   ) { }
 
@@ -73,6 +87,78 @@ export class SocialAuthController {
     if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
     const connections = await this.statsService.getConnections(userId, projectId);
     return connections;
+  }
+
+  /** Whether YouTube Nango Connect is enabled server-side (flag + Nango env). */
+  @Get('youtube/nango/status')
+  async youtubeNangoStatus(@Request() req: any) {
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    const flag = this.config.get<string>('YOUTUBE_USE_NANGO')?.trim() === 'true';
+    const configured = this.nangoService.isYoutubeNangoConfigured();
+    return {
+      enabled: flag && configured,
+      providerConfigKey: this.nangoService.getYoutubeProviderConfigKey() ?? null,
+    };
+  }
+
+  /** Create a Nango Connect session for YouTube (requires YOUTUBE_USE_NANGO=true and Nango env). */
+  @Post('youtube/nango/connect-session')
+  async youtubeNangoConnectSession(@Request() req: any, @Body() body?: { projectId?: string }) {
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    if (this.config.get<string>('YOUTUBE_USE_NANGO')?.trim() !== 'true') {
+      throw new HttpException(
+        { error: 'disabled', message: 'YouTube Nango flow is not enabled (set YOUTUBE_USE_NANGO=true).' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    if (!this.nangoService.isYoutubeNangoConfigured()) {
+      throw new HttpException(
+        { error: 'not_configured', message: 'Nango is not configured (NANGO_SECRET_KEY / NANGO_YOUTUBE_PROVIDER_CONFIG_KEY).' },
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+    const projectId =
+      typeof body?.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : undefined;
+    const session = await this.nangoService.createYoutubeConnectSession({ userId, projectId });
+    return {
+      sessionToken: session.sessionToken,
+      connectLink: session.connectLink ?? null,
+      expiresAt: session.expiresAt ?? null,
+    };
+  }
+
+  /** After Nango Connect UI success: persist connection ids and run initial YouTube stats refresh. */
+  @Post('youtube/nango/complete')
+  async youtubeNangoComplete(
+    @Request() req: any,
+    @Body()
+    body: { connectionId?: string; providerConfigKey?: string; projectId?: string },
+  ) {
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    const cid = typeof body?.connectionId === 'string' ? body.connectionId.trim() : '';
+    if (!cid) {
+      throw new HttpException(
+        { error: 'bad_request', message: 'connectionId is required' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const providerKey =
+      (typeof body?.providerConfigKey === 'string' && body.providerConfigKey.trim()
+        ? body.providerConfigKey.trim()
+        : null) ?? this.nangoService.getYoutubeProviderConfigKey();
+    if (!providerKey) {
+      throw new HttpException(
+        { error: 'not_configured', message: 'providerConfigKey is required' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const projectId =
+      typeof body?.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : undefined;
+    await this.statsService.linkYouTubeNangoConnection(userId, projectId, cid, providerKey);
+    return { ok: true };
   }
 
   @Get(':platform/auth')
