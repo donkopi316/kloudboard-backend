@@ -4,7 +4,10 @@ import { Cron } from '@nestjs/schedule';
 import { SupabaseService } from '../supabase/supabase.service';
 import { NangoService } from './nango.service';
 import { fetchSocialOutbound } from './social-outbound-fetch';
-import { formatTikTokReachabilityMessage } from './social-network-hints';
+import {
+  formatTikTokReachabilityMessage,
+  formatYouTubeReachabilityMessage,
+} from './social-network-hints';
 import * as dns from 'node:dns/promises';
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -265,11 +268,25 @@ export class SocialStatsService {
         grant_type: 'refresh_token',
       });
 
-      const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: body.toString(),
-      });
+      const tokenRes = await (async () => {
+        try {
+          return await fetchSocialOutbound(GOOGLE_TOKEN_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: body.toString(),
+          });
+        } catch (e) {
+          const detail = describeFetchNetworkError(e);
+          this.logger.warn(`[refreshYouTubeStats] Token endpoint network error: ${detail}`);
+          throw new HttpException(
+            {
+              error: 'youtube_network_error',
+              message: formatYouTubeReachabilityMessage(detail),
+            },
+            HttpStatus.BAD_GATEWAY,
+          );
+        }
+      })();
 
       if (!tokenRes.ok) {
         const errText = await tokenRes.text();
@@ -304,9 +321,23 @@ export class SocialStatsService {
     channelsUrl.searchParams.set('part', 'statistics,snippet');
     channelsUrl.searchParams.set('mine', 'true');
 
-    const channelsRes = await fetch(channelsUrl.toString(), {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    const channelsRes = await (async () => {
+      try {
+        return await fetchSocialOutbound(channelsUrl.toString(), {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+      } catch (e) {
+        const detail = describeFetchNetworkError(e);
+        this.logger.warn(`[refreshYouTubeStats] Channels endpoint network error: ${detail}`);
+        throw new HttpException(
+          {
+            error: 'youtube_network_error',
+            message: formatYouTubeReachabilityMessage(detail),
+          },
+          HttpStatus.BAD_GATEWAY,
+        );
+      }
+    })();
 
     if (!channelsRes.ok) {
       const errText = await channelsRes.text();
@@ -400,6 +431,12 @@ export class SocialStatsService {
       period_start: null,
       period_end: null,
       fetched_at: now,
+      // Shown under Analytics → Platform Performance → expanded "Native metrics" (source key hidden in UI).
+      platform_metrics: {
+        source: 'youtube_data_api',
+        metrics_scope: 'lifetime_channel_totals',
+        ...(channelId ? { channel_id: channelId } : {}),
+      },
     };
 
     const { error: insertSnapshotError } = await supabase
@@ -507,6 +544,144 @@ export class SocialStatsService {
     }
 
     await this.refreshYouTubeStats(userId, pid);
+  }
+
+  /**
+   * Persist Nango connection ids after Connect UI success and run an initial X stats refresh.
+   */
+  async linkTwitterNangoConnection(
+    userId: string,
+    projectId: string | undefined,
+    nangoConnectionId: string,
+    providerConfigKey: string,
+  ): Promise<void> {
+    try {
+      await this.nangoService.assertConnectionBelongsToUserById(
+        nangoConnectionId,
+        providerConfigKey,
+        userId,
+        projectId,
+      );
+    } catch (e) {
+      if (e instanceof ForbiddenException) throw e;
+      const msg = e instanceof Error ? e.message : String(e);
+      this.logger.warn(`[linkTwitterNangoConnection] Nango validation failed: ${msg}`);
+      throw new HttpException(
+        { error: 'nango_validation_failed', message: msg },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const supabase = this.supabase.getServiceClient();
+    const now = new Date().toISOString();
+    const pid = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
+
+    const row: Record<string, unknown> = {
+      user_id: userId,
+      platform: 'twitter',
+      nango_connection_id: nangoConnectionId,
+      nango_provider_config_key: providerConfigKey,
+      refresh_token: null,
+      access_token: null,
+      token_expires_at: null,
+      is_connected: true,
+      connection_error: null,
+      updated_at: now,
+      ...(pid ? { project_id: pid } : {}),
+    };
+
+    const { error: upsertError } = await supabase
+      .from('social_connections')
+      .upsert(row, { onConflict: 'user_id,platform,project_id' });
+
+    if (upsertError) {
+      this.logger.warn(`[linkTwitterNangoConnection] upsert: ${upsertError.message}`);
+      if (SocialStatsService.isMissingNangoSocialColumnsError(upsertError.message)) {
+        throw new HttpException(
+          {
+            error: 'schema_migration_required',
+            message:
+              'Database is missing Nango columns on social_connections. In Supabase → SQL Editor, run scripts/run-in-supabase-sql-editor-nango-columns.sql (or migration 20260404120000_add_nango_to_social_connections.sql), then retry.',
+          },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      throw new HttpException(
+        { error: 'save_failed', message: upsertError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await this.refreshTwitterStats(userId, { force: true, projectId: pid });
+  }
+
+  /**
+   * Persist Nango connection ids after Connect UI success and run an initial TikTok stats refresh.
+   */
+  async linkTikTokNangoConnection(
+    userId: string,
+    projectId: string | undefined,
+    nangoConnectionId: string,
+    providerConfigKey: string,
+  ): Promise<void> {
+    try {
+      await this.nangoService.assertConnectionBelongsToUserById(
+        nangoConnectionId,
+        providerConfigKey,
+        userId,
+        projectId,
+      );
+    } catch (e) {
+      if (e instanceof ForbiddenException) throw e;
+      const msg = e instanceof Error ? e.message : String(e);
+      this.logger.warn(`[linkTikTokNangoConnection] Nango validation failed: ${msg}`);
+      throw new HttpException(
+        { error: 'nango_validation_failed', message: msg },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const supabase = this.supabase.getServiceClient();
+    const now = new Date().toISOString();
+    const pid = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
+
+    const row: Record<string, unknown> = {
+      user_id: userId,
+      platform: 'tiktok',
+      nango_connection_id: nangoConnectionId,
+      nango_provider_config_key: providerConfigKey,
+      refresh_token: null,
+      access_token: null,
+      token_expires_at: null,
+      is_connected: true,
+      connection_error: null,
+      updated_at: now,
+      ...(pid ? { project_id: pid } : {}),
+    };
+
+    const { error: upsertError } = await supabase
+      .from('social_connections')
+      .upsert(row, { onConflict: 'user_id,platform,project_id' });
+
+    if (upsertError) {
+      this.logger.warn(`[linkTikTokNangoConnection] upsert: ${upsertError.message}`);
+      if (SocialStatsService.isMissingNangoSocialColumnsError(upsertError.message)) {
+        throw new HttpException(
+          {
+            error: 'schema_migration_required',
+            message:
+              'Database is missing Nango columns on social_connections. In Supabase → SQL Editor, run scripts/run-in-supabase-sql-editor-nango-columns.sql (or migration 20260404120000_add_nango_to_social_connections.sql), then retry.',
+          },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      throw new HttpException(
+        { error: 'save_failed', message: upsertError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await this.refreshTikTokStats(userId, pid);
   }
 
   /**
@@ -786,10 +961,10 @@ export class SocialStatsService {
       userId,
       'twitter',
       projectId,
-      'id, access_token, refresh_token, token_expires_at, connection_error, last_sync_at',
+      'id, access_token, refresh_token, token_expires_at, connection_error, last_sync_at, nango_connection_id, nango_provider_config_key',
     );
 
-    if (connError || !connection?.access_token) {
+    if (connError || !connection) {
       this.logger.warn(`[refreshTwitterStats] No X (Twitter) connection for user ${userId}`);
       throw new HttpException(
         { error: 'no_connection', message: 'X (Twitter) is not connected' },
@@ -797,17 +972,48 @@ export class SocialStatsService {
       );
     }
 
-    let twitterAccessToken = connection.access_token as string;
-    const twitterConnectionId = connection.id as string;
-    const storedRefresh = connection.refresh_token as string | null | undefined;
+    const nangoId = connection.nango_connection_id as string | undefined;
+    const nangoKey = connection.nango_provider_config_key as string | undefined;
+    const hasNango = !!(nangoId && nangoKey);
+    const legacyAccess = connection.access_token as string | undefined;
+    const hasLegacy = !!legacyAccess;
 
-    twitterAccessToken = await this.refreshTwitterAccessTokenIfNeeded(
-      supabase,
-      twitterConnectionId,
-      twitterAccessToken,
-      storedRefresh,
-      connection.token_expires_at,
-    );
+    if (!hasNango && !hasLegacy) {
+      this.logger.warn(`[refreshTwitterStats] No X (Twitter) credentials for user ${userId}`);
+      throw new HttpException(
+        { error: 'no_connection', message: 'X (Twitter) is not connected' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const twitterConnectionId = connection.id as string;
+    let twitterAccessToken: string;
+
+    if (hasNango) {
+      try {
+        twitterAccessToken = await this.nangoService.getOAuth2AccessToken(nangoId!, nangoKey!);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        this.logger.warn(`[refreshTwitterStats] Nango token failed: ${msg}`);
+        throw new HttpException(
+          {
+            error: 'token_refresh_failed',
+            message: 'Failed to get X access from Nango. Reconnect your account.',
+          },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+    } else {
+      twitterAccessToken = legacyAccess as string;
+      const storedRefresh = connection.refresh_token as string | null | undefined;
+      twitterAccessToken = await this.refreshTwitterAccessTokenIfNeeded(
+        supabase,
+        twitterConnectionId,
+        twitterAccessToken,
+        storedRefresh,
+        connection.token_expires_at,
+      );
+    }
 
     const already403 =
       typeof connection.connection_error === 'string' &&
@@ -1164,10 +1370,10 @@ export class SocialStatsService {
       userId,
       'tiktok',
       projectId,
-      'id, access_token, refresh_token, token_expires_at, platform_user_id, connection_error, last_sync_at',
+      'id, access_token, refresh_token, token_expires_at, platform_user_id, connection_error, last_sync_at, nango_connection_id, nango_provider_config_key',
     );
 
-    if (connError || !connection?.access_token) {
+    if (connError || !connection) {
       this.logger.warn(`[refreshTikTokStats] No TikTok connection for user ${userId}`);
       throw new HttpException(
         { error: 'no_connection', message: 'TikTok is not connected' },
@@ -1175,11 +1381,46 @@ export class SocialStatsService {
       );
     }
 
+    const nangoId = connection.nango_connection_id as string | undefined;
+    const nangoKey = connection.nango_provider_config_key as string | undefined;
+    const hasNango = !!(nangoId && nangoKey);
+    const legacyAccess = connection.access_token as string | undefined;
+    const hasLegacy = !!legacyAccess?.trim();
+
+    if (!hasNango && !hasLegacy) {
+      this.logger.warn(`[refreshTikTokStats] No TikTok credentials for user ${userId}`);
+      throw new HttpException(
+        { error: 'no_connection', message: 'TikTok is not connected' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     const connectionId = connection.id as string;
-    let accessToken = connection.access_token as string;
+    let accessToken: string;
+
+    if (hasNango) {
+      try {
+        accessToken = await this.nangoService.getOAuth2AccessToken(nangoId!, nangoKey!);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        this.logger.warn(`[refreshTikTokStats] Nango token failed: ${msg}`);
+        throw new HttpException(
+          {
+            error: 'token_refresh_failed',
+            message: 'Failed to get TikTok access from Nango. Reconnect your account.',
+          },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+    } else {
+      accessToken = legacyAccess as string;
+    }
+
     const refreshTokenRaw = connection.refresh_token;
     const hasRefresh =
-      typeof refreshTokenRaw === 'string' && refreshTokenRaw.trim().length > 0;
+      !hasNango &&
+      typeof refreshTokenRaw === 'string' &&
+      refreshTokenRaw.trim().length > 0;
     const storedRefresh = hasRefresh ? refreshTokenRaw.trim() : '';
 
     const expiresAtMs = connection.token_expires_at
@@ -1333,6 +1574,11 @@ export class SocialStatsService {
         !refreshedForUserInfo &&
         (httpAuthFail || logicalAccessInvalid);
 
+      const shouldNangoRetry =
+        hasNango &&
+        !refreshedForUserInfo &&
+        (httpAuthFail || logicalAccessInvalid);
+
       if (shouldRefreshAndRetry) {
         refreshedForUserInfo = true;
         try {
@@ -1358,16 +1604,38 @@ export class SocialStatsService {
         }
       }
 
+      if (shouldNangoRetry) {
+        refreshedForUserInfo = true;
+        try {
+          accessToken = await this.nangoService.getOAuth2AccessToken(nangoId!, nangoKey!);
+          continue;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          this.logger.warn(`[refreshTikTokStats] Nango retry token failed: ${msg}`);
+          throw new HttpException(
+            {
+              error: 'token_expired',
+              message: 'Failed to get TikTok access from Nango. Reconnect your account.',
+            },
+            HttpStatus.UNAUTHORIZED,
+          );
+        }
+      }
+
       if (!res.ok) {
         if (res.status === 401 || res.status === 403) {
           this.logger.debug(
             `[refreshTikTokStats] TikTok user/info HTTP ${res.status}: ${bodyText.slice(0, 200)}`,
           );
-          const msg = !hasRefresh
-            ? 'TikTok login is out of date and there is no refresh token stored. Disconnect TikTok and connect again.'
-            : refreshedForUserInfo
-              ? 'TikTok still returned unauthorized after refreshing the access token. Disconnect TikTok and connect again, and ensure server TIKTOK_CLIENT_ID / TIKTOK_CLIENT_SECRET match your TikTok Developer app.'
-              : 'TikTok token expired. Please disconnect and reconnect your account.';
+          const msg = hasNango
+            ? refreshedForUserInfo
+              ? 'TikTok still returned unauthorized after refreshing access via Nango. Reconnect TikTok in settings.'
+              : 'Failed to get TikTok access from Nango. Reconnect your account.'
+            : !hasRefresh
+              ? 'TikTok login is out of date and there is no refresh token stored. Disconnect TikTok and connect again.'
+              : refreshedForUserInfo
+                ? 'TikTok still returned unauthorized after refreshing the access token. Disconnect TikTok and connect again, and ensure server TIKTOK_CLIENT_ID / TIKTOK_CLIENT_SECRET match your TikTok Developer app.'
+                : 'TikTok token expired. Please disconnect and reconnect your account.';
           throw new HttpException({ error: 'token_expired', message: msg }, HttpStatus.UNAUTHORIZED);
         }
         this.logger.warn(`[refreshTikTokStats] TikTok API error: ${res.status} ${bodyText}`);
@@ -1894,7 +2162,7 @@ export class SocialStatsService {
     const { data: rows, error } = await supabase
       .from('social_connections')
       // Select connection `id` so we can write a fallback snapshot even when refresh fails.
-      .select('id, user_id, platform, access_token, refresh_token')
+      .select('id, user_id, platform, access_token, refresh_token, nango_connection_id, nango_provider_config_key')
       .in('platform', ['youtube', 'twitter', 'tiktok', 'instagram']);
 
     if (error) {
@@ -1908,8 +2176,9 @@ export class SocialStatsService {
       const uid = row?.user_id;
       const platform = typeof row?.platform === 'string' ? row.platform.toLowerCase() : '';
       const connectionId = row?.id;
-      const hasToken = row?.access_token != null || row?.refresh_token != null;
-      if (!uid || !platform || !hasToken || !connectionId) continue;
+      const hasLegacyToken = row?.access_token != null || row?.refresh_token != null;
+      const hasNangoToken = !!(row?.nango_connection_id && row?.nango_provider_config_key);
+      if (!uid || !platform || (!hasLegacyToken && !hasNangoToken) || !connectionId) continue;
       if (!byUser.has(uid)) byUser.set(uid, []);
       byUser.get(uid)!.push({ platform, connectionId });
     }
@@ -2009,13 +2278,14 @@ export class SocialStatsService {
             );
           }
 
+          const perConnectionMessage = `${errCode}: ${errMsg}`;
           if (credential) {
             this.logger.debug(
-              `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${String((e as Error)?.message ?? e)}`,
+              `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${perConnectionMessage}`,
             );
           } else {
             this.logger.warn(
-              `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${String((e as Error)?.message ?? e)}`,
+              `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${perConnectionMessage}`,
             );
           }
         }
@@ -2184,17 +2454,15 @@ export class SocialStatsService {
       return { deleted: false };
     }
 
-    if (p === 'youtube') {
-      for (const row of rowsToDisconnect) {
-        const nc = row.nango_connection_id;
-        const pk = row.nango_provider_config_key;
-        if (nc && pk) {
-          await this.nangoService.deleteConnection(nc, pk).catch((e) => {
-            this.logger.warn(
-              `[disconnect] Nango delete failed (continuing with DB delete): ${e instanceof Error ? e.message : String(e)}`,
-            );
-          });
-        }
+    for (const row of rowsToDisconnect) {
+      const nc = row.nango_connection_id;
+      const pk = row.nango_provider_config_key;
+      if (nc && pk) {
+        await this.nangoService.deleteConnection(nc, pk).catch((e) => {
+          this.logger.warn(
+            `[disconnect] Nango delete failed (continuing with DB delete): ${e instanceof Error ? e.message : String(e)}`,
+          );
+        });
       }
     }
 

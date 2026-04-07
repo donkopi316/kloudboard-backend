@@ -161,6 +161,150 @@ export class SocialAuthController {
     return { ok: true };
   }
 
+  /** Whether X (Twitter) Nango Connect is enabled server-side (flag + Nango env). */
+  @Get('twitter/nango/status')
+  async twitterNangoStatus(@Request() req: any) {
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    const flag = this.config.get<string>('TWITTER_USE_NANGO')?.trim() === 'true';
+    const configured = this.nangoService.isTwitterNangoConfigured();
+    return {
+      enabled: flag && configured,
+      providerConfigKey: this.nangoService.getTwitterProviderConfigKey() ?? null,
+    };
+  }
+
+  /** Create a Nango Connect session for X/Twitter (requires TWITTER_USE_NANGO=true and Nango env). */
+  @Post('twitter/nango/connect-session')
+  async twitterNangoConnectSession(@Request() req: any, @Body() body?: { projectId?: string }) {
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    if (this.config.get<string>('TWITTER_USE_NANGO')?.trim() !== 'true') {
+      throw new HttpException(
+        { error: 'disabled', message: 'Twitter Nango flow is not enabled (set TWITTER_USE_NANGO=true).' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    if (!this.nangoService.isTwitterNangoConfigured()) {
+      throw new HttpException(
+        { error: 'not_configured', message: 'Nango is not configured (NANGO_SECRET_KEY / NANGO_TWITTER_PROVIDER_CONFIG_KEY).' },
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+    const projectId =
+      typeof body?.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : undefined;
+    const session = await this.nangoService.createTwitterConnectSession({ userId, projectId });
+    return {
+      sessionToken: session.sessionToken,
+      connectLink: session.connectLink ?? null,
+      expiresAt: session.expiresAt ?? null,
+    };
+  }
+
+  /** After Nango Connect UI success: persist connection ids and run initial X stats refresh. */
+  @Post('twitter/nango/complete')
+  async twitterNangoComplete(
+    @Request() req: any,
+    @Body()
+    body: { connectionId?: string; providerConfigKey?: string; projectId?: string },
+  ) {
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    const cid = typeof body?.connectionId === 'string' ? body.connectionId.trim() : '';
+    if (!cid) {
+      throw new HttpException(
+        { error: 'bad_request', message: 'connectionId is required' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const providerKey =
+      (typeof body?.providerConfigKey === 'string' && body.providerConfigKey.trim()
+        ? body.providerConfigKey.trim()
+        : null) ?? this.nangoService.getTwitterProviderConfigKey();
+    if (!providerKey) {
+      throw new HttpException(
+        { error: 'not_configured', message: 'providerConfigKey is required' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const projectId =
+      typeof body?.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : undefined;
+    await this.statsService.linkTwitterNangoConnection(userId, projectId, cid, providerKey);
+    return { ok: true };
+  }
+
+  /** Whether TikTok Nango Connect is enabled server-side (flag + Nango env). */
+  @Get('tiktok/nango/status')
+  async tiktokNangoStatus(@Request() req: any) {
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    const flag = this.config.get<string>('TIKTOK_USE_NANGO')?.trim() === 'true';
+    const configured = this.nangoService.isTikTokNangoConfigured();
+    return {
+      enabled: flag && configured,
+      providerConfigKey: this.nangoService.getTikTokProviderConfigKey() ?? null,
+    };
+  }
+
+  /** Create a Nango Connect session for TikTok (requires TIKTOK_USE_NANGO=true and Nango env). */
+  @Post('tiktok/nango/connect-session')
+  async tiktokNangoConnectSession(@Request() req: any, @Body() body?: { projectId?: string }) {
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    if (this.config.get<string>('TIKTOK_USE_NANGO')?.trim() !== 'true') {
+      throw new HttpException(
+        { error: 'disabled', message: 'TikTok Nango flow is not enabled (set TIKTOK_USE_NANGO=true).' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    if (!this.nangoService.isTikTokNangoConfigured()) {
+      throw new HttpException(
+        { error: 'not_configured', message: 'Nango is not configured (NANGO_SECRET_KEY / NANGO_TIKTOK_PROVIDER_CONFIG_KEY).' },
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+    const projectId =
+      typeof body?.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : undefined;
+    const session = await this.nangoService.createTikTokConnectSession({ userId, projectId });
+    return {
+      sessionToken: session.sessionToken,
+      connectLink: session.connectLink ?? null,
+      expiresAt: session.expiresAt ?? null,
+    };
+  }
+
+  /** After Nango Connect UI success: persist connection ids and run initial TikTok stats refresh. */
+  @Post('tiktok/nango/complete')
+  async tiktokNangoComplete(
+    @Request() req: any,
+    @Body()
+    body: { connectionId?: string; providerConfigKey?: string; projectId?: string },
+  ) {
+    const userId = req.user?.userId;
+    if (!userId) throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+    const cid = typeof body?.connectionId === 'string' ? body.connectionId.trim() : '';
+    if (!cid) {
+      throw new HttpException(
+        { error: 'bad_request', message: 'connectionId is required' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const providerKey =
+      (typeof body?.providerConfigKey === 'string' && body.providerConfigKey.trim()
+        ? body.providerConfigKey.trim()
+        : null) ?? this.nangoService.getTikTokProviderConfigKey();
+    if (!providerKey) {
+      throw new HttpException(
+        { error: 'not_configured', message: 'providerConfigKey is required' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const projectId =
+      typeof body?.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : undefined;
+    await this.statsService.linkTikTokNangoConnection(userId, projectId, cid, providerKey);
+    return { ok: true };
+  }
+
   @Get(':platform/auth')
   async getAuthUrl(@Param('platform') platform: string, @Request() req: any, @Query('projectId') projectId?: string) {
     const p = platform.toLowerCase();

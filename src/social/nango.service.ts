@@ -1,9 +1,28 @@
-import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
+import {
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'node:crypto';
 
 /** Default Nango cloud API host. */
 const DEFAULT_NANGO_HOST = 'https://api.nango.dev';
+
+/** Nango POST /connect/sessions error body: `{ error: { code, message } }`. */
+function parseNangoConnectSessionErrorMessage(body: string): string {
+  try {
+    const j = JSON.parse(body) as { error?: { message?: string } };
+    const m = j?.error?.message;
+    if (typeof m === 'string' && m.trim()) return m.trim();
+  } catch {
+    /* ignore */
+  }
+  const trimmed = body.trim();
+  return trimmed ? trimmed.slice(0, 500) : 'Nango connect session failed';
+}
 
 type ConnectSessionResponse = {
   data?: {
@@ -24,10 +43,8 @@ export type NangoConnectionFull = {
 };
 
 /**
- * Nango API client for YouTube OAuth via Connect UI.
- * Dashboard: create a Google-based integration with the same scopes as OAUTH_CONFIGS.youtube
- * (youtube + yt-analytics.readonly + yt-analytics-monetary.readonly, etc.).
- * Set env NANGO_YOUTUBE_PROVIDER_CONFIG_KEY to that integration’s unique key.
+ * Nango API client for OAuth via Connect UI (YouTube, X/Twitter, TikTok, etc.).
+ * Dashboard: create integrations and set NANGO_*_PROVIDER_CONFIG_KEY to each integration’s unique key.
  */
 @Injectable()
 export class NangoService {
@@ -54,6 +71,22 @@ export class NangoService {
     return !!this.getSecretKey() && !!this.getYoutubeProviderConfigKey();
   }
 
+  getTwitterProviderConfigKey(): string | undefined {
+    return this.config.get<string>('NANGO_TWITTER_PROVIDER_CONFIG_KEY')?.trim();
+  }
+
+  isTwitterNangoConfigured(): boolean {
+    return !!this.getSecretKey() && !!this.getTwitterProviderConfigKey();
+  }
+
+  getTikTokProviderConfigKey(): string | undefined {
+    return this.config.get<string>('NANGO_TIKTOK_PROVIDER_CONFIG_KEY')?.trim();
+  }
+
+  isTikTokNangoConfigured(): boolean {
+    return !!this.getSecretKey() && !!this.getTikTokProviderConfigKey();
+  }
+
   /**
    * Verify Nango webhook HMAC (`X-Nango-Hmac-Sha256` vs raw body).
    * @see https://nango.dev/docs/implementation-guides/platform/webhooks-from-nango
@@ -73,14 +106,15 @@ export class NangoService {
    * Create a short-lived Connect session for the Nango Connect UI iframe.
    * @see https://nango.dev/docs/reference/api/connect/sessions/create
    */
-  async createYoutubeConnectSession(params: {
-    userId: string;
-    projectId?: string;
-  }): Promise<{ sessionToken: string; connectLink?: string; expiresAt?: string }> {
+  private async createConnectSessionForIntegration(
+    providerKey: string,
+    envHint: string,
+    logLabel: string,
+    params: { userId: string; projectId?: string },
+  ): Promise<{ sessionToken: string; connectLink?: string; expiresAt?: string }> {
     const secret = this.getSecretKey();
-    const providerKey = this.getYoutubeProviderConfigKey();
     if (!secret || !providerKey) {
-      throw new Error('Nango is not configured (NANGO_SECRET_KEY / NANGO_YOUTUBE_PROVIDER_CONFIG_KEY)');
+      throw new Error(`Nango is not configured (NANGO_SECRET_KEY / ${envHint})`);
     }
 
     const host = this.getHost();
@@ -103,15 +137,25 @@ export class NangoService {
 
     const text = await res.text();
     if (!res.ok) {
-      this.logger.warn(`[createYoutubeConnectSession] ${res.status} ${text.slice(0, 500)}`);
-      throw new Error(`Nango connect session failed (${res.status})`);
+      const detail = parseNangoConnectSessionErrorMessage(text);
+      this.logger.warn(`[${logLabel}] ${res.status} ${text.slice(0, 500)}`);
+      const status =
+        res.status === 401 || res.status === 403
+          ? HttpStatus.UNAUTHORIZED
+          : res.status >= 400 && res.status < 500
+            ? HttpStatus.BAD_REQUEST
+            : HttpStatus.BAD_GATEWAY;
+      throw new HttpException(detail, status);
     }
 
     let json: ConnectSessionResponse;
     try {
       json = JSON.parse(text) as ConnectSessionResponse;
     } catch {
-      throw new Error('Nango connect session: invalid JSON');
+      throw new HttpException(
+        'Nango connect session: invalid JSON',
+        HttpStatus.BAD_GATEWAY,
+      );
     }
 
     const data = (json.data ?? json) as {
@@ -121,7 +165,10 @@ export class NangoService {
     };
     const sessionToken = data.token;
     if (!sessionToken) {
-      throw new Error('Nango connect session: missing token');
+      throw new HttpException(
+        'Nango connect session: missing token',
+        HttpStatus.BAD_GATEWAY,
+      );
     }
 
     return {
@@ -129,6 +176,45 @@ export class NangoService {
       connectLink: data.connect_link,
       expiresAt: data.expires_at,
     };
+  }
+
+  async createYoutubeConnectSession(params: {
+    userId: string;
+    projectId?: string;
+  }): Promise<{ sessionToken: string; connectLink?: string; expiresAt?: string }> {
+    const providerKey = this.getYoutubeProviderConfigKey();
+    return this.createConnectSessionForIntegration(
+      providerKey ?? '',
+      'NANGO_YOUTUBE_PROVIDER_CONFIG_KEY',
+      'createYoutubeConnectSession',
+      params,
+    );
+  }
+
+  async createTwitterConnectSession(params: {
+    userId: string;
+    projectId?: string;
+  }): Promise<{ sessionToken: string; connectLink?: string; expiresAt?: string }> {
+    const providerKey = this.getTwitterProviderConfigKey();
+    return this.createConnectSessionForIntegration(
+      providerKey ?? '',
+      'NANGO_TWITTER_PROVIDER_CONFIG_KEY',
+      'createTwitterConnectSession',
+      params,
+    );
+  }
+
+  async createTikTokConnectSession(params: {
+    userId: string;
+    projectId?: string;
+  }): Promise<{ sessionToken: string; connectLink?: string; expiresAt?: string }> {
+    const providerKey = this.getTikTokProviderConfigKey();
+    return this.createConnectSessionForIntegration(
+      providerKey ?? '',
+      'NANGO_TIKTOK_PROVIDER_CONFIG_KEY',
+      'createTikTokConnectSession',
+      params,
+    );
   }
 
   /**

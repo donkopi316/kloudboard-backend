@@ -21,7 +21,7 @@ export class NangoWebhookController {
     private readonly config: ConfigService,
     private readonly nangoService: NangoService,
     private readonly statsService: SocialStatsService,
-  ) {}
+  ) { }
 
   @Post()
   async handle(@Req() req: RawBodyRequest<Request>) {
@@ -58,19 +58,45 @@ export class NangoWebhookController {
     }
 
     const youtubeKey = this.nangoService.getYoutubeProviderConfigKey();
+    const twitterKey = this.nangoService.getTwitterProviderConfigKey();
+    const tiktokKey = this.nangoService.getTikTokProviderConfigKey();
     const providerConfigKey =
       typeof body.providerConfigKey === 'string' ? body.providerConfigKey.trim() : '';
-    if (!youtubeKey || providerConfigKey !== youtubeKey) {
+
+    const isYoutube = !!youtubeKey && providerConfigKey === youtubeKey;
+    const isTwitter = !!twitterKey && providerConfigKey === twitterKey;
+    const isTiktok = !!tiktokKey && providerConfigKey === tiktokKey;
+    if (!isYoutube && !isTwitter && !isTiktok) {
       return { ok: true, skipped: true };
     }
 
-    if (this.config.get<string>('YOUTUBE_USE_NANGO')?.trim() !== 'true') {
-      this.logger.debug('[Nango webhook] YOUTUBE_USE_NANGO is not enabled; ack only');
-      return { ok: true, ignored: true };
-    }
-    if (!this.nangoService.isYoutubeNangoConfigured()) {
-      this.logger.warn('[Nango webhook] Nango not configured; ack only');
-      return { ok: true, ignored: true };
+    if (isYoutube) {
+      if (this.config.get<string>('YOUTUBE_USE_NANGO')?.trim() !== 'true') {
+        this.logger.debug('[Nango webhook] YOUTUBE_USE_NANGO is not enabled; ack only');
+        return { ok: true, ignored: true };
+      }
+      if (!this.nangoService.isYoutubeNangoConfigured()) {
+        this.logger.warn('[Nango webhook] YouTube Nango not configured; ack only');
+        return { ok: true, ignored: true };
+      }
+    } else if (isTwitter) {
+      if (this.config.get<string>('TWITTER_USE_NANGO')?.trim() !== 'true') {
+        this.logger.debug('[Nango webhook] TWITTER_USE_NANGO is not enabled; ack only');
+        return { ok: true, ignored: true };
+      }
+      if (!this.nangoService.isTwitterNangoConfigured()) {
+        this.logger.warn('[Nango webhook] Twitter Nango not configured; ack only');
+        return { ok: true, ignored: true };
+      }
+    } else {
+      if (this.config.get<string>('TIKTOK_USE_NANGO')?.trim() !== 'true') {
+        this.logger.debug('[Nango webhook] TIKTOK_USE_NANGO is not enabled; ack only');
+        return { ok: true, ignored: true };
+      }
+      if (!this.nangoService.isTikTokNangoConfigured()) {
+        this.logger.warn('[Nango webhook] TikTok Nango not configured; ack only');
+        return { ok: true, ignored: true };
+      }
     }
 
     const connectionId =
@@ -94,12 +120,28 @@ export class NangoWebhookController {
       !rawProject || rawProject === 'global' ? undefined : String(rawProject).trim() || undefined;
 
     try {
-      await this.statsService.linkYouTubeNangoConnection(
-        userId,
-        projectId,
-        connectionId,
-        providerConfigKey,
-      );
+      if (isYoutube) {
+        await this.statsService.linkYouTubeNangoConnection(
+          userId,
+          projectId,
+          connectionId,
+          providerConfigKey,
+        );
+      } else if (isTwitter) {
+        await this.statsService.linkTwitterNangoConnection(
+          userId,
+          projectId,
+          connectionId,
+          providerConfigKey,
+        );
+      } else {
+        await this.statsService.linkTikTokNangoConnection(
+          userId,
+          projectId,
+          connectionId,
+          providerConfigKey,
+        );
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       if (e instanceof HttpException) {
