@@ -8,6 +8,7 @@ import {
   formatTikTokReachabilityMessage,
   formatYouTubeReachabilityMessage,
 } from './social-network-hints';
+import { resolveInstagramGraphFromUserAccessToken } from './instagram-graph-resolve.util';
 import * as dns from 'node:dns/promises';
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -682,6 +683,108 @@ export class SocialStatsService {
     }
 
     await this.refreshTikTokStats(userId, pid);
+  }
+
+  /**
+   * Persist Nango connection ids after Connect UI success and run an initial Instagram stats refresh.
+   */
+  async linkInstagramNangoConnection(
+    userId: string,
+    projectId: string | undefined,
+    nangoConnectionId: string,
+    providerConfigKey: string,
+  ): Promise<void> {
+    try {
+      await this.nangoService.assertConnectionBelongsToUserById(
+        nangoConnectionId,
+        providerConfigKey,
+        userId,
+        projectId,
+      );
+    } catch (e) {
+      if (e instanceof ForbiddenException) throw e;
+      const msg = e instanceof Error ? e.message : String(e);
+      this.logger.warn(`[linkInstagramNangoConnection] Nango validation failed: ${msg}`);
+      throw new HttpException(
+        { error: 'nango_validation_failed', message: msg },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    let userToken: string;
+    try {
+      userToken = await this.nangoService.getOAuth2AccessToken(nangoConnectionId, providerConfigKey);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.logger.warn(`[linkInstagramNangoConnection] Nango token failed: ${msg}`);
+      throw new HttpException(
+        { error: 'token_failed', message: 'Failed to get Meta access from Nango. Reconnect your account.' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const resolved = await resolveInstagramGraphFromUserAccessToken(userToken);
+    if (!resolved.ok) {
+      const status =
+        resolved.code === 'instagram_api_error' ? HttpStatus.BAD_GATEWAY : HttpStatus.BAD_REQUEST;
+      throw new HttpException({ error: resolved.code, message: resolved.message }, status);
+    }
+
+    const {
+      metaFacebookUserId,
+      pageAccessToken,
+      instagramBusinessId,
+      igProfile,
+    } = resolved.data;
+
+    const supabase = this.supabase.getServiceClient();
+    const now = new Date().toISOString();
+    const pid = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
+
+    const row: Record<string, unknown> = {
+      user_id: userId,
+      platform: 'instagram',
+      nango_connection_id: nangoConnectionId,
+      nango_provider_config_key: providerConfigKey,
+      refresh_token: null,
+      access_token: null,
+      token_expires_at: null,
+      is_connected: true,
+      connection_error: null,
+      updated_at: now,
+      last_sync_at: now,
+      ...(instagramBusinessId && { platform_user_id: instagramBusinessId }),
+      ...(metaFacebookUserId && { meta_facebook_user_id: metaFacebookUserId }),
+      ...(igProfile.username && { platform_username: igProfile.username }),
+      ...(igProfile.name && { platform_display_name: igProfile.name }),
+      ...(igProfile.profile_picture_url && { platform_avatar_url: igProfile.profile_picture_url }),
+      ...(igProfile.username && { channel_url: `https://www.instagram.com/${igProfile.username}` }),
+      ...(pid ? { project_id: pid } : {}),
+    };
+
+    const { error: upsertError } = await supabase
+      .from('social_connections')
+      .upsert(row, { onConflict: 'user_id,platform,project_id' });
+
+    if (upsertError) {
+      this.logger.warn(`[linkInstagramNangoConnection] upsert: ${upsertError.message}`);
+      if (SocialStatsService.isMissingNangoSocialColumnsError(upsertError.message)) {
+        throw new HttpException(
+          {
+            error: 'schema_migration_required',
+            message:
+              'Database is missing Nango columns on social_connections. In Supabase → SQL Editor, run scripts/run-in-supabase-sql-editor-nango-columns.sql (or migration 20260404120000_add_nango_to_social_connections.sql), then retry.',
+          },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      throw new HttpException(
+        { error: 'save_failed', message: upsertError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await this.refreshInstagramStats(userId, pid);
   }
 
   /**
@@ -1988,11 +2091,33 @@ export class SocialStatsService {
       userId,
       'instagram',
       projectId,
-      'id, access_token, platform_user_id, connection_error, last_sync_at',
+      'id, access_token, platform_user_id, connection_error, last_sync_at, nango_connection_id, nango_provider_config_key',
     );
 
-    if (connError || !connection?.access_token || !connection?.platform_user_id) {
+    if (connError || !connection) {
       this.logger.warn(`[refreshInstagramStats] No Instagram connection for user ${userId}`);
+      throw new HttpException(
+        { error: 'no_connection', message: 'Instagram is not connected' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const nangoId = connection.nango_connection_id as string | undefined;
+    const nangoKey = connection.nango_provider_config_key as string | undefined;
+    const hasNango = !!(nangoId && nangoKey);
+    const legacyAccess = connection.access_token as string | undefined;
+    const hasLegacy = !!legacyAccess?.trim();
+
+    if (!hasNango && !hasLegacy) {
+      this.logger.warn(`[refreshInstagramStats] No Instagram credentials for user ${userId}`);
+      throw new HttpException(
+        { error: 'no_connection', message: 'Instagram is not connected' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (!connection.platform_user_id) {
+      this.logger.warn(`[refreshInstagramStats] Missing platform_user_id for user ${userId}`);
       throw new HttpException(
         { error: 'no_connection', message: 'Instagram is not connected' },
         HttpStatus.BAD_REQUEST,
@@ -2001,7 +2126,33 @@ export class SocialStatsService {
 
     const igConnectionId = connection.id as string;
     const igUserId = connection.platform_user_id as string;
-    const accessToken = connection.access_token as string;
+
+    let accessToken: string;
+    if (hasNango) {
+      try {
+        const userToken = await this.nangoService.getOAuth2AccessToken(nangoId!, nangoKey!);
+        const resolved = await resolveInstagramGraphFromUserAccessToken(userToken);
+        if (!resolved.ok) {
+          const status =
+            resolved.code === 'instagram_api_error' ? HttpStatus.BAD_GATEWAY : HttpStatus.BAD_REQUEST;
+          throw new HttpException({ error: resolved.code, message: resolved.message }, status);
+        }
+        accessToken = resolved.data.pageAccessToken;
+      } catch (e) {
+        if (e instanceof HttpException) throw e;
+        const msg = e instanceof Error ? e.message : String(e);
+        this.logger.warn(`[refreshInstagramStats] Nango token or Graph resolve failed: ${msg}`);
+        throw new HttpException(
+          {
+            error: 'token_refresh_failed',
+            message: 'Failed to get Instagram access from Nango. Reconnect your account.',
+          },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+    } else {
+      accessToken = legacyAccess as string;
+    }
 
     const profileFields = ['id', 'username', 'name', 'profile_picture_url', 'followers_count', 'media_count'].join(',');
     const profileUrl = `${FACEBOOK_GRAPH_URL}/${igUserId}?fields=${encodeURIComponent(profileFields)}&access_token=${encodeURIComponent(accessToken)}`;

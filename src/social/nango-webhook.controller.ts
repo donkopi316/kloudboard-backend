@@ -60,13 +60,15 @@ export class NangoWebhookController {
     const youtubeKey = this.nangoService.getYoutubeProviderConfigKey();
     const twitterKey = this.nangoService.getTwitterProviderConfigKey();
     const tiktokKey = this.nangoService.getTikTokProviderConfigKey();
+    const instagramKey = this.nangoService.getInstagramProviderConfigKey();
     const providerConfigKey =
       typeof body.providerConfigKey === 'string' ? body.providerConfigKey.trim() : '';
 
     const isYoutube = !!youtubeKey && providerConfigKey === youtubeKey;
     const isTwitter = !!twitterKey && providerConfigKey === twitterKey;
     const isTiktok = !!tiktokKey && providerConfigKey === tiktokKey;
-    if (!isYoutube && !isTwitter && !isTiktok) {
+    const isInstagram = !!instagramKey && providerConfigKey === instagramKey;
+    if (!isYoutube && !isTwitter && !isTiktok && !isInstagram) {
       return { ok: true, skipped: true };
     }
 
@@ -88,13 +90,22 @@ export class NangoWebhookController {
         this.logger.warn('[Nango webhook] Twitter Nango not configured; ack only');
         return { ok: true, ignored: true };
       }
-    } else {
+    } else if (isTiktok) {
       if (this.config.get<string>('TIKTOK_USE_NANGO')?.trim() !== 'true') {
         this.logger.debug('[Nango webhook] TIKTOK_USE_NANGO is not enabled; ack only');
         return { ok: true, ignored: true };
       }
       if (!this.nangoService.isTikTokNangoConfigured()) {
         this.logger.warn('[Nango webhook] TikTok Nango not configured; ack only');
+        return { ok: true, ignored: true };
+      }
+    } else {
+      if (this.config.get<string>('INSTAGRAM_USE_NANGO')?.trim() !== 'true') {
+        this.logger.debug('[Nango webhook] INSTAGRAM_USE_NANGO is not enabled; ack only');
+        return { ok: true, ignored: true };
+      }
+      if (!this.nangoService.isInstagramNangoConfigured()) {
+        this.logger.warn('[Nango webhook] Instagram Nango not configured; ack only');
         return { ok: true, ignored: true };
       }
     }
@@ -134,8 +145,15 @@ export class NangoWebhookController {
           connectionId,
           providerConfigKey,
         );
-      } else {
+      } else if (isTiktok) {
         await this.statsService.linkTikTokNangoConnection(
+          userId,
+          projectId,
+          connectionId,
+          providerConfigKey,
+        );
+      } else {
+        await this.statsService.linkInstagramNangoConnection(
           userId,
           projectId,
           connectionId,

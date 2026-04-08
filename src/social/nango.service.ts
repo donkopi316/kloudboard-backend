@@ -43,7 +43,7 @@ export type NangoConnectionFull = {
 };
 
 /**
- * Nango API client for OAuth via Connect UI (YouTube, X/Twitter, TikTok, etc.).
+ * Nango API client for OAuth via Connect UI (YouTube, X/Twitter, TikTok, Instagram/Meta, etc.).
  * Dashboard: create integrations and set NANGO_*_PROVIDER_CONFIG_KEY to each integration’s unique key.
  */
 @Injectable()
@@ -85,6 +85,14 @@ export class NangoService {
 
   isTikTokNangoConfigured(): boolean {
     return !!this.getSecretKey() && !!this.getTikTokProviderConfigKey();
+  }
+
+  getInstagramProviderConfigKey(): string | undefined {
+    return this.config.get<string>('NANGO_INSTAGRAM_PROVIDER_CONFIG_KEY')?.trim();
+  }
+
+  isInstagramNangoConfigured(): boolean {
+    return !!this.getSecretKey() && !!this.getInstagramProviderConfigKey();
   }
 
   /**
@@ -213,6 +221,19 @@ export class NangoService {
       providerKey ?? '',
       'NANGO_TIKTOK_PROVIDER_CONFIG_KEY',
       'createTikTokConnectSession',
+      params,
+    );
+  }
+
+  async createInstagramConnectSession(params: {
+    userId: string;
+    projectId?: string;
+  }): Promise<{ sessionToken: string; connectLink?: string; expiresAt?: string }> {
+    const providerKey = this.getInstagramProviderConfigKey();
+    return this.createConnectSessionForIntegration(
+      providerKey ?? '',
+      'NANGO_INSTAGRAM_PROVIDER_CONFIG_KEY',
+      'createInstagramConnectSession',
       params,
     );
   }

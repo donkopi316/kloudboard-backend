@@ -13,10 +13,13 @@ import { SocialStatsService } from './social-stats.service';
 import { getTwitterRedirectUri } from './twitter-redirect-uri.util';
 import { TwitterOAuthStateService } from './twitter-oauth-state.service';
 import { fetchSocialOutbound } from './social-outbound-fetch';
+import {
+  parseFacebookGraphUserMessage,
+  resolveInstagramGraphFromUserAccessToken,
+} from './instagram-graph-resolve.util';
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FACEBOOK_TOKEN_URL = 'https://graph.facebook.com/v17.0/oauth/access_token';
-const FACEBOOK_GRAPH_URL = 'https://graph.facebook.com/v17.0';
 // Use api.x.com (avoids connect timeout when api.twitter.com is blocked or unreachable).
 const TWITTER_TOKEN_URL = 'https://api.x.com/2/oauth2/token';
 const TWITTER_TOKEN_TIMEOUT_MS = 30_000;
@@ -73,19 +76,6 @@ const IG_OAUTH_MSG = {
   saveFailed:
     'We could not save your Instagram connection. Try again in a moment.',
 } as const;
-
-function parseFacebookGraphUserMessage(errBody: string): string | undefined {
-  try {
-    const j = JSON.parse(errBody) as {
-      error?: { message?: string; error_user_msg?: string };
-    };
-    const m = j?.error?.error_user_msg || j?.error?.message;
-    if (m && typeof m === 'string' && m.trim()) return m.trim();
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
 
 @Controller('api/social')
 export class SocialCallbackController {
@@ -632,90 +622,17 @@ export class SocialCallbackController {
       return this.redirectInstagramOAuthError(res, 'no_access_token', IG_OAUTH_MSG.noAccessToken);
     }
 
-    let metaFacebookUserId: string | undefined;
-    try {
-      const meUrl = `${FACEBOOK_GRAPH_URL}/me?fields=id&access_token=${encodeURIComponent(
-        userAccessToken,
-      )}`;
-      const meRes = await fetchSocialOutbound(meUrl);
-      if (meRes.ok) {
-        const meJson = (await meRes.json()) as { id?: string };
-        if (meJson.id) metaFacebookUserId = String(meJson.id);
-      } else {
-        const errBody = await meRes.text().catch(() => '');
-        console.warn('[SocialCallback] Instagram /me id error:', meRes.status, errBody);
-      }
-    } catch (e: any) {
-      console.warn('[SocialCallback] Instagram /me id fetch failed:', e?.message);
+    const resolved = await resolveInstagramGraphFromUserAccessToken(userAccessToken);
+    if (!resolved.ok) {
+      return this.redirectInstagramOAuthError(res, resolved.code, resolved.message);
     }
 
-    // Fetch pages with connected Instagram business accounts.
-    const accountsUrl = `${FACEBOOK_GRAPH_URL}/me/accounts?fields=name,instagram_business_account,access_token&access_token=${encodeURIComponent(
-      userAccessToken,
-    )}`;
-
-    const accountsRes = await fetchSocialOutbound(accountsUrl);
-    if (!accountsRes.ok) {
-      const errBody = await accountsRes.text().catch(() => '');
-      console.warn('[SocialCallback] Instagram /me/accounts error:', accountsRes.status, errBody);
-      const metaMsg = parseFacebookGraphUserMessage(errBody);
-      return this.redirectInstagramOAuthError(
-        res,
-        'facebook_accounts_error',
-        metaMsg
-          ? `${IG_OAUTH_MSG.facebookAccounts} Meta says: ${metaMsg}`
-          : IG_OAUTH_MSG.facebookAccounts,
-      );
-    }
-
-    const accountsJson = (await accountsRes.json()) as {
-      data?: Array<{
-        id?: string;
-        name?: string;
-        access_token?: string;
-        instagram_business_account?: { id?: string };
-      }>;
-    };
-    const pages = accountsJson.data || [];
-    const pageWithInstagram = pages.find((page) => page.instagram_business_account?.id);
-    if (!pageWithInstagram) {
-      console.warn('[SocialCallback] No Instagram business account connected to any Facebook Page');
-      return this.redirectInstagramOAuthError(
-        res,
-        'no_instagram_business_account',
-        IG_OAUTH_MSG.noProfessionalInstagram,
-      );
-    }
-
-    const pageAccessToken = pageWithInstagram.access_token || userAccessToken;
-    const instagramBusinessId = pageWithInstagram.instagram_business_account!.id!;
-
-    // Fetch Instagram account details.
-    const igFields = ['id', 'username', 'name', 'profile_picture_url'].join(',');
-    const igUrl = `${FACEBOOK_GRAPH_URL}/${instagramBusinessId}?fields=${encodeURIComponent(
-      igFields,
-    )}&access_token=${encodeURIComponent(pageAccessToken)}`;
-
-    const igRes = await fetchSocialOutbound(igUrl);
-    if (!igRes.ok) {
-      const errBody = await igRes.text().catch(() => '');
-      console.warn('[SocialCallback] Instagram account fetch error:', igRes.status, errBody);
-      const metaMsg = parseFacebookGraphUserMessage(errBody);
-      return this.redirectInstagramOAuthError(
-        res,
-        'instagram_api_error',
-        metaMsg
-          ? `${IG_OAUTH_MSG.instagramProfile} Meta says: ${metaMsg}`
-          : IG_OAUTH_MSG.instagramProfile,
-      );
-    }
-
-    const igJson = (await igRes.json()) as {
-      id?: string;
-      username?: string;
-      name?: string;
-      profile_picture_url?: string;
-    };
+    const {
+      metaFacebookUserId,
+      pageAccessToken,
+      instagramBusinessId,
+      igProfile: igJson,
+    } = resolved.data;
 
     const now = new Date().toISOString();
     const service = this.supabase.getServiceClient();
