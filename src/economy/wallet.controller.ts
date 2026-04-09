@@ -349,6 +349,45 @@ export class WalletController {
     }
   }
 
+  @Post('freelancer-withdraw-dots')
+  async freelancerWithdrawDots(
+    @Request() req: any,
+    @Body() body: { amount: number; note?: string },
+  ) {
+    try {
+      const userId = req.user?.userId;
+      if (!userId) {
+        throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+      }
+      const amount = Number(body?.amount);
+      if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+        throw new HttpException('Amount must be a positive number', HttpStatus.BAD_REQUEST);
+      }
+      const amountCents = Math.round(amount * 100);
+      const record = await this.walletService.freelancerWithdrawViaDots(
+        userId,
+        amountCents,
+        body?.note,
+      );
+      return {
+        success: true,
+        transaction: {
+          id: record.id,
+          type: 'withdrawal',
+          amount: record.amount_cents / 100,
+          amount_cents: record.amount_cents,
+          description: record.note?.trim() || 'Withdrawal to your payout method (Dots)',
+          date: record.created_at,
+          status: record.status,
+        },
+      };
+    } catch (error: any) {
+      const message = error?.message ?? 'Withdrawal failed';
+      const status = error?.status ?? error?.getStatus?.() ?? HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
   @Post('withdraw')
   async withdraw(
     @Request() req: any,

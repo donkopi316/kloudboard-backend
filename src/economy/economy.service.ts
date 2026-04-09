@@ -288,6 +288,14 @@ export class EconomyService {
       const payoutDetails = (userRow?.payout_details as unknown) ?? null;
 
       if (isAdmin) {
+        const { data: projectSettings } = await service
+          .from('projects')
+          .select('payout_mode')
+          .eq('id', projectId)
+          .maybeSingle();
+        const payoutMode =
+          ((projectSettings?.payout_mode as string) ?? 'immediate').trim() || 'immediate';
+
         return {
           view_type: 'admin',
           overview: {
@@ -302,6 +310,7 @@ export class EconomyService {
           ,
           payout_method: payoutMethod,
           payout_details: payoutDetails,
+          payout_mode: payoutMode,
         };
       } else {
         return {
@@ -834,7 +843,6 @@ export class EconomyService {
     payoutLineIds: string[],
     accessToken?: string,
     paymentMethod: 'wallet' | 'dots' | 'card_direct' = 'dots',
-    options?: { skipFundsCollection?: boolean },
   ) {
     const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
@@ -869,6 +877,59 @@ export class EconomyService {
       if (amountCents <= 0) {
         throw new BadRequestException(`Payout line ${line.id} has invalid amount`);
       }
+    }
+
+    const { data: projectRow } = await service
+      .from('projects')
+      .select('name, payout_mode')
+      .eq('id', projectId)
+      .maybeSingle();
+    const projectName = (projectRow?.name as string) ?? 'Project';
+    const payoutMode = ((projectRow?.payout_mode as string) ?? 'immediate').trim();
+
+    if (payoutMode === 'accrual') {
+      const missingEmailAccrual = lines.find(
+        (l: { freelancer_email?: string | null }) => !l.freelancer_email?.trim(),
+      );
+      if (missingEmailAccrual) {
+        throw new BadRequestException(
+          `Payout line ${missingEmailAccrual.id} is missing freelancer email. Add email before paying.`,
+        );
+      }
+
+      if (paymentMethod === 'wallet') {
+        const linesForDebit = lines.map((l: { id: string; amount: number }) => ({
+          id: l.id,
+          amount_cents: Math.round(Number(l.amount) * 100),
+        }));
+        await this.walletService.debitForPayout(userId, linesForDebit, projectId);
+      }
+
+      const paidAtAccrual = new Date().toISOString();
+      const { error: accrualPaidErr } = await service
+        .from('payout_lines')
+        .update({ status: 'paid', paid_at: paidAtAccrual, initiated_by_user_id: userId })
+        .in(
+          'id',
+          lines.map((l: { id: string }) => l.id),
+        )
+        .eq('project_id', projectId)
+        .in('status', ['approved_unpaid', 'pending_payout']);
+      if (accrualPaidErr) {
+        console.warn('Failed to mark accrual payout lines paid:', accrualPaidErr.message);
+      }
+
+      for (const line of lines) {
+        this.notifyFreelancerOfPayout(line, projectName, projectId).catch(() => {});
+      }
+
+      return {
+        success: true,
+        direct_paid: lines.length,
+        link_sent: 0,
+        payout_links: [],
+        payout_mode: 'accrual' as const,
+      };
     }
 
     // Wallet path: debit owner wallet then route to Dots
@@ -911,14 +972,6 @@ export class EconomyService {
         });
       }
     }
-
-    // Fetch project name for notification emails
-    const { data: projectRow } = await service
-      .from('projects')
-      .select('name')
-      .eq('id', projectId)
-      .maybeSingle();
-    const projectName = (projectRow?.name as string) ?? 'Project';
 
     const directPaidLineIds: string[] = [];
     const linkSentLineIds: string[] = [];
@@ -992,28 +1045,24 @@ export class EconomyService {
       }
     }
 
-    // Mark link-sent lines
-    if (linkSentLineIds.length > 0) {
-      const { error: updateError } = await service
-        .from('payout_lines')
-        .update({ status: 'link_sent', initiated_by_user_id: userId })
-        .in('id', linkSentLineIds)
-        .eq('project_id', projectId)
-        .in('status', ['approved_unpaid', 'pending_payout']);
-      if (updateError) {
-        // eslint-disable-next-line no-console
-        console.warn('Failed to mark payout lines as link_sent:', updateError.message);
-      }
-
+    // Mark link-sent lines (single update per row: status, link id, link_sent_at)
+    const linkSentAtIso = new Date().toISOString();
+    if (linkResults.length > 0) {
       for (const { lineId, dotsPayoutLinkId } of linkResults) {
         const { error: linkUpdateError } = await service
           .from('payout_lines')
-          .update({ dots_payout_link_id: dotsPayoutLinkId })
+          .update({
+            status: 'link_sent',
+            initiated_by_user_id: userId,
+            dots_payout_link_id: dotsPayoutLinkId,
+            link_sent_at: linkSentAtIso,
+          })
           .eq('id', lineId)
-          .eq('project_id', projectId);
+          .eq('project_id', projectId)
+          .in('status', ['approved_unpaid', 'pending_payout']);
         if (linkUpdateError) {
           // eslint-disable-next-line no-console
-          console.warn(`Could not set dots_payout_link_id for ${lineId}:`, linkUpdateError.message);
+          console.warn(`Could not set link_sent for ${lineId}:`, linkUpdateError.message);
         }
       }
     }
@@ -1026,7 +1075,40 @@ export class EconomyService {
         lineId: r.lineId,
         url: r.url ?? null,
       })),
+      payout_mode: 'immediate' as const,
     };
+  }
+
+  /**
+   * Sum amounts (cents) for payout lines that are payable for the project.
+   */
+  async sumPayoutLineAmountsCentsForIds(
+    projectId: string,
+    payoutLineIds: string[],
+  ): Promise<{ sumCents: number }> {
+    if (!payoutLineIds?.length) {
+      throw new BadRequestException('No payout lines selected');
+    }
+    const service = this.supabaseService.getServiceClient();
+    const { data: rows, error } = await service
+      .from('payout_lines')
+      .select('amount')
+      .eq('project_id', projectId)
+      .in('id', payoutLineIds)
+      .in('status', ['approved_unpaid', 'pending_payout']);
+    if (error) {
+      throw new InternalServerErrorException(`Failed to load payout lines: ${error.message}`);
+    }
+    if ((rows?.length ?? 0) !== payoutLineIds.length) {
+      throw new BadRequestException(
+        'One or more payout lines were not found or are not ready to pay (must be approved or pending funding)',
+      );
+    }
+    let sum = 0;
+    for (const r of rows || []) {
+      sum += Math.round(Number((r as { amount: number }).amount) * 100);
+    }
+    return { sumCents: sum };
   }
 
   /**

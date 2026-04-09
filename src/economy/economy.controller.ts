@@ -351,13 +351,23 @@ export class EconomyController {
         );
       }
 
+      const sumLineCents = await this.economyService.sumPayoutLineAmountsCentsForIds(
+        projectId,
+        body.payout_line_ids,
+      );
+      if (sumLineCents.sumCents !== verification.amountCents) {
+        throw new HttpException(
+          `Card payment amount does not match payout total. Expected $${(sumLineCents.sumCents / 100).toFixed(2)}, payment was $${(verification.amountCents / 100).toFixed(2)}.`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+
       return await this.economyService.executePayoutLines(
         projectId,
         req.user.userId,
         body.payout_line_ids,
         accessToken,
         'card_direct',
-        { skipFundsCollection: true },
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to execute card payout';

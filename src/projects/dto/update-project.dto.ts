@@ -1,4 +1,4 @@
-import { IsString, IsOptional } from 'class-validator';
+import { IsString, IsOptional, IsIn } from 'class-validator';
 
 export class UpdateProjectDto {
   @IsOptional()
@@ -20,4 +20,9 @@ export class UpdateProjectDto {
   @IsOptional()
   @IsString()
   logo_url?: string | null;
+
+  /** immediate = Dots per payment; accrual = credit Kloudboard wallet only */
+  @IsOptional()
+  @IsIn(['immediate', 'accrual'])
+  payout_mode?: 'immediate' | 'accrual';
 }

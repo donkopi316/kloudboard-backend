@@ -20,6 +20,16 @@ export interface SendPayoutNotificationEmailParams {
   payoutLineId: string;
 }
 
+export interface SendPayoutLinkUnclaimedReminderEmailParams {
+  to: string;
+  recipientName?: string;
+  amount: string;
+  projectName: string;
+  payoutLineId: string;
+  /** Claim URL from Dots when available */
+  dotsLinkUrl?: string;
+}
+
 @Injectable()
 export class EmailService {
   private resend: Resend | null = null;
@@ -302,6 +312,75 @@ export class EmailService {
       return { success: true, data };
     } catch (error) {
       console.error('[EmailService] Error in sendPayoutNotificationEmail:', error);
+      return { success: false, error };
+    }
+  }
+
+  /**
+   * Kloudboard follow-up when a Dots payout link has not been claimed after the configured delay.
+   */
+  async sendPayoutLinkUnclaimedReminderEmail(
+    params: SendPayoutLinkUnclaimedReminderEmailParams,
+  ): Promise<{ success: boolean; data?: unknown; error?: unknown }> {
+    const { to, recipientName, amount, projectName, payoutLineId, dotsLinkUrl } = params;
+
+    if (!this.resend) {
+      console.error('[EmailService] RESEND_API_KEY not set; skipping unclaimed payout link reminder');
+      return { success: false, error: 'Email not configured' };
+    }
+
+    const fromName = this.config.get<string>('RESEND_FROM_NAME') ?? 'kloudboard';
+    const fromEmail = this.config.get<string>('RESEND_FROM_EMAIL');
+    if (!fromEmail) {
+      console.error('[EmailService] RESEND_FROM_EMAIL not set; skipping unclaimed payout link reminder');
+      return { success: false, error: 'From email not configured' };
+    }
+
+    const greeting = recipientName ? `Hi ${recipientName},` : 'Hi,';
+    const appUrl = this.config.get<string>('APP_URL') ?? this.config.get<string>('FRONTEND_URL') ?? 'http://localhost:3000';
+    const dashboardLink = `${appUrl.replace(/\/$/, '')}/economy`;
+    const cta = dotsLinkUrl
+      ? `<a href="${dotsLinkUrl}" style="display:inline-block;padding:10px 24px;background-color:#111827;color:#ffffff;font-size:14px;font-weight:500;text-decoration:none;border-radius:8px">Claim your payment</a>`
+      : `<p style="font-size:14px;color:#6b7280;margin:0">Use the link in the original email from our payment partner to claim this payment.</p>`;
+
+    try {
+      const { data, error } = await this.resend.emails.send({
+        from: `${fromName} <${fromEmail}>`,
+        to: [to],
+        subject: `Reminder: claim your ${amount} payment from ${projectName}`,
+        html: `
+        <!DOCTYPE html>
+        <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+        <body style="font-family:ui-sans-serif,system-ui,sans-serif;margin:0;background-color:#f9fafb;padding:2rem 0">
+          <table align="center" width="100%" style="max-width:480px;margin:0 auto">
+            <tr><td style="padding:0 1rem">
+              <table width="100%" style="background-color:#fff;border-radius:12px;border:1px solid #e5e7eb">
+                <tr><td style="padding:28px 28px 8px;text-align:center">
+                  <h1 style="font-size:18px;font-weight:600;color:#111827;margin:0">Payment still waiting</h1>
+                </td></tr>
+                <tr><td style="padding:0 28px 20px">
+                  <p style="font-size:14px;color:#374151;margin:0 0 12px">${greeting}</p>
+                  <p style="font-size:14px;color:#374151;margin:0 0 16px">You have a pending payment of <strong>${amount}</strong> from <strong>${projectName}</strong>. Please claim it so we can send the funds to your payout method.</p>
+                  <div style="text-align:center;margin:20px 0">${cta}</div>
+                  <p style="font-size:13px;color:#6b7280;margin:16px 0 0">Reference: ${payoutLineId.slice(0, 8)}</p>
+                </td></tr>
+                <tr><td style="padding:0 28px 28px;text-align:center">
+                  <a href="${dashboardLink}" style="font-size:13px;color:#2563eb">Open Kloudboard</a>
+                </td></tr>
+              </table>
+              <p style="text-align:center;font-size:12px;color:#9ca3af;margin:16px 0 0">Sent by ${fromName}</p>
+            </td></tr>
+          </table>
+        </body></html>`,
+      });
+
+      if (error) {
+        console.error('[EmailService] Error sending unclaimed payout link reminder:', error);
+        return { success: false, error };
+      }
+      return { success: true, data };
+    } catch (error) {
+      console.error('[EmailService] Error in sendPayoutLinkUnclaimedReminderEmail:', error);
       return { success: false, error };
     }
   }
