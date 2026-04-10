@@ -1658,7 +1658,7 @@ export class SocialStatsService {
 
     let rows = data ?? [];
     if (pid) {
-      rows = rows.filter((r: any) => r.project_id === pid || r.project_id == null);
+      rows = rows.filter((r: any) => r.project_id === pid);
     }
 
     const deduped = this.dedupeSocialConnectionsByPlatform(rows, pid);

@@ -1,4 +1,5 @@
-import { Injectable, NotFoundException, InternalServerErrorException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, InternalServerErrorException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
 import { SupabaseService } from '../supabase/supabase.service';
 import { DotsService } from '../dots/dots.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -7,6 +8,8 @@ import { EmailService } from '../email/email.service';
 
 @Injectable()
 export class EconomyService {
+  private readonly logger = new Logger(EconomyService.name);
+
   constructor(
     private supabaseService: SupabaseService,
     private dotsService: DotsService,
@@ -1531,6 +1534,32 @@ export class EconomyService {
   }
 
 
+  /** Run daily at 6 AM UTC — auto-generate recurring payout lines for all projects. */
+  @Cron('0 6 * * *')
+  async cronGenerateRecurringPayouts() {
+    const service = this.supabaseService.getServiceClient();
+    const { data: projectIds, error } = await service
+      .from('payout_config')
+      .select('project_id')
+      .not('configs', 'is', null);
+
+    if (error || !projectIds?.length) return;
+
+    const uniqueIds = [...new Set(projectIds.map((r: any) => r.project_id))];
+    this.logger.log(`[cronGenerateRecurringPayouts] Processing ${uniqueIds.length} project(s)`);
+
+    for (const pid of uniqueIds) {
+      try {
+        const result = await this.generateRecurringForProject(pid);
+        if (result.generated > 0) {
+          this.logger.log(`[cronGenerateRecurringPayouts] Project ${pid}: ${result.message}`);
+        }
+      } catch (e: any) {
+        this.logger.warn(`[cronGenerateRecurringPayouts] Project ${pid} failed: ${e?.message}`);
+      }
+    }
+  }
+
   async postGenerateRecurring(
     projectId: string,
     userId: string,
@@ -1541,6 +1570,10 @@ export class EconomyService {
       : this.supabaseService.getClient();
 
     await this.verifyProjectAccess(projectId, userId, supabase, 'can_view_economy');
+    return this.generateRecurringForProject(projectId);
+  }
+
+  private async generateRecurringForProject(projectId: string) {
 
     const service = this.supabaseService.getServiceClient();
     const { data: payoutConfigRows, error: configError } = await service
@@ -1600,16 +1633,6 @@ export class EconomyService {
           continue;
         }
 
-        const frequency = this.getRecurringFrequency(rule);
-        const nextDate = this.getNextPayoutDateForRule(rule);
-        // Consider due if payout date is today or in the past (use UTC date to avoid timezone issues)
-        const nextDateStr = this.toUTCDateString(nextDate);
-        const todayStr = this.toUTCDateString(now);
-        if (nextDateStr > todayStr) {
-          newConfigs.push(rule);
-          continue;
-        }
-
         const member = memberMap.get(row.member_id);
         const user = member ? userMap.get(member.user_id) : null;
         if (!user) {
@@ -1617,64 +1640,96 @@ export class EconomyService {
           continue;
         }
 
-        const periodStart = new Date(nextDate);
-        const periodEnd = this.addPeriodToDate(periodStart, frequency);
+        const frequency = this.getRecurringFrequency(rule);
+        let currentRule = { ...rule };
+        const MAX_CATCHUP = 12;
+        let catchupCount = 0;
 
-        let amount = Number(rule.amount);
-        const startDateStr = rule.startDate ?? rule.start_date ?? this.toUTCDateString(periodStart);
-        const metadata: any = {
-          payout_type: 'recurring',
-          period_start: periodStart.toISOString(),
-          period_end: periodEnd.toISOString(),
-          frequency,
-          base_amount: rule.amount,
-          schedule_label: this.getScheduleLabel(rule),
-          start_date: typeof startDateStr === 'string' ? startDateStr.slice(0, 10) : this.toUTCDateString(periodStart),
-        };
+        // Loop to catch up multiple missed periods (e.g. if nobody viewed the page for weeks)
+        while (catchupCount < MAX_CATCHUP) {
+          const nextDate = this.getNextPayoutDateForRule(currentRule);
+          const nextDateStr = this.toUTCDateString(nextDate);
+          const todayStr = this.toUTCDateString(now);
+          if (nextDateStr > todayStr) break;
 
-        if (member?.joined_at) {
-          const joinedAt = new Date(member.joined_at);
-          if (joinedAt > periodStart) {
-            const daysInPeriod = (periodEnd.getTime() - periodStart.getTime()) / (1000 * 60 * 60 * 24);
-            const daysWorked = (periodEnd.getTime() - joinedAt.getTime()) / (1000 * 60 * 60 * 24);
-            if (daysWorked > 0 && daysInPeriod > 0) {
-              amount = rule.amount * (daysWorked / daysInPeriod);
-              metadata.is_prorated = true;
-              metadata.proration_factor = daysWorked / daysInPeriod;
-              metadata.days_worked = daysWorked;
-              metadata.days_in_period = daysInPeriod;
+          const periodStart = new Date(nextDate);
+          const periodEnd = this.addPeriodToDate(periodStart, frequency);
+          const periodStartISO = periodStart.toISOString();
+
+          // Dedup: check if a payout line already exists for this member + period
+          const { data: existing } = await service
+            .from('payout_lines')
+            .select('id')
+            .eq('project_id', projectId)
+            .eq('freelancer_user_id', member.user_id)
+            .eq('rate_source', 'profile')
+            .contains('metadata', { payout_type: 'recurring', period_start: periodStartISO })
+            .limit(1);
+
+          if (existing && existing.length > 0) {
+            // Already generated — advance to next period without inserting
+            const advancedDate = this.addPeriodToDate(periodStart, frequency);
+            currentRule = { ...currentRule, next_payment_date: advancedDate.toISOString() };
+            catchupCount++;
+            continue;
+          }
+
+          let amount = Number(rule.amount);
+          const startDateStr = rule.startDate ?? rule.start_date ?? this.toUTCDateString(periodStart);
+          const metadata: any = {
+            payout_type: 'recurring',
+            period_start: periodStartISO,
+            period_end: periodEnd.toISOString(),
+            frequency,
+            base_amount: rule.amount,
+            schedule_label: this.getScheduleLabel(rule),
+            start_date: typeof startDateStr === 'string' ? startDateStr.slice(0, 10) : this.toUTCDateString(periodStart),
+          };
+
+          if (member?.joined_at) {
+            const joinedAt = new Date(member.joined_at);
+            if (joinedAt > periodStart) {
+              const daysInPeriod = (periodEnd.getTime() - periodStart.getTime()) / (1000 * 60 * 60 * 24);
+              const daysWorked = (periodEnd.getTime() - joinedAt.getTime()) / (1000 * 60 * 60 * 24);
+              if (daysWorked > 0 && daysInPeriod > 0) {
+                amount = rule.amount * (daysWorked / daysInPeriod);
+                metadata.is_prorated = true;
+                metadata.proration_factor = daysWorked / daysInPeriod;
+                metadata.days_worked = daysWorked;
+                metadata.days_in_period = daysInPeriod;
+              }
             }
           }
+
+          const { error: insertError } = await service
+            .from('payout_lines')
+            .insert({
+              project_id: projectId,
+              video_id: null,
+              contributor_id: null,
+              freelancer_user_id: member.user_id,
+              video_title: null,
+              freelancer_email: user.email,
+              freelancer_name: user.full_name,
+              amount,
+              currency: rule.currency || 'USD',
+              rate_source: 'profile',
+              payment_profile_id: null,
+              status: 'pending_approval',
+              needs_rate: false,
+              metadata,
+              created_at: new Date().toISOString(),
+            });
+
+          if (insertError) break;
+
+          generated++;
+          const newNextDate = this.addPeriodToDate(periodStart, frequency);
+          currentRule = { ...currentRule, next_payment_date: newNextDate.toISOString() };
+          catchupCount++;
         }
 
-        const { error: insertError } = await service
-          .from('payout_lines')
-          .insert({
-            project_id: projectId,
-            video_id: null,
-            contributor_id: null,
-            freelancer_user_id: member.user_id,
-            video_title: null,
-            freelancer_email: user.email,
-            freelancer_name: user.full_name,
-            amount,
-            currency: rule.currency || 'USD',
-            rate_source: 'profile',
-            payment_profile_id: null,
-            status: 'pending_approval',
-            needs_rate: false,
-            metadata,
-            created_at: new Date().toISOString(),
-          });
-
-        if (insertError) {
-          newConfigs.push(rule);
-          continue;
-        }
-
-        generated++;
-        const newNextDate = this.addPeriodToDate(periodStart, frequency);
-        newConfigs.push({ ...rule, next_payment_date: newNextDate.toISOString() });
+        newConfigs.push(currentRule);
       }
 
       const configsChanged = configs.some((c: any, i: number) => newConfigs[i]?.next_payment_date !== c?.next_payment_date);
