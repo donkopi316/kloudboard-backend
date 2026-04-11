@@ -18,6 +18,21 @@ export interface SendPayoutNotificationEmailParams {
   projectName: string;
   date: string;
   payoutLineId: string;
+  /** When set, "View in Dashboard" links to /economy?projectId=&payoutLineId= */
+  projectId?: string;
+}
+
+export interface SendPayoutLinkCreatedEmailParams {
+  to: string;
+  recipientName?: string;
+  amount: string;
+  projectName: string;
+  projectId: string;
+  payoutLineId: string;
+  /** Dots claim URL when returned by API */
+  dotsClaimUrl?: string | null;
+  /** True when freelancer has not completed Dots bank onboarding yet */
+  firstPayoutSetup: boolean;
 }
 
 export interface SendPayoutLinkUnclaimedReminderEmailParams {
@@ -28,6 +43,8 @@ export interface SendPayoutLinkUnclaimedReminderEmailParams {
   payoutLineId: string;
   /** Claim URL from Dots when available */
   dotsLinkUrl?: string;
+  /** When set, "Open Kloudboard" links to /economy?projectId=&payoutLineId= */
+  projectId?: string;
 }
 
 @Injectable()
@@ -185,7 +202,7 @@ export class EmailService {
     data?: unknown;
     error?: unknown;
   }> {
-    const { to, recipientName, amount, projectName, date, payoutLineId } = params;
+    const { to, recipientName, amount, projectName, date, payoutLineId, projectId } = params;
 
     if (!this.resend) {
       console.error('[EmailService] RESEND_API_KEY not set; skipping payout notification email');
@@ -201,19 +218,47 @@ export class EmailService {
 
     const greeting = recipientName ? `Hi ${recipientName},` : 'Hi,';
     const appUrl = this.config.get<string>('APP_URL') ?? this.config.get<string>('FRONTEND_URL') ?? 'http://localhost:3000';
-    const dashboardLink = `${appUrl.replace(/\/$/, '')}/economy`;
+    const base = appUrl.replace(/\/$/, '');
+    const dashboardLink =
+      projectId?.trim()
+        ? `${base}/economy?${new URLSearchParams({
+            projectId: projectId.trim(),
+            payoutLineId: payoutLineId.trim(),
+          }).toString()}`
+        : `${base}/economy`;
+
+    const allowWithoutInvoice =
+      this.config.get<string>('PAYOUT_EMAIL_ALLOW_WITHOUT_INVOICE')?.trim() === '1';
 
     let pdfBuffer: Buffer | null = null;
-    try {
-      pdfBuffer = await generateInvoicePdf({
-        recipientName: recipientName ?? 'Recipient',
-        amount,
-        projectName,
-        date,
-        referenceId: payoutLineId.slice(0, 8).toUpperCase(),
-      });
-    } catch (pdfErr) {
-      console.warn('[EmailService] PDF invoice generation failed, sending email without attachment:', pdfErr);
+    const lastPdfErr: unknown[] = [];
+    for (let attempt = 0; attempt < 3 && !pdfBuffer; attempt++) {
+      try {
+        pdfBuffer = await generateInvoicePdf({
+          recipientName: recipientName ?? 'Recipient',
+          amount,
+          projectName,
+          date,
+          referenceId: payoutLineId.slice(0, 8).toUpperCase(),
+        });
+      } catch (pdfErr) {
+        lastPdfErr.push(pdfErr);
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+        }
+      }
+    }
+
+    if (!pdfBuffer && !allowWithoutInvoice) {
+      console.error(
+        '[EmailService] Invoice PDF required but generation failed after retries',
+        lastPdfErr[lastPdfErr.length - 1],
+      );
+      return { success: false, error: 'invoice_pdf_failed' };
+    }
+
+    if (!pdfBuffer && allowWithoutInvoice) {
+      console.warn('[EmailService] PAYOUT_EMAIL_ALLOW_WITHOUT_INVOICE=1: sending payout email without PDF');
     }
 
     const attachments: { filename: string; content: Buffer }[] = [];
@@ -252,7 +297,7 @@ export class EmailService {
                     <tr>
                       <td style="padding:0 32px 24px">
                         <p style="font-size:14px;color:#374151;margin:0 0 16px">${greeting}</p>
-                        <p style="font-size:14px;color:#374151;margin:0 0 24px">A payment has been sent to your default payout method. The funds should arrive according to your payment provider's processing times.${pdfBuffer ? ' An invoice is attached to this email for your records.' : ''}</p>
+                        <p style="font-size:14px;color:#374151;margin:0 0 24px">A payment has been sent to your default payout method. The funds should arrive according to your payment provider's processing times.${pdfBuffer ? ' An invoice is attached to this email for your records.' : allowWithoutInvoice ? ' (Invoice PDF could not be generated; contact support if you need a copy.)' : ''}</p>
                         <table width="100%" border="0" cellpadding="0" cellspacing="0" style="background-color:#f9fafb;border-radius:8px;border:1px solid #e5e7eb">
                           <tbody>
                             <tr>
@@ -317,12 +362,103 @@ export class EmailService {
   }
 
   /**
+   * Kloudboard notice when a Dots payout link is issued (link_sent). The payment partner may also email the recipient.
+   */
+  async sendPayoutLinkCreatedEmail(
+    params: SendPayoutLinkCreatedEmailParams,
+  ): Promise<{ success: boolean; data?: unknown; error?: unknown }> {
+    const {
+      to,
+      recipientName,
+      amount,
+      projectName,
+      projectId,
+      payoutLineId,
+      dotsClaimUrl,
+      firstPayoutSetup,
+    } = params;
+
+    if (!this.resend) {
+      console.error('[EmailService] RESEND_API_KEY not set; skipping payout link created email');
+      return { success: false, error: 'Email not configured' };
+    }
+
+    const fromName = this.config.get<string>('RESEND_FROM_NAME') ?? 'kloudboard';
+    const fromEmail = this.config.get<string>('RESEND_FROM_EMAIL');
+    if (!fromEmail) {
+      console.error('[EmailService] RESEND_FROM_EMAIL not set; skipping payout link created email');
+      return { success: false, error: 'From email not configured' };
+    }
+
+    const greeting = recipientName ? `Hi ${recipientName},` : 'Hi,';
+    const appUrl = this.config.get<string>('APP_URL') ?? this.config.get<string>('FRONTEND_URL') ?? 'http://localhost:3000';
+    const base = appUrl.replace(/\/$/, '');
+    const dashboardLink = `${base}/economy?${new URLSearchParams({
+      projectId: projectId.trim(),
+      payoutLineId: payoutLineId.trim(),
+    }).toString()}`;
+
+    const subject = firstPayoutSetup
+      ? `Complete payout setup to receive ${amount} from ${projectName}`
+      : `Payment link ready: ${amount} from ${projectName}`;
+
+    const mainCopy = firstPayoutSetup
+      ? `A payment of <strong>${amount}</strong> from <strong>${projectName}</strong> is ready. Complete your payout setup using the link below so we can send your funds.`
+      : `A payment of <strong>${amount}</strong> from <strong>${projectName}</strong> is ready to claim.`;
+
+    const claimBlock = dotsClaimUrl?.trim()
+      ? `<div style="text-align:center;margin:24px 0"><a href="${dotsClaimUrl.trim()}" style="display:inline-block;padding:10px 24px;background-color:#111827;color:#ffffff;font-size:14px;font-weight:500;text-decoration:none;border-radius:8px">${firstPayoutSetup ? 'Set up payout' : 'Claim payment'}</a></div>`
+      : `<p style="font-size:14px;color:#6b7280;margin:16px 0 0">Check your inbox for a message from our payment partner with your claim link, or open Kloudboard below.</p>`;
+
+    try {
+      const { data, error } = await this.resend.emails.send({
+        from: `${fromName} <${fromEmail}>`,
+        to: [to],
+        subject,
+        html: `
+        <!DOCTYPE html>
+        <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+        <body style="font-family:ui-sans-serif,system-ui,sans-serif;margin:0;background-color:#f9fafb;padding:2rem 0">
+          <table align="center" width="100%" style="max-width:480px;margin:0 auto">
+            <tr><td style="padding:0 1rem">
+              <table width="100%" style="background-color:#fff;border-radius:12px;border:1px solid #e5e7eb">
+                <tr><td style="padding:28px 28px 8px;text-align:center">
+                  <h1 style="font-size:18px;font-weight:600;color:#111827;margin:0">${firstPayoutSetup ? 'Payout setup required' : 'Payment link ready'}</h1>
+                </td></tr>
+                <tr><td style="padding:0 28px 20px">
+                  <p style="font-size:14px;color:#374151;margin:0 0 12px">${greeting}</p>
+                  <p style="font-size:14px;color:#374151;margin:0 0 8px">${mainCopy}</p>
+                  ${claimBlock}
+                  <p style="font-size:13px;color:#6b7280;margin:16px 0 0">Reference: ${payoutLineId.slice(0, 8)}</p>
+                  <div style="text-align:center;margin:20px 0 0">
+                    <a href="${dashboardLink}" style="font-size:13px;color:#2563eb">Open in Kloudboard</a>
+                  </div>
+                </td></tr>
+              </table>
+              <p style="text-align:center;font-size:12px;color:#9ca3af;margin:16px 0 0">Sent by ${fromName}</p>
+            </td></tr>
+          </table>
+        </body></html>`,
+      });
+
+      if (error) {
+        console.error('[EmailService] Error sending payout link created email:', error);
+        return { success: false, error };
+      }
+      return { success: true, data };
+    } catch (error) {
+      console.error('[EmailService] Error in sendPayoutLinkCreatedEmail:', error);
+      return { success: false, error };
+    }
+  }
+
+  /**
    * Kloudboard follow-up when a Dots payout link has not been claimed after the configured delay.
    */
   async sendPayoutLinkUnclaimedReminderEmail(
     params: SendPayoutLinkUnclaimedReminderEmailParams,
   ): Promise<{ success: boolean; data?: unknown; error?: unknown }> {
-    const { to, recipientName, amount, projectName, payoutLineId, dotsLinkUrl } = params;
+    const { to, recipientName, amount, projectName, payoutLineId, dotsLinkUrl, projectId } = params;
 
     if (!this.resend) {
       console.error('[EmailService] RESEND_API_KEY not set; skipping unclaimed payout link reminder');
@@ -338,7 +474,14 @@ export class EmailService {
 
     const greeting = recipientName ? `Hi ${recipientName},` : 'Hi,';
     const appUrl = this.config.get<string>('APP_URL') ?? this.config.get<string>('FRONTEND_URL') ?? 'http://localhost:3000';
-    const dashboardLink = `${appUrl.replace(/\/$/, '')}/economy`;
+    const base = appUrl.replace(/\/$/, '');
+    const dashboardLink =
+      projectId?.trim()
+        ? `${base}/economy?${new URLSearchParams({
+            projectId: projectId.trim(),
+            payoutLineId: payoutLineId.trim(),
+          }).toString()}`
+        : `${base}/economy`;
     const cta = dotsLinkUrl
       ? `<a href="${dotsLinkUrl}" style="display:inline-block;padding:10px 24px;background-color:#111827;color:#ffffff;font-size:14px;font-weight:500;text-decoration:none;border-radius:8px">Claim your payment</a>`
       : `<p style="font-size:14px;color:#6b7280;margin:0">Use the link in the original email from our payment partner to claim this payment.</p>`;

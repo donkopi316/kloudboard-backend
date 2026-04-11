@@ -1,7 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-
-const DEFAULT_API_BASE_URL = 'https://api.dots.dev/api/v2';
+import { DotsHttpClient } from './dots-http.client';
 
 /** Dots API expects country_code as 1–3 digit string (E.164 dial code). Map ISO alpha-2 to dial code. */
 const ALPHA2_TO_DIAL_CODE: Record<string, string> = {
@@ -81,7 +80,6 @@ export interface CreatePayoutLinkParams {
   recipientEmail: string;
   recipientFirstName?: string;
   recipientLastName?: string;
-  externalId?: string;
 }
 
 export interface CreatePayoutLinkResult {
@@ -168,38 +166,26 @@ export interface DotsUserAddressParams {
 @Injectable()
 export class DotsService {
   private readonly logger = new Logger(DotsService.name);
+  /** Retained for DOTS_APP_ID fallbacks and legacy call sites. */
   private readonly clientId: string;
-  private readonly apiKey: string;
-  private readonly baseUrl: string;
-  private readonly authHeader: string;
-  /** Organization-scoped auth (for routes like apps/deposit). Built when DOTS_ORG_* are set. */
-  private readonly orgAuthHeader: string;
 
-  constructor(private readonly configService: ConfigService) {
+  constructor(
+    private readonly configService: ConfigService,
+    private readonly http: DotsHttpClient,
+  ) {
     this.clientId = this.configService.get<string>('DOTS_CLIENT_ID') ?? '';
-    this.apiKey = this.configService.get<string>('DOTS_API_KEY') ?? '';
-    this.baseUrl =
-      this.configService.get<string>('DOTS_API_BASE_URL') ?? DEFAULT_API_BASE_URL;
+  }
 
-    if (!this.clientId || !this.apiKey) {
-      this.authHeader = '';
-    } else {
-      const credentials = Buffer.from(`${this.clientId}:${this.apiKey}`).toString(
-        'base64',
-      );
-      this.authHeader = `Basic ${credentials}`;
-    }
+  private get authHeader(): string {
+    return this.http.getAppAuthHeader();
+  }
 
-    const orgClientId = this.configService.get<string>('DOTS_ORG_CLIENT_ID') ?? '';
-    const orgApiKey = this.configService.get<string>('DOTS_ORG_API_KEY') ?? '';
-    if (!orgClientId || !orgApiKey) {
-      this.orgAuthHeader = '';
-    } else {
-      const orgCredentials = Buffer.from(`${orgClientId}:${orgApiKey}`).toString(
-        'base64',
-      );
-      this.orgAuthHeader = `Basic ${orgCredentials}`;
-    }
+  private get orgAuthHeader(): string {
+    return this.http.getOrgAuthHeader();
+  }
+
+  private get baseUrl(): string {
+    return this.http.getBaseUrl();
   }
 
   /**
@@ -218,7 +204,6 @@ export class DotsService {
     const [firstName, ...lastParts] = (params.recipientFirstName ?? '').trim().split(/\s+/);
     const lastName = params.recipientLastName ?? (lastParts.length ? lastParts.join(' ') : '');
 
-    // Dots API v2 create payout-link does not allow 'external_id'; only documented fields are accepted.
     const body: Record<string, unknown> = {
       amount: params.amountCents,
       delivery: { method: 'email' },
@@ -229,26 +214,10 @@ export class DotsService {
       },
     };
 
-    const url = `${this.baseUrl.replace(/\/$/, '')}/payout-links`;
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: this.authHeader,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    });
+    const response = await this.http.postAppJson('/payout-links', body);
 
     if (!response.ok) {
-      const text = await response.text();
-      let message: string;
-      try {
-        const json = JSON.parse(text);
-        message =
-          json.message ?? json.error ?? JSON.stringify(json);
-      } catch {
-        message = text || response.statusText;
-      }
+      const message = await DotsHttpClient.parseErrorBody(response);
       throw new Error(
         `Dots create payout link failed (${response.status}): ${message}`,
       );
@@ -268,28 +237,20 @@ export class DotsService {
   async getPayoutLink(
     payoutLinkId: string,
   ): Promise<{ id: string; status?: string; url?: string }> {
-    if (!this.authHeader || !payoutLinkId?.trim()) {
-      return { id: payoutLinkId ?? '', status: undefined };
+    if (!this.authHeader) {
+      throw new Error(
+        'Dots is not configured: set DOTS_CLIENT_ID and DOTS_API_KEY in .env',
+      );
     }
-    const url = `${this.baseUrl.replace(/\/$/, '')}/payout-links/${encodeURIComponent(payoutLinkId.trim())}`;
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Authorization: this.authHeader,
-        'Content-Type': 'application/json',
-      },
-    });
+    if (!payoutLinkId?.trim()) {
+      throw new Error('payoutLinkId is required for getPayoutLink');
+    }
+    const response = await this.http.getApp(
+      `/payout-links/${encodeURIComponent(payoutLinkId.trim())}`,
+    );
     if (!response.ok) {
-      const text = await response.text();
-      try {
-        const json = JSON.parse(text);
-        throw new Error(
-          `Dots get payout link failed (${response.status}): ${json.message ?? json.error ?? JSON.stringify(json)}`,
-        );
-      } catch (e) {
-        if (e instanceof Error && e.message.startsWith('Dots get')) throw e;
-        throw new Error(`Dots get payout link failed (${response.status}): ${text || response.statusText}`);
-      }
+      const message = await DotsHttpClient.parseErrorBody(response);
+      throw new Error(`Dots get payout link failed (${response.status}): ${message}`);
     }
     const data = (await response.json()) as { id?: string; status?: string; url?: string };
     return { id: data?.id ?? payoutLinkId, status: data?.status, url: data?.url };
@@ -326,25 +287,10 @@ export class DotsService {
       body.delivery = { message: params.message.trim() };
     }
 
-    const url = `${this.baseUrl.replace(/\/$/, '')}/payouts/send-payout`;
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: this.authHeader,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    });
+    const response = await this.http.postAppJson('/payouts/send-payout', body);
 
     if (!response.ok) {
-      const text = await response.text();
-      let message: string;
-      try {
-        const json = JSON.parse(text);
-        message = json.message ?? json.error ?? JSON.stringify(json);
-      } catch {
-        message = text || response.statusText;
-      }
+      const message = await DotsHttpClient.parseErrorBody(response);
       throw new Error(
         `Dots send payout failed (${response.status}): ${message}`,
       );

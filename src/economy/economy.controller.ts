@@ -317,7 +317,7 @@ export class EconomyController {
         req.user.userId,
         body.payout_line_ids,
         accessToken,
-        body.payment_method ?? 'dots',
+        body.payment_method ?? 'wallet',
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to execute payouts';
@@ -371,6 +371,27 @@ export class EconomyController {
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to execute card payout';
+      const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Get('payout-lines/:payoutLineId/claim-url')
+  async getPayoutLineClaimUrl(
+    @Param('projectId') projectId: string,
+    @Param('payoutLineId') payoutLineId: string,
+    @Request() req: any,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.economyService.getPayoutLineClaimUrl(
+        projectId,
+        req.user.userId,
+        payoutLineId,
+        accessToken,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to get claim URL';
       const status = error instanceof HttpException ? error.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
       throw new HttpException(message, status);
     }

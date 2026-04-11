@@ -100,6 +100,7 @@ export class PayoutLinkRemindersService {
         projectName,
         payoutLineId: r.id,
         dotsLinkUrl: linkUrl,
+        projectId: r.project_id,
       });
 
       if (result.success) {

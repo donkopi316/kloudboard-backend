@@ -4,11 +4,15 @@ import Stripe from 'stripe';
 import { SupabaseService } from '../supabase/supabase.service';
 import { DotsService } from '../dots/dots.service';
 
-export type DepositMethod = 'bank_transfer' | 'card' | 'payout';
+export type DepositMethod = 'bank_transfer' | 'card' | 'payout' | 'payout_ledger';
+
+/** Deposit methods that count toward withdrawable balance (excludes ledger-only Dots-settled rows). */
+export const WITHDRAWABLE_DEPOSIT_METHODS: DepositMethod[] = ['bank_transfer', 'card', 'payout'];
 
 export interface CreateDepositParams {
   amountCents: number;
-  method: DepositMethod;
+  /** Owner add-funds only; freelancer accrual uses service inserts on `wallet_deposits`. */
+  method: 'bank_transfer' | 'card';
   note?: string;
 }
 
@@ -532,13 +536,19 @@ export class WalletService {
 
   /**
    * Get user wallet balance in cents.
-   * Balance = sum(completed deposits) - sum(completed/pending withdrawals) - sum(payout debits).
+   * Balance = sum(completed withdrawable deposits) - sum(completed/pending withdrawals) - sum(payout debits).
+   * Excludes `payout_ledger` (Dots-settled earnings shown in history but not withdrawable again).
    */
   async getBalance(userId: string): Promise<number> {
     const service = this.supabaseService.getServiceClient();
 
     const [depositsRes, withdrawalsRes, debitsRes] = await Promise.all([
-      service.from('wallet_deposits').select('amount_cents').eq('user_id', userId).eq('status', 'completed'),
+      service
+        .from('wallet_deposits')
+        .select('amount_cents')
+        .eq('user_id', userId)
+        .eq('status', 'completed')
+        .in('method', WITHDRAWABLE_DEPOSIT_METHODS),
       service.from('wallet_withdrawals').select('amount_cents').eq('user_id', userId).in('status', ['completed', 'pending']),
       service.from('wallet_payout_debits').select('amount_cents').eq('user_id', userId),
     ]);
