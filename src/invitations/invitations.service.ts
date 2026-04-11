@@ -4,10 +4,14 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
+import { StripeService } from '../stripe/stripe.service';
 
 @Injectable()
 export class InvitationsService {
-  constructor(private supabaseService: SupabaseService) { }
+  constructor(
+    private supabaseService: SupabaseService,
+    private stripeService: StripeService,
+  ) { }
 
 
   /**
@@ -157,6 +161,14 @@ export class InvitationsService {
 
       if (teamError) {
         throw new Error(`Failed to add team member: ${teamError.message}`);
+      }
+
+      // Update Stripe seat count if project owner has PRO subscription
+      const roleTier = (memberPayload.role_tier as string) || '';
+      if (roleTier !== 'guest') {
+        this.stripeService.syncSeatsForProjectOwner(invitation.project_id).catch((err) => {
+          console.error('[Stripe] Failed to sync seats after invite accept:', err.message);
+        });
       }
     }
 

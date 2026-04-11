@@ -9,12 +9,16 @@ import {
 import { Request } from 'express';
 import { ConfigService } from '@nestjs/config';
 import Stripe from 'stripe';
+import { StripeService } from './stripe.service';
 
 @Controller('api/webhooks/stripe')
 export class StripeWebhookController {
   private readonly stripe: Stripe;
 
-  constructor(private readonly configService: ConfigService) {
+  constructor(
+    private readonly configService: ConfigService,
+    private readonly stripeService: StripeService,
+  ) {
     const secretKey = this.configService.get<string>('STRIPE_SECRET_KEY')?.trim();
     if (!secretKey) {
       throw new Error('STRIPE_SECRET_KEY must be set to use Stripe webhooks.');
@@ -57,27 +61,47 @@ export class StripeWebhookController {
 
     try {
       switch (event.type) {
+        case 'checkout.session.completed': {
+          const session = event.data.object as Stripe.Checkout.Session;
+          await this.stripeService.handleCheckoutCompleted(session);
+          break;
+        }
+
+        case 'customer.subscription.created':
+        case 'customer.subscription.updated': {
+          const sub = event.data.object as Stripe.Subscription;
+          await this.stripeService.handleSubscriptionCreatedOrUpdated(sub);
+          break;
+        }
+
+        case 'customer.subscription.deleted': {
+          const sub = event.data.object as Stripe.Subscription;
+          await this.stripeService.handleSubscriptionDeleted(sub);
+          break;
+        }
+
+        case 'invoice.payment_failed': {
+          const invoice = event.data.object as Stripe.Invoice;
+          await this.stripeService.handlePaymentFailed(invoice);
+          break;
+        }
+
         case 'payment_intent.succeeded': {
           const paymentIntent = event.data.object as Stripe.PaymentIntent;
-          const id = paymentIntent.id;
-          const amount = paymentIntent.amount;
-          const userId = (paymentIntent.metadata?.wallet_deposit_user_id as string | undefined)?.trim();
+          const userId = paymentIntent.metadata?.wallet_deposit_user_id?.trim();
           console.log('[Stripe webhook] payment_intent.succeeded', {
-            id,
-            amount,
+            id: paymentIntent.id,
+            amount: paymentIntent.amount,
             userId,
           });
           break;
         }
+
         default:
-          // eslint-disable-next-line no-console
           console.log('[Stripe webhook] Unhandled event type', event.type);
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Stripe webhook handler failed';
-      // Return 200 to Stripe to avoid repeated retries for application-level errors.
-      // Errors are logged for investigation.
-      // eslint-disable-next-line no-console
       console.error('[Stripe webhook] Handler error:', message);
       return { ok: false };
     }
@@ -85,4 +109,3 @@ export class StripeWebhookController {
     return { ok: true };
   }
 }
-

@@ -1,11 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
 
-const STORAGE_PER_ROLE = {
-  owner: 10 * 1024 * 1024 * 1024,
-  member: 10 * 1024 * 1024 * 1024,
-  guest: 0,
-} as const;
+const GB = 1024 * 1024 * 1024;
+
+const FREE_STORAGE_LIMIT = 10 * GB;       // 10 GB total for free plan
+const PRO_STORAGE_PER_SEAT = 50 * GB;     // 50 GB per seat on PRO
 
 const EXTRA_STORAGE_PACK = 1024 * 1024 * 1024 * 1024;
 
@@ -74,6 +73,27 @@ export class StorageService {
         teamCounts.owners = 1;
       }
 
+      // Check if project owner has PRO subscription
+      const serviceClient = this.supabaseService.getServiceClient();
+      const { data: project } = await serviceClient
+        .from('projects')
+        .select('user_id')
+        .eq('id', projectId)
+        .maybeSingle();
+
+      let isPro = false;
+      let seatCount = 0;
+      if (project?.user_id) {
+        const { data: owner } = await serviceClient
+          .from('users')
+          .select('subscription_status, seat_count')
+          .eq('id', project.user_id)
+          .maybeSingle();
+
+        isPro = owner?.subscription_status === 'active';
+        seatCount = owner?.seat_count ?? 0;
+      }
+
       let usedBytes = 0;
       try {
         const { data: files, error: filesError } = await supabase
@@ -89,26 +109,31 @@ export class StorageService {
       } catch (filesErr: any) {
       }
 
+      // Get storage add-on tier from the project owner's user record (set by Stripe webhook)
       let extraPacks = 0;
-      try {
-        const { data: packs, error: packsError } = await supabase
-          .from('storage_packs')
-          .select('count')
-          .eq('project_id', projectId)
-          .single();
+      if (project?.user_id) {
+        const { data: ownerStorage } = await serviceClient
+          .from('users')
+          .select('storage_tier')
+          .eq('id', project.user_id)
+          .maybeSingle();
 
-        if (!packsError && packs) {
-          extraPacks = packs.count || 0;
+        if (ownerStorage?.storage_tier) {
+          const tierMatch = ownerStorage.storage_tier.match(/^(\d+)tb$/);
+          if (tierMatch) {
+            extraPacks = parseInt(tierMatch[1], 10);
+          }
         }
-      } catch (packsErr: any) {
-        extraPacks = 0;
       }
 
-      const fromOwner = teamCounts.owners * STORAGE_PER_ROLE.owner;
-      const fromMembers = teamCounts.members * STORAGE_PER_ROLE.member;
+      const baseStorage = isPro
+        ? FREE_STORAGE_LIMIT + Math.max(seatCount, 1) * PRO_STORAGE_PER_SEAT
+        : FREE_STORAGE_LIMIT;
+      const fromOwner = isPro ? 0 : baseStorage; // for breakdown display
+      const fromMembers = isPro ? baseStorage : 0;
       const fromExtraPacks = extraPacks * EXTRA_STORAGE_PACK;
 
-      const limit = fromOwner + fromMembers + fromExtraPacks;
+      const limit = baseStorage + fromExtraPacks;
       const remaining = Math.max(0, limit - usedBytes);
       const percentUsed = limit > 0 ? Math.min(100, (usedBytes / limit) * 100) : 0;
 

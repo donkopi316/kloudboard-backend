@@ -77,7 +77,7 @@ export class ImportService {
 
     const params = new URLSearchParams({
       expiration: '1hour',
-      name: 'Kloudboard',
+      name: 'kloudboard',
       scope: 'read',
       response_type: 'token',
       key: this.trelloApiKey,

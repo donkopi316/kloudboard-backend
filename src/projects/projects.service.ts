@@ -9,6 +9,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { SupabaseService } from '../supabase/supabase.service';
 import { EmailService } from '../email/email.service';
 import { B2Service } from '../storage/b2.service';
+import { StripeService } from '../stripe/stripe.service';
 import { UpdateProjectDto } from './dto/update-project.dto';
 import { AddTeamMemberDto } from './dto/add-team-member.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
@@ -81,6 +82,7 @@ export class ProjectsService {
     private emailService: EmailService,
     private config: ConfigService,
     private b2Service: B2Service,
+    private stripeService: StripeService,
   ) { }
 
 
@@ -1427,6 +1429,11 @@ export class ProjectsService {
     if (error) {
       throw new Error(`Failed to remove team member: ${error.message}`);
     }
+
+    // Update Stripe seat count — credit prorated amount on next invoice
+    this.stripeService.syncSeatsForProjectOwner(projectId, true).catch((err) => {
+      console.error('[Stripe] Failed to sync seats after member removal:', err.message);
+    });
 
     return { success: true };
   }

@@ -51,6 +51,7 @@ export class B2Service {
     'audio/mpeg',
     'audio/wav',
     'audio/ogg',
+    'audio/webm',
   ]);
 
   constructor(private configService: ConfigService) {

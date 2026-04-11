@@ -34,7 +34,7 @@ function buildNotes(body: CreateTaskFromChatBody, projectId: string): string {
     }
   }
   lines.push('');
-  lines.push(`Source: Kloudboard project ${projectId}`);
+  lines.push(`Source: kloudboard project ${projectId}`);
   if (body.sourceMessageId) {
     lines.push(`Chat message id: ${body.sourceMessageId}`);
   }

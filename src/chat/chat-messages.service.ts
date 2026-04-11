@@ -100,6 +100,8 @@ export class ChatMessagesService {
         parent_id: createMessageDto.parent_id || null,
         created_at: new Date().toISOString(),
         client_id: createMessageDto.client_id || null,
+        type: createMessageDto.type || 'text',
+        voice_metadata: createMessageDto.voice_metadata || null,
       })
       .select();
 
@@ -131,6 +133,8 @@ export class ChatMessagesService {
           attachments: Array.isArray(messageData.attachments)
             ? messageData.attachments
             : undefined,
+          type: messageData.type || 'text',
+          voice_metadata: messageData.voice_metadata || undefined,
         },
       });
     } catch {

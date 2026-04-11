@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsArray } from 'class-validator';
+import { IsString, IsOptional, IsArray, IsObject, IsIn } from 'class-validator';
 
 export class CreateMessageDto {
   @IsString()
@@ -18,4 +18,17 @@ export class CreateMessageDto {
   @IsOptional()
   @IsString()
   client_id?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(['text', 'attachment', 'gif', 'voice'])
+  type?: string;
+
+  @IsOptional()
+  @IsObject()
+  voice_metadata?: {
+    url: string;
+    duration: number;
+    transcription?: string | null;
+  };
 }

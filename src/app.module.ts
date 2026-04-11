@@ -30,6 +30,8 @@ import { ParseTransactionModule } from "./parse-transaction/parse-transaction.mo
 import { UsersModule } from "./users/users.module";
 import { BoardTemplatesModule } from "./board-templates/board-templates.module";
 import { ImportModule } from "./import/import.module";
+import { StripeModule } from "./stripe/stripe.module";
+import { VoiceModule } from "./voice/voice.module";
 
 @Module({
   imports: [
@@ -70,6 +72,8 @@ import { ImportModule } from "./import/import.module";
     UsersModule,
     BoardTemplatesModule,
     ImportModule,
+    StripeModule,
+    VoiceModule,
   ],
   controllers: [TestController],
 })
