@@ -204,8 +204,7 @@ export class ProjectsService {
         ownerMap.set(id, {
           full_name:
             meta?.full_name?.trim() || prev.full_name?.trim() || null,
-          avatar_url:
-            prev.avatar_url || (meta?.avatar_url as string | undefined) || null,
+          avatar_url: prev.avatar_url ?? null,
           email: prev.email || user.email || null,
         });
       } catch {

@@ -4,11 +4,15 @@ import Stripe from 'stripe';
 import { SupabaseService } from '../supabase/supabase.service';
 import { DotsService } from '../dots/dots.service';
 
-export type DepositMethod = 'bank_transfer' | 'card' | 'payout';
+export type DepositMethod = 'bank_transfer' | 'card' | 'payout' | 'payout_ledger';
+
+/** Deposit methods that count toward withdrawable balance (excludes ledger-only Dots-settled rows). */
+export const WITHDRAWABLE_DEPOSIT_METHODS: DepositMethod[] = ['bank_transfer', 'card', 'payout'];
 
 export interface CreateDepositParams {
   amountCents: number;
-  method: DepositMethod;
+  /** Owner add-funds only; freelancer accrual uses service inserts on `wallet_deposits`. */
+  method: 'bank_transfer' | 'card';
   note?: string;
 }
 
@@ -532,13 +536,19 @@ export class WalletService {
 
   /**
    * Get user wallet balance in cents.
-   * Balance = sum(completed deposits) - sum(completed/pending withdrawals) - sum(payout debits).
+   * Balance = sum(completed withdrawable deposits) - sum(completed/pending withdrawals) - sum(payout debits).
+   * Excludes `payout_ledger` (Dots-settled earnings shown in history but not withdrawable again).
    */
   async getBalance(userId: string): Promise<number> {
     const service = this.supabaseService.getServiceClient();
 
     const [depositsRes, withdrawalsRes, debitsRes] = await Promise.all([
-      service.from('wallet_deposits').select('amount_cents').eq('user_id', userId).eq('status', 'completed'),
+      service
+        .from('wallet_deposits')
+        .select('amount_cents')
+        .eq('user_id', userId)
+        .eq('status', 'completed')
+        .in('method', WITHDRAWABLE_DEPOSIT_METHODS),
       service.from('wallet_withdrawals').select('amount_cents').eq('user_id', userId).in('status', ['completed', 'pending']),
       service.from('wallet_payout_debits').select('amount_cents').eq('user_id', userId),
     ]);
@@ -795,5 +805,92 @@ export class WalletService {
   async getAppAchStatus(userId: string): Promise<{ connected: boolean }> {
     const connected = await this.isAppAchLinkedForUser(userId);
     return { connected };
+  }
+
+  /**
+   * Freelancer withdraws accrued Kloudboard wallet balance to their Dots payout method (sendPayout).
+   */
+  async freelancerWithdrawViaDots(
+    userId: string,
+    amountCents: number,
+    note?: string,
+  ): Promise<WithdrawalRecord> {
+    if (!amountCents || amountCents <= 0) {
+      throw new BadRequestException('Amount must be a positive number');
+    }
+    const balance = await this.getBalance(userId);
+    if (balance < amountCents) {
+      throw new BadRequestException(
+        `Insufficient wallet balance. Available: $${(balance / 100).toFixed(2)}, required: $${(amountCents / 100).toFixed(2)}`,
+      );
+    }
+    const service = this.supabaseService.getServiceClient();
+    const { data: userRow, error: uerr } = await service
+      .from('users')
+      .select('dots_user_id, bank_details_completed_at')
+      .eq('id', userId)
+      .maybeSingle();
+    if (uerr || !userRow) {
+      throw new BadRequestException('User not found');
+    }
+    const dotsUserId = (userRow as { dots_user_id?: string | null }).dots_user_id?.trim();
+    const bankDone = (userRow as { bank_details_completed_at?: string | null }).bank_details_completed_at;
+    if (!dotsUserId || !bankDone) {
+      throw new BadRequestException(
+        'Complete your payout setup (Dots) before withdrawing.',
+      );
+    }
+
+    const { data: pendingRow, error: insErr } = await service
+      .from('wallet_withdrawals')
+      .insert({
+        user_id: userId,
+        amount_cents: amountCents,
+        note: note?.trim() || 'Withdrawal via Dots',
+        status: 'pending',
+      })
+      .select('id, user_id, amount_cents, note, status, created_at, dots_transfer_id')
+      .single();
+
+    if (insErr || !pendingRow) {
+      throw new InternalServerErrorException(
+        `Failed to record withdrawal: ${insErr?.message ?? 'unknown'}`,
+      );
+    }
+
+    const record = pendingRow as WithdrawalRecord;
+
+    try {
+      await this.dotsService.sendPayout({
+        dotsUserId,
+        amountCents,
+        message: note?.trim() || 'Withdrawal from Kloudboard wallet',
+      });
+      const { data: done, error: updErr } = await service
+        .from('wallet_withdrawals')
+        .update({ status: 'completed' })
+        .eq('id', record.id)
+        .eq('user_id', userId)
+        .select('id, user_id, amount_cents, note, status, created_at, dots_transfer_id')
+        .single();
+      if (updErr || !done) {
+        this.logger.error(
+          `Failed to mark freelancer withdrawal completed: ${updErr?.message ?? 'unknown'}`,
+        );
+        throw new InternalServerErrorException('Payout sent but failed to update withdrawal record');
+      }
+      return done as WithdrawalRecord;
+    } catch (err) {
+      await service
+        .from('wallet_withdrawals')
+        .update({ status: 'failed' })
+        .eq('id', record.id)
+        .eq('user_id', userId);
+      if (err instanceof BadRequestException || err instanceof InternalServerErrorException) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : 'Dots payout failed';
+      throw new BadRequestException(message);
+    }
   }
 }

@@ -22,21 +22,16 @@ export class EconomyDotsWebhookController {
     private readonly supabaseService: SupabaseService,
   ) { }
 
-  @Post('payout-link-claimed')
-  async payoutLinkClaimed(@Req() req: RawBodyRequest<Request>) {
-    const rawBody = req.rawBody;
-    const bodyStr =
-      rawBody instanceof Buffer ? rawBody.toString('utf8') : typeof rawBody === 'string' ? rawBody : null;
-
-    if (!bodyStr || bodyStr.length === 0) {
-      throw new HttpException(
-        'Missing request body',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
-
+  /**
+   * Verify Svix when DOTS_WEBHOOK_SECRET is set; otherwise require DOTS_ALLOW_UNSIGNED_WEBHOOKS
+   * for unsigned JSON (non-production), or reject in production without a secret.
+   */
+  private parseWebhookBody(req: RawBodyRequest<Request>, bodyStr: string): Record<string, unknown> {
     const webhookSecret = this.configService.get<string>('DOTS_WEBHOOK_SECRET')?.trim();
-    let body: Record<string, unknown>;
+    const allowUnsignedRaw = this.configService.get<string>('DOTS_ALLOW_UNSIGNED_WEBHOOKS')?.trim()?.toLowerCase();
+    const allowUnsigned =
+      allowUnsignedRaw === 'true' || allowUnsignedRaw === '1' || allowUnsignedRaw === 'yes';
+    const isProd = process.env.NODE_ENV === 'production';
 
     if (webhookSecret) {
       const headers: Record<string, string> = {
@@ -52,21 +47,48 @@ export class EconomyDotsWebhookController {
       }
       try {
         const wh = new Webhook(webhookSecret);
-        body = wh.verify(bodyStr, headers) as Record<string, unknown>;
+        return wh.verify(bodyStr, headers) as Record<string, unknown>;
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Invalid webhook signature';
         throw new HttpException(message, HttpStatus.UNAUTHORIZED);
       }
-    } else {
+    }
+
+    if (allowUnsigned) {
       try {
-        body = JSON.parse(bodyStr) as Record<string, unknown>;
+        return JSON.parse(bodyStr) as Record<string, unknown>;
       } catch {
-        throw new HttpException(
-          'Invalid JSON body',
-          HttpStatus.BAD_REQUEST,
-        );
+        throw new HttpException('Invalid JSON body', HttpStatus.BAD_REQUEST);
       }
     }
+
+    if (isProd) {
+      throw new HttpException(
+        'Dots webhooks require DOTS_WEBHOOK_SECRET in production. Set DOTS_ALLOW_UNSIGNED_WEBHOOKS=1 only for emergency debugging.',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    throw new HttpException(
+      'Set DOTS_WEBHOOK_SECRET (Svix signing) or DOTS_ALLOW_UNSIGNED_WEBHOOKS=true for local unsigned webhook testing.',
+      HttpStatus.UNAUTHORIZED,
+    );
+  }
+
+  @Post('payout-link-claimed')
+  async payoutLinkClaimed(@Req() req: RawBodyRequest<Request>) {
+    const rawBody = req.rawBody;
+    const bodyStr =
+      rawBody instanceof Buffer ? rawBody.toString('utf8') : typeof rawBody === 'string' ? rawBody : null;
+
+    if (!bodyStr || bodyStr.length === 0) {
+      throw new HttpException(
+        'Missing request body',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const body = this.parseWebhookBody(req, bodyStr);
 
     const payoutLinkId = this.extractPayoutLinkId(body);
     if (!payoutLinkId) {
@@ -103,35 +125,7 @@ export class EconomyDotsWebhookController {
       throw new HttpException('Missing request body', HttpStatus.BAD_REQUEST);
     }
 
-    const webhookSecret = this.configService.get<string>('DOTS_WEBHOOK_SECRET')?.trim();
-    let body: Record<string, unknown>;
-
-    if (webhookSecret) {
-      const headers: Record<string, string> = {
-        'svix-id': req.headers['svix-id'] as string,
-        'svix-timestamp': req.headers['svix-timestamp'] as string,
-        'svix-signature': req.headers['svix-signature'] as string,
-      };
-      if (!headers['svix-id'] || !headers['svix-timestamp'] || !headers['svix-signature']) {
-        throw new HttpException(
-          'Missing Svix headers (svix-id, svix-timestamp, svix-signature)',
-          HttpStatus.UNAUTHORIZED,
-        );
-      }
-      try {
-        const wh = new Webhook(webhookSecret);
-        body = wh.verify(bodyStr, headers) as Record<string, unknown>;
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'Invalid webhook signature';
-        throw new HttpException(message, HttpStatus.UNAUTHORIZED);
-      }
-    } else {
-      try {
-        body = JSON.parse(bodyStr) as Record<string, unknown>;
-      } catch {
-        throw new HttpException('Invalid JSON body', HttpStatus.BAD_REQUEST);
-      }
-    }
+    const body = this.parseWebhookBody(req, bodyStr);
 
     const kloudUserId = this.extractKloudUserId(body);
     if (!kloudUserId) {
@@ -170,35 +164,7 @@ export class EconomyDotsWebhookController {
       throw new HttpException('Missing request body', HttpStatus.BAD_REQUEST);
     }
 
-    const webhookSecret = this.configService.get<string>('DOTS_WEBHOOK_SECRET')?.trim();
-    let body: Record<string, unknown>;
-
-    if (webhookSecret) {
-      const headers: Record<string, string> = {
-        'svix-id': req.headers['svix-id'] as string,
-        'svix-timestamp': req.headers['svix-timestamp'] as string,
-        'svix-signature': req.headers['svix-signature'] as string,
-      };
-      if (!headers['svix-id'] || !headers['svix-timestamp'] || !headers['svix-signature']) {
-        throw new HttpException(
-          'Missing Svix headers (svix-id, svix-timestamp, svix-signature)',
-          HttpStatus.UNAUTHORIZED,
-        );
-      }
-      try {
-        const wh = new Webhook(webhookSecret);
-        body = wh.verify(bodyStr, headers) as Record<string, unknown>;
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'Invalid webhook signature';
-        throw new HttpException(message, HttpStatus.UNAUTHORIZED);
-      }
-    } else {
-      try {
-        body = JSON.parse(bodyStr) as Record<string, unknown>;
-      } catch {
-        throw new HttpException('Invalid JSON body', HttpStatus.BAD_REQUEST);
-      }
-    }
+    const body = this.parseWebhookBody(req, bodyStr);
 
     const { transferId, status } = this.extractTransferIdAndStatus(body);
     if (!transferId || !status) {

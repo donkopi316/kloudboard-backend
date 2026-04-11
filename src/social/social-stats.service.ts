@@ -1,9 +1,14 @@
-import { Injectable, Logger, HttpException, HttpStatus } from '@nestjs/common';
+import { Injectable, Logger, HttpException, HttpStatus, ForbiddenException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
 import { SupabaseService } from '../supabase/supabase.service';
+import { NangoService } from './nango.service';
 import { fetchSocialOutbound } from './social-outbound-fetch';
-import { formatTikTokReachabilityMessage } from './social-network-hints';
+import {
+  formatTikTokReachabilityMessage,
+  formatYouTubeReachabilityMessage,
+} from './social-network-hints';
+import { resolveInstagramGraphFromUserAccessToken } from './instagram-graph-resolve.util';
 import * as dns from 'node:dns/promises';
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -128,6 +133,14 @@ export class SocialStatsService {
   /** Per-user lock so only one Twitter stats refresh runs at a time (avoids duplicate 403s from concurrent requests). */
   private readonly twitterRefreshLocks = new Map<string, Promise<void>>();
 
+  /** PostgREST when `nango_*` columns were never migrated on the remote DB. */
+  private static isMissingNangoSocialColumnsError(message: string): boolean {
+    return (
+      /nango_connection_id|nango_provider_config_key/i.test(message) &&
+      /schema cache|does not exist|could not find/i.test(message)
+    );
+  }
+
   /**
    * Normalize snapshots to a stable UTC day boundary so charts don't shift by timezone.
    */
@@ -150,6 +163,7 @@ export class SocialStatsService {
   constructor(
     private readonly config: ConfigService,
     private readonly supabase: SupabaseService,
+    private readonly nangoService: NangoService,
   ) { }
 
   /**
@@ -196,10 +210,10 @@ export class SocialStatsService {
       userId,
       'youtube',
       projectId,
-      'id, refresh_token',
+      'id, refresh_token, nango_connection_id, nango_provider_config_key',
     );
 
-    if (connError || !connection?.refresh_token) {
+    if (connError || !connection) {
       this.logger.warn(`[refreshYouTubeStats] No YouTube connection for user ${userId}`);
       throw new HttpException(
         { error: 'no_connection', message: 'YouTube is not connected' },
@@ -207,66 +221,124 @@ export class SocialStatsService {
       );
     }
 
-    const ytConnectionId = connection.id as string;
-    const youtubeRefreshToken = connection.refresh_token as string;
+    const nangoId = connection.nango_connection_id as string | undefined;
+    const nangoKey = connection.nango_provider_config_key as string | undefined;
+    const hasNango = !!(nangoId && nangoKey);
+    const youtubeRefreshToken = connection.refresh_token as string | undefined;
+    const hasLegacy = !!youtubeRefreshToken;
 
-    const clientId = this.config.get<string>('GOOGLE_CLIENT_ID');
-    const clientSecret = this.config.get<string>('GOOGLE_CLIENT_SECRET');
-    if (!clientId || !clientSecret) {
+    if (!hasNango && !hasLegacy) {
+      this.logger.warn(`[refreshYouTubeStats] No YouTube credentials for user ${userId}`);
       throw new HttpException(
-        { error: 'not_configured', message: 'YouTube OAuth is not configured' },
-        HttpStatus.SERVICE_UNAVAILABLE,
+        { error: 'no_connection', message: 'YouTube is not connected' },
+        HttpStatus.BAD_REQUEST,
       );
     }
 
-    const body = new URLSearchParams({
-      client_id: clientId,
-      client_secret: clientSecret,
-      refresh_token: youtubeRefreshToken,
-      grant_type: 'refresh_token',
-    });
+    const ytConnectionId = connection.id as string;
+    let accessToken: string;
 
-    const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
-    });
-
-    if (!tokenRes.ok) {
-      const errText = await tokenRes.text();
-      const isRevoked =
-        tokenRes.status === 400 && /invalid_grant|revoked|expired/i.test(errText);
-      if (isRevoked) {
-        this.logger.debug(
-          `[refreshYouTubeStats] YouTube refresh token invalid or revoked (user should reconnect): ${errText.slice(0, 280)}`,
-        );
-      } else {
-        this.logger.warn(
-          `[refreshYouTubeStats] Token refresh failed: ${tokenRes.status} ${errText}`,
+    if (hasNango) {
+      try {
+        accessToken = await this.nangoService.getOAuth2AccessToken(nangoId!, nangoKey!);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        this.logger.warn(`[refreshYouTubeStats] Nango token failed: ${msg}`);
+        throw new HttpException(
+          {
+            error: 'token_refresh_failed',
+            message: 'Failed to get YouTube access from Nango. Reconnect your account.',
+          },
+          HttpStatus.UNAUTHORIZED,
         );
       }
-      throw new HttpException(
-        { error: 'token_refresh_failed', message: 'Failed to refresh YouTube token' },
-        HttpStatus.UNAUTHORIZED,
-      );
-    }
+    } else {
+      const clientId = this.config.get<string>('GOOGLE_CLIENT_ID');
+      const clientSecret = this.config.get<string>('GOOGLE_CLIENT_SECRET');
+      if (!clientId || !clientSecret) {
+        throw new HttpException(
+          { error: 'not_configured', message: 'YouTube OAuth is not configured' },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
 
-    const tokenData = (await tokenRes.json()) as { access_token?: string };
-    const accessToken = tokenData.access_token;
-    if (!accessToken) {
-      throw new HttpException(
-        { error: 'no_access_token', message: 'Failed to get YouTube access token' },
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
+      const body = new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        refresh_token: youtubeRefreshToken!,
+        grant_type: 'refresh_token',
+      });
+
+      const tokenRes = await (async () => {
+        try {
+          return await fetchSocialOutbound(GOOGLE_TOKEN_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: body.toString(),
+          });
+        } catch (e) {
+          const detail = describeFetchNetworkError(e);
+          this.logger.warn(`[refreshYouTubeStats] Token endpoint network error: ${detail}`);
+          throw new HttpException(
+            {
+              error: 'youtube_network_error',
+              message: formatYouTubeReachabilityMessage(detail),
+            },
+            HttpStatus.BAD_GATEWAY,
+          );
+        }
+      })();
+
+      if (!tokenRes.ok) {
+        const errText = await tokenRes.text();
+        const isRevoked =
+          tokenRes.status === 400 && /invalid_grant|revoked|expired/i.test(errText);
+        if (isRevoked) {
+          this.logger.debug(
+            `[refreshYouTubeStats] YouTube refresh token invalid or revoked (user should reconnect): ${errText.slice(0, 280)}`,
+          );
+        } else {
+          this.logger.warn(
+            `[refreshYouTubeStats] Token refresh failed: ${tokenRes.status} ${errText}`,
+          );
+        }
+        throw new HttpException(
+          { error: 'token_refresh_failed', message: 'Failed to refresh YouTube token' },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+
+      const tokenData = (await tokenRes.json()) as { access_token?: string };
+      accessToken = tokenData.access_token ?? '';
+      if (!accessToken) {
+        throw new HttpException(
+          { error: 'no_access_token', message: 'Failed to get YouTube access token' },
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
     }
 
     const channelsUrl = new URL(YOUTUBE_CHANNELS_URL);
     channelsUrl.searchParams.set('part', 'statistics,snippet');
     channelsUrl.searchParams.set('mine', 'true');
 
-    const channelsRes = await fetch(channelsUrl.toString(), {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    const channelsRes = await (async () => {
+      try {
+        return await fetchSocialOutbound(channelsUrl.toString(), {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+      } catch (e) {
+        const detail = describeFetchNetworkError(e);
+        this.logger.warn(`[refreshYouTubeStats] Channels endpoint network error: ${detail}`);
+        throw new HttpException(
+          {
+            error: 'youtube_network_error',
+            message: formatYouTubeReachabilityMessage(detail),
+          },
+          HttpStatus.BAD_GATEWAY,
+        );
+      }
+    })();
 
     if (!channelsRes.ok) {
       const errText = await channelsRes.text();
@@ -360,6 +432,12 @@ export class SocialStatsService {
       period_start: null,
       period_end: null,
       fetched_at: now,
+      // Shown under Analytics → Platform Performance → expanded "Native metrics" (source key hidden in UI).
+      platform_metrics: {
+        source: 'youtube_data_api',
+        metrics_scope: 'lifetime_channel_totals',
+        ...(channelId ? { channel_id: channelId } : {}),
+      },
     };
 
     const { error: insertSnapshotError } = await supabase
@@ -401,6 +479,315 @@ export class SocialStatsService {
   }
 
   /**
+   * Persist Nango connection ids after Connect UI success and run an initial stats refresh.
+   */
+  async linkYouTubeNangoConnection(
+    userId: string,
+    projectId: string | undefined,
+    nangoConnectionId: string,
+    providerConfigKey: string,
+  ): Promise<void> {
+    try {
+      await this.nangoService.assertConnectionBelongsToUserById(
+        nangoConnectionId,
+        providerConfigKey,
+        userId,
+        projectId,
+      );
+    } catch (e) {
+      if (e instanceof ForbiddenException) throw e;
+      const msg = e instanceof Error ? e.message : String(e);
+      this.logger.warn(`[linkYouTubeNangoConnection] Nango validation failed: ${msg}`);
+      throw new HttpException(
+        { error: 'nango_validation_failed', message: msg },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const supabase = this.supabase.getServiceClient();
+    const now = new Date().toISOString();
+    const pid = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
+
+    const row: Record<string, unknown> = {
+      user_id: userId,
+      platform: 'youtube',
+      nango_connection_id: nangoConnectionId,
+      nango_provider_config_key: providerConfigKey,
+      refresh_token: null,
+      access_token: null,
+      token_expires_at: null,
+      is_connected: true,
+      connection_error: null,
+      updated_at: now,
+      ...(pid ? { project_id: pid } : {}),
+    };
+
+    const { error: upsertError } = await supabase
+      .from('social_connections')
+      .upsert(row, { onConflict: 'user_id,platform,project_id' });
+
+    if (upsertError) {
+      this.logger.warn(`[linkYouTubeNangoConnection] upsert: ${upsertError.message}`);
+      if (SocialStatsService.isMissingNangoSocialColumnsError(upsertError.message)) {
+        throw new HttpException(
+          {
+            error: 'schema_migration_required',
+            message:
+              'Database is missing Nango columns on social_connections. In Supabase → SQL Editor, run scripts/run-in-supabase-sql-editor-nango-columns.sql (or migration 20260404120000_add_nango_to_social_connections.sql), then retry.',
+          },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      throw new HttpException(
+        { error: 'save_failed', message: upsertError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await this.refreshYouTubeStats(userId, pid);
+  }
+
+  /**
+   * Persist Nango connection ids after Connect UI success and run an initial X stats refresh.
+   */
+  async linkTwitterNangoConnection(
+    userId: string,
+    projectId: string | undefined,
+    nangoConnectionId: string,
+    providerConfigKey: string,
+  ): Promise<void> {
+    try {
+      await this.nangoService.assertConnectionBelongsToUserById(
+        nangoConnectionId,
+        providerConfigKey,
+        userId,
+        projectId,
+      );
+    } catch (e) {
+      if (e instanceof ForbiddenException) throw e;
+      const msg = e instanceof Error ? e.message : String(e);
+      this.logger.warn(`[linkTwitterNangoConnection] Nango validation failed: ${msg}`);
+      throw new HttpException(
+        { error: 'nango_validation_failed', message: msg },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const supabase = this.supabase.getServiceClient();
+    const now = new Date().toISOString();
+    const pid = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
+
+    const row: Record<string, unknown> = {
+      user_id: userId,
+      platform: 'twitter',
+      nango_connection_id: nangoConnectionId,
+      nango_provider_config_key: providerConfigKey,
+      refresh_token: null,
+      access_token: null,
+      token_expires_at: null,
+      is_connected: true,
+      connection_error: null,
+      updated_at: now,
+      ...(pid ? { project_id: pid } : {}),
+    };
+
+    const { error: upsertError } = await supabase
+      .from('social_connections')
+      .upsert(row, { onConflict: 'user_id,platform,project_id' });
+
+    if (upsertError) {
+      this.logger.warn(`[linkTwitterNangoConnection] upsert: ${upsertError.message}`);
+      if (SocialStatsService.isMissingNangoSocialColumnsError(upsertError.message)) {
+        throw new HttpException(
+          {
+            error: 'schema_migration_required',
+            message:
+              'Database is missing Nango columns on social_connections. In Supabase → SQL Editor, run scripts/run-in-supabase-sql-editor-nango-columns.sql (or migration 20260404120000_add_nango_to_social_connections.sql), then retry.',
+          },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      throw new HttpException(
+        { error: 'save_failed', message: upsertError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await this.refreshTwitterStats(userId, { force: true, projectId: pid });
+  }
+
+  /**
+   * Persist Nango connection ids after Connect UI success and run an initial TikTok stats refresh.
+   */
+  async linkTikTokNangoConnection(
+    userId: string,
+    projectId: string | undefined,
+    nangoConnectionId: string,
+    providerConfigKey: string,
+  ): Promise<void> {
+    try {
+      await this.nangoService.assertConnectionBelongsToUserById(
+        nangoConnectionId,
+        providerConfigKey,
+        userId,
+        projectId,
+      );
+    } catch (e) {
+      if (e instanceof ForbiddenException) throw e;
+      const msg = e instanceof Error ? e.message : String(e);
+      this.logger.warn(`[linkTikTokNangoConnection] Nango validation failed: ${msg}`);
+      throw new HttpException(
+        { error: 'nango_validation_failed', message: msg },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const supabase = this.supabase.getServiceClient();
+    const now = new Date().toISOString();
+    const pid = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
+
+    const row: Record<string, unknown> = {
+      user_id: userId,
+      platform: 'tiktok',
+      nango_connection_id: nangoConnectionId,
+      nango_provider_config_key: providerConfigKey,
+      refresh_token: null,
+      access_token: null,
+      token_expires_at: null,
+      is_connected: true,
+      connection_error: null,
+      updated_at: now,
+      ...(pid ? { project_id: pid } : {}),
+    };
+
+    const { error: upsertError } = await supabase
+      .from('social_connections')
+      .upsert(row, { onConflict: 'user_id,platform,project_id' });
+
+    if (upsertError) {
+      this.logger.warn(`[linkTikTokNangoConnection] upsert: ${upsertError.message}`);
+      if (SocialStatsService.isMissingNangoSocialColumnsError(upsertError.message)) {
+        throw new HttpException(
+          {
+            error: 'schema_migration_required',
+            message:
+              'Database is missing Nango columns on social_connections. In Supabase → SQL Editor, run scripts/run-in-supabase-sql-editor-nango-columns.sql (or migration 20260404120000_add_nango_to_social_connections.sql), then retry.',
+          },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      throw new HttpException(
+        { error: 'save_failed', message: upsertError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await this.refreshTikTokStats(userId, pid);
+  }
+
+  /**
+   * Persist Nango connection ids after Connect UI success and run an initial Instagram stats refresh.
+   */
+  async linkInstagramNangoConnection(
+    userId: string,
+    projectId: string | undefined,
+    nangoConnectionId: string,
+    providerConfigKey: string,
+  ): Promise<void> {
+    try {
+      await this.nangoService.assertConnectionBelongsToUserById(
+        nangoConnectionId,
+        providerConfigKey,
+        userId,
+        projectId,
+      );
+    } catch (e) {
+      if (e instanceof ForbiddenException) throw e;
+      const msg = e instanceof Error ? e.message : String(e);
+      this.logger.warn(`[linkInstagramNangoConnection] Nango validation failed: ${msg}`);
+      throw new HttpException(
+        { error: 'nango_validation_failed', message: msg },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    let userToken: string;
+    try {
+      userToken = await this.nangoService.getOAuth2AccessToken(nangoConnectionId, providerConfigKey);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.logger.warn(`[linkInstagramNangoConnection] Nango token failed: ${msg}`);
+      throw new HttpException(
+        { error: 'token_failed', message: 'Failed to get Meta access from Nango. Reconnect your account.' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const resolved = await resolveInstagramGraphFromUserAccessToken(userToken);
+    if (!resolved.ok) {
+      const status =
+        resolved.code === 'instagram_api_error' ? HttpStatus.BAD_GATEWAY : HttpStatus.BAD_REQUEST;
+      throw new HttpException({ error: resolved.code, message: resolved.message }, status);
+    }
+
+    const {
+      metaFacebookUserId,
+      pageAccessToken,
+      instagramBusinessId,
+      igProfile,
+    } = resolved.data;
+
+    const supabase = this.supabase.getServiceClient();
+    const now = new Date().toISOString();
+    const pid = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
+
+    const row: Record<string, unknown> = {
+      user_id: userId,
+      platform: 'instagram',
+      nango_connection_id: nangoConnectionId,
+      nango_provider_config_key: providerConfigKey,
+      refresh_token: null,
+      access_token: null,
+      token_expires_at: null,
+      is_connected: true,
+      connection_error: null,
+      updated_at: now,
+      last_sync_at: now,
+      ...(instagramBusinessId && { platform_user_id: instagramBusinessId }),
+      ...(metaFacebookUserId && { meta_facebook_user_id: metaFacebookUserId }),
+      ...(igProfile.username && { platform_username: igProfile.username }),
+      ...(igProfile.name && { platform_display_name: igProfile.name }),
+      ...(igProfile.profile_picture_url && { platform_avatar_url: igProfile.profile_picture_url }),
+      ...(igProfile.username && { channel_url: `https://www.instagram.com/${igProfile.username}` }),
+      ...(pid ? { project_id: pid } : {}),
+    };
+
+    const { error: upsertError } = await supabase
+      .from('social_connections')
+      .upsert(row, { onConflict: 'user_id,platform,project_id' });
+
+    if (upsertError) {
+      this.logger.warn(`[linkInstagramNangoConnection] upsert: ${upsertError.message}`);
+      if (SocialStatsService.isMissingNangoSocialColumnsError(upsertError.message)) {
+        throw new HttpException(
+          {
+            error: 'schema_migration_required',
+            message:
+              'Database is missing Nango columns on social_connections. In Supabase → SQL Editor, run scripts/run-in-supabase-sql-editor-nango-columns.sql (or migration 20260404120000_add_nango_to_social_connections.sql), then retry.',
+          },
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      throw new HttpException(
+        { error: 'save_failed', message: upsertError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await this.refreshInstagramStats(userId, pid);
+  }
+
+  /**
    * Fetches daily YouTube Analytics data (views, subscribers gained, revenue, watch time)
    * and stores each day as a separate row in social_channel_stats with period_start set.
    * Returns summed metrics over the query window (for the separate snapshot row, not per-day).
@@ -422,7 +809,10 @@ export class SocialStatsService {
     url.searchParams.set('startDate', startStr);
     url.searchParams.set('endDate', endStr);
     url.searchParams.set('dimensions', 'day');
-    url.searchParams.set('metrics', 'views,subscribersGained,subscribersLost,estimatedRevenue,estimatedAdRevenue,estimatedMinutesWatched');
+    url.searchParams.set(
+      'metrics',
+      'views,subscribersGained,subscribersLost,estimatedRevenue,estimatedAdRevenue,estimatedMinutesWatched,likes,comments,shares',
+    );
     url.searchParams.set('sort', 'day');
 
     const res = await fetch(url.toString(), {
@@ -457,6 +847,9 @@ export class SocialStatsService {
     const revIdx = headers.indexOf('estimatedrevenue');
     const adRevIdx = headers.indexOf('estimatedadrevenue');
     const watchIdx = headers.indexOf('estimatedminuteswatched');
+    const likesIdx = headers.indexOf('likes');
+    const commentsIdx = headers.indexOf('comments');
+    const sharesIdx = headers.indexOf('shares');
 
     let totalRevenue = 0;
     let totalAdRevenue = 0;
@@ -475,6 +868,9 @@ export class SocialStatsService {
       const revenue = revIdx >= 0 ? (Number(row[revIdx]) || 0) : 0;
       const adRev = adRevIdx >= 0 ? (Number(row[adRevIdx]) || 0) : 0;
       const watchMinutes = watchIdx >= 0 ? (Number(row[watchIdx]) || 0) : 0;
+      const dayLikes = likesIdx >= 0 ? (Number(row[likesIdx]) || 0) : 0;
+      const dayComments = commentsIdx >= 0 ? (Number(row[commentsIdx]) || 0) : 0;
+      const dayShares = sharesIdx >= 0 ? (Number(row[sharesIdx]) || 0) : 0;
 
       totalRevenue += revenue;
       totalAdRevenue += adRev;
@@ -493,9 +889,13 @@ export class SocialStatsService {
         total_videos: 0,
         estimated_revenue: Math.round(revenue * 100) / 100,
         ad_revenue: Math.round(adRev * 100) / 100,
-        likes_count: 0,
-        comments_count: 0,
-        shares_count: 0,
+        likes_count: dayLikes,
+        comments_count: dayComments,
+        shares_count: dayShares,
+        platform_metrics: {
+          source: 'youtube_analytics',
+          period: 'day',
+        },
         period_start: periodStart,
         period_end: periodEnd,
         fetched_at: new Date().toISOString(),
@@ -664,10 +1064,10 @@ export class SocialStatsService {
       userId,
       'twitter',
       projectId,
-      'id, access_token, refresh_token, token_expires_at, connection_error, last_sync_at',
+      'id, access_token, refresh_token, token_expires_at, connection_error, last_sync_at, nango_connection_id, nango_provider_config_key',
     );
 
-    if (connError || !connection?.access_token) {
+    if (connError || !connection) {
       this.logger.warn(`[refreshTwitterStats] No X (Twitter) connection for user ${userId}`);
       throw new HttpException(
         { error: 'no_connection', message: 'X (Twitter) is not connected' },
@@ -675,17 +1075,48 @@ export class SocialStatsService {
       );
     }
 
-    let twitterAccessToken = connection.access_token as string;
-    const twitterConnectionId = connection.id as string;
-    const storedRefresh = connection.refresh_token as string | null | undefined;
+    const nangoId = connection.nango_connection_id as string | undefined;
+    const nangoKey = connection.nango_provider_config_key as string | undefined;
+    const hasNango = !!(nangoId && nangoKey);
+    const legacyAccess = connection.access_token as string | undefined;
+    const hasLegacy = !!legacyAccess;
 
-    twitterAccessToken = await this.refreshTwitterAccessTokenIfNeeded(
-      supabase,
-      twitterConnectionId,
-      twitterAccessToken,
-      storedRefresh,
-      connection.token_expires_at,
-    );
+    if (!hasNango && !hasLegacy) {
+      this.logger.warn(`[refreshTwitterStats] No X (Twitter) credentials for user ${userId}`);
+      throw new HttpException(
+        { error: 'no_connection', message: 'X (Twitter) is not connected' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const twitterConnectionId = connection.id as string;
+    let twitterAccessToken: string;
+
+    if (hasNango) {
+      try {
+        twitterAccessToken = await this.nangoService.getOAuth2AccessToken(nangoId!, nangoKey!);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        this.logger.warn(`[refreshTwitterStats] Nango token failed: ${msg}`);
+        throw new HttpException(
+          {
+            error: 'token_refresh_failed',
+            message: 'Failed to get X access from Nango. Reconnect your account.',
+          },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+    } else {
+      twitterAccessToken = legacyAccess as string;
+      const storedRefresh = connection.refresh_token as string | null | undefined;
+      twitterAccessToken = await this.refreshTwitterAccessTokenIfNeeded(
+        supabase,
+        twitterConnectionId,
+        twitterAccessToken,
+        storedRefresh,
+        connection.token_expires_at,
+      );
+    }
 
     const already403 =
       typeof connection.connection_error === 'string' &&
@@ -751,6 +1182,11 @@ export class SocialStatsService {
           period_start: periodStart,
           period_end: periodEnd,
           fetched_at: now,
+          platform_metrics: {
+            source: 'x_api_v2',
+            public_metrics_blocked: true,
+            hint: 'X Free tier often blocks public_metrics; upgrade app access in the X developer portal.',
+          },
         };
         await supabase
           .from('social_channel_stats')
@@ -809,6 +1245,11 @@ export class SocialStatsService {
           period_start: periodStart,
           period_end: periodEnd,
           fetched_at: now,
+          platform_metrics: {
+            source: 'x_api_v2',
+            api_forbidden: true,
+            hint: hint || undefined,
+          },
         };
         await supabase
           .from('social_channel_stats')
@@ -872,6 +1313,12 @@ export class SocialStatsService {
       period_start: periodStart,
       period_end: periodEnd,
       fetched_at: now,
+      platform_metrics: {
+        source: 'x_api_v2',
+        tweet_count: tweetCount,
+        following_count: metrics.following_count,
+        listed_count: metrics.listed_count,
+      },
     };
 
     // Upsert so we only have one row per day per connection
@@ -1026,10 +1473,10 @@ export class SocialStatsService {
       userId,
       'tiktok',
       projectId,
-      'id, access_token, refresh_token, token_expires_at, platform_user_id, connection_error, last_sync_at',
+      'id, access_token, refresh_token, token_expires_at, platform_user_id, connection_error, last_sync_at, nango_connection_id, nango_provider_config_key',
     );
 
-    if (connError || !connection?.access_token) {
+    if (connError || !connection) {
       this.logger.warn(`[refreshTikTokStats] No TikTok connection for user ${userId}`);
       throw new HttpException(
         { error: 'no_connection', message: 'TikTok is not connected' },
@@ -1037,11 +1484,46 @@ export class SocialStatsService {
       );
     }
 
+    const nangoId = connection.nango_connection_id as string | undefined;
+    const nangoKey = connection.nango_provider_config_key as string | undefined;
+    const hasNango = !!(nangoId && nangoKey);
+    const legacyAccess = connection.access_token as string | undefined;
+    const hasLegacy = !!legacyAccess?.trim();
+
+    if (!hasNango && !hasLegacy) {
+      this.logger.warn(`[refreshTikTokStats] No TikTok credentials for user ${userId}`);
+      throw new HttpException(
+        { error: 'no_connection', message: 'TikTok is not connected' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     const connectionId = connection.id as string;
-    let accessToken = connection.access_token as string;
+    let accessToken: string;
+
+    if (hasNango) {
+      try {
+        accessToken = await this.nangoService.getOAuth2AccessToken(nangoId!, nangoKey!);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        this.logger.warn(`[refreshTikTokStats] Nango token failed: ${msg}`);
+        throw new HttpException(
+          {
+            error: 'token_refresh_failed',
+            message: 'Failed to get TikTok access from Nango. Reconnect your account.',
+          },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+    } else {
+      accessToken = legacyAccess as string;
+    }
+
     const refreshTokenRaw = connection.refresh_token;
     const hasRefresh =
-      typeof refreshTokenRaw === 'string' && refreshTokenRaw.trim().length > 0;
+      !hasNango &&
+      typeof refreshTokenRaw === 'string' &&
+      refreshTokenRaw.trim().length > 0;
     const storedRefresh = hasRefresh ? refreshTokenRaw.trim() : '';
 
     const expiresAtMs = connection.token_expires_at
@@ -1146,7 +1628,7 @@ export class SocialStatsService {
     let refreshedForUserInfo = false;
     let user: TikTokProfileUser;
 
-    for (;;) {
+    for (; ;) {
       const res = await fetchTikTokUserInfoWithRetry(accessToken);
       const bodyText = await res.text().catch(() => '');
 
@@ -1195,6 +1677,11 @@ export class SocialStatsService {
         !refreshedForUserInfo &&
         (httpAuthFail || logicalAccessInvalid);
 
+      const shouldNangoRetry =
+        hasNango &&
+        !refreshedForUserInfo &&
+        (httpAuthFail || logicalAccessInvalid);
+
       if (shouldRefreshAndRetry) {
         refreshedForUserInfo = true;
         try {
@@ -1220,16 +1707,38 @@ export class SocialStatsService {
         }
       }
 
+      if (shouldNangoRetry) {
+        refreshedForUserInfo = true;
+        try {
+          accessToken = await this.nangoService.getOAuth2AccessToken(nangoId!, nangoKey!);
+          continue;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          this.logger.warn(`[refreshTikTokStats] Nango retry token failed: ${msg}`);
+          throw new HttpException(
+            {
+              error: 'token_expired',
+              message: 'Failed to get TikTok access from Nango. Reconnect your account.',
+            },
+            HttpStatus.UNAUTHORIZED,
+          );
+        }
+      }
+
       if (!res.ok) {
         if (res.status === 401 || res.status === 403) {
           this.logger.debug(
             `[refreshTikTokStats] TikTok user/info HTTP ${res.status}: ${bodyText.slice(0, 200)}`,
           );
-          const msg = !hasRefresh
-            ? 'TikTok login is out of date and there is no refresh token stored. Disconnect TikTok and connect again.'
-            : refreshedForUserInfo
-              ? 'TikTok still returned unauthorized after refreshing the access token. Disconnect TikTok and connect again, and ensure server TIKTOK_CLIENT_ID / TIKTOK_CLIENT_SECRET match your TikTok Developer app.'
-              : 'TikTok token expired. Please disconnect and reconnect your account.';
+          const msg = hasNango
+            ? refreshedForUserInfo
+              ? 'TikTok still returned unauthorized after refreshing access via Nango. Reconnect TikTok in settings.'
+              : 'Failed to get TikTok access from Nango. Reconnect your account.'
+            : !hasRefresh
+              ? 'TikTok login is out of date and there is no refresh token stored. Disconnect TikTok and connect again.'
+              : refreshedForUserInfo
+                ? 'TikTok still returned unauthorized after refreshing the access token. Disconnect TikTok and connect again, and ensure server TIKTOK_CLIENT_ID / TIKTOK_CLIENT_SECRET match your TikTok Developer app.'
+                : 'TikTok token expired. Please disconnect and reconnect your account.';
           throw new HttpException({ error: 'token_expired', message: msg }, HttpStatus.UNAUTHORIZED);
         }
         this.logger.warn(`[refreshTikTokStats] TikTok API error: ${res.status} ${bodyText}`);
@@ -1298,6 +1807,11 @@ export class SocialStatsService {
       period_start: periodStart,
       period_end: periodEnd,
       fetched_at: now,
+      platform_metrics: {
+        source: 'tiktok_display',
+        account_views_not_available:
+          'TikTok Display API does not expose channel-level view totals; per-video views are synced separately.',
+      },
     };
 
     const { error: insertError } = await supabase
@@ -1329,6 +1843,242 @@ export class SocialStatsService {
     this.logger.log(
       `[refreshTikTokStats] Refreshed stats for TikTok connection ${connectionId}`,
     );
+
+    let videosSynced = 0;
+    try {
+      videosSynced = await this.syncTikTokVideosForConnection(accessToken, connectionId);
+    } catch (e) {
+      this.logger.warn(
+        `[refreshTikTokStats] TikTok video list sync failed (non-blocking): ${(e as Error)?.message}`,
+      );
+    }
+    if (videosSynced > 0) {
+      await supabase
+        .from('social_channel_stats')
+        .update({
+          platform_metrics: {
+            source: 'tiktok_display',
+            tiktok_videos_synced: videosSynced,
+            account_views_not_available:
+              'TikTok Display API does not expose channel-level view totals; per-video views are in Recent videos below.',
+          },
+        })
+        .eq('connection_id', connectionId)
+        .eq('period_start', periodStart);
+    }
+  }
+
+  /**
+   * TikTok Display API: list recent public videos and upsert into social_tiktok_videos.
+   * Paginates with small delays to respect rate limits.
+   */
+  private async syncTikTokVideosForConnection(accessToken: string, connectionId: string): Promise<number> {
+    const supabase = this.supabase.getServiceClient();
+    const fields = [
+      'id',
+      'title',
+      'create_time',
+      'cover_image_url',
+      'share_url',
+      'video_description',
+      'duration',
+      'like_count',
+      'comment_count',
+      'share_count',
+      'view_count',
+    ].join(',');
+    const baseUrl = `https://open.tiktokapis.com/v2/video/list/?fields=${encodeURIComponent(fields)}`;
+
+    const rows: Array<{
+      connection_id: string;
+      video_id: string;
+      title: string | null;
+      cover_url: string | null;
+      share_url: string | null;
+      video_created_at: string | null;
+      duration_sec: number | null;
+      view_count: number;
+      like_count: number;
+      comment_count: number;
+      share_count: number;
+      fetched_at: string;
+    }> = [];
+
+    let cursor: string | undefined;
+    let pages = 0;
+    const maxPages = 4;
+    const delayMs = 120;
+
+    while (pages < maxPages) {
+      const body: { max_count: number; cursor?: string } = { max_count: 20 };
+      if (cursor) body.cursor = cursor;
+
+      const res = await fetch(baseUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+
+      const text = await res.text();
+      let parsed: {
+        data?: { videos?: unknown[]; cursor?: string; has_more?: boolean };
+        error?: { code?: string; message?: string };
+      };
+      try {
+        parsed = JSON.parse(text) as typeof parsed;
+      } catch {
+        this.logger.warn('[syncTikTokVideosForConnection] Invalid JSON from video/list');
+        break;
+      }
+
+      if (!res.ok) {
+        this.logger.debug(
+          `[syncTikTokVideosForConnection] video/list HTTP ${res.status} ${text.slice(0, 280)}`,
+        );
+        break;
+      }
+      if (parsed?.error?.code != null && parsed.error.code !== 'ok') {
+        this.logger.debug(
+          `[syncTikTokVideosForConnection] video/list error code ${parsed.error.code} ${text.slice(0, 200)}`,
+        );
+        break;
+      }
+
+      const videos = parsed.data?.videos ?? [];
+      for (const raw of videos) {
+        const v = raw as Record<string, unknown>;
+        const id = typeof v.id === 'string' ? v.id : null;
+        if (!id) continue;
+        const createTime = v.create_time;
+        let videoCreatedAt: string | null = null;
+        if (typeof createTime === 'number') {
+          videoCreatedAt = new Date(createTime * 1000).toISOString();
+        }
+        rows.push({
+          connection_id: connectionId,
+          video_id: id,
+          title: typeof v.title === 'string' ? v.title : null,
+          cover_url: typeof v.cover_image_url === 'string' ? v.cover_image_url : null,
+          share_url: typeof v.share_url === 'string' ? v.share_url : null,
+          video_created_at: videoCreatedAt,
+          duration_sec: typeof v.duration === 'number' ? Math.round(v.duration) : null,
+          view_count: Number(v.view_count) || 0,
+          like_count: Number(v.like_count) || 0,
+          comment_count: Number(v.comment_count) || 0,
+          share_count: Number(v.share_count) || 0,
+          fetched_at: new Date().toISOString(),
+        });
+      }
+
+      cursor = typeof parsed.data?.cursor === 'string' ? parsed.data.cursor : undefined;
+      const hasMore = parsed.data?.has_more === true;
+      pages += 1;
+      if (!hasMore || !cursor || videos.length === 0) break;
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+
+    if (rows.length === 0) return 0;
+
+    const BATCH = 25;
+    for (let i = 0; i < rows.length; i += BATCH) {
+      const batch = rows.slice(i, i + BATCH);
+      const { error } = await supabase.from('social_tiktok_videos').upsert(batch, {
+        onConflict: 'connection_id,video_id',
+      });
+      if (error) {
+        this.logger.warn(`[syncTikTokVideosForConnection] Upsert batch: ${error.message}`);
+      }
+    }
+
+    this.logger.log(
+      `[syncTikTokVideosForConnection] Stored ${rows.length} TikTok videos for connection ${connectionId}`,
+    );
+    return rows.length;
+  }
+
+  /** Parse Instagram insights `period=day` payload into per-day metrics. */
+  private mergeInstagramDayInsightPayload(
+    json: unknown,
+  ): Map<string, { impressions: number; reach: number; followerTotal?: number }> {
+    const map = new Map<string, { impressions: number; reach: number; followerTotal?: number }>();
+    const j = json as {
+      data?: Array<{
+        name?: string;
+        values?: Array<{ value?: number | string; end_time?: string }>;
+      }>;
+    };
+    for (const item of j.data ?? []) {
+      const name = item.name;
+      for (const val of item.values ?? []) {
+        const end = val.end_time;
+        if (!end) continue;
+        const dayKey = end.slice(0, 10);
+        const cur = map.get(dayKey) ?? { impressions: 0, reach: 0 };
+        const n = Number(val.value);
+        const num = Number.isFinite(n) ? n : 0;
+        if (name === 'impressions') cur.impressions = num;
+        else if (name === 'reach') cur.reach = num;
+        else if (name === 'follower_count') cur.followerTotal = num;
+        map.set(dayKey, cur);
+      }
+    }
+    return map;
+  }
+
+  private async fetchInstagramDaySeries(
+    accessToken: string,
+    igUserId: string,
+  ): Promise<Map<string, { impressions: number; reach: number; followerTotal?: number }>> {
+    const until = Math.floor(Date.now() / 1000);
+    const since = until - 28 * 24 * 60 * 60;
+    const tryUrls = [
+      `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=${encodeURIComponent('impressions,reach,follower_count')}&period=day&since=${since}&until=${until}&access_token=${encodeURIComponent(accessToken)}`,
+      `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=${encodeURIComponent('impressions,reach')}&period=day&since=${since}&until=${until}&access_token=${encodeURIComponent(accessToken)}`,
+    ];
+    for (const url of tryUrls) {
+      const res = await fetch(url);
+      if (!res.ok) {
+        const t = await res.text().catch(() => '');
+        this.logger.debug(`[fetchInstagramDaySeries] ${res.status} ${t.slice(0, 200)}`);
+        continue;
+      }
+      return this.mergeInstagramDayInsightPayload(await res.json());
+    }
+    return new Map();
+  }
+
+  private async fetchInstagramDays28Summary(
+    accessToken: string,
+    igUserId: string,
+  ): Promise<Record<string, number>> {
+    const metrics = ['impressions', 'reach', 'profile_views', 'website_clicks'];
+    const url = `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=${encodeURIComponent(metrics.join(','))}&period=days_28&access_token=${encodeURIComponent(accessToken)}`;
+    const res = await fetch(url);
+    if (!res.ok) {
+      const fallbackUrl = `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=${encodeURIComponent('impressions,reach')}&period=days_28&access_token=${encodeURIComponent(accessToken)}`;
+      const res2 = await fetch(fallbackUrl);
+      if (!res2.ok) return {};
+      return this.parseInstagramSingleValueMetrics(await res2.json());
+    }
+    return this.parseInstagramSingleValueMetrics(await res.json());
+  }
+
+  private parseInstagramSingleValueMetrics(json: unknown): Record<string, number> {
+    const out: Record<string, number> = {};
+    const j = json as {
+      data?: Array<{ name?: string; values?: Array<{ value?: number | string }> }>;
+    };
+    for (const item of j.data ?? []) {
+      const n = item.name;
+      const v = item.values?.[0]?.value;
+      if (!n || v === undefined || v === null) continue;
+      const num = typeof v === 'number' ? v : parseInt(String(v), 10);
+      if (Number.isFinite(num)) out[n] = num;
+    }
+    return out;
   }
 
   /**
@@ -1341,11 +2091,33 @@ export class SocialStatsService {
       userId,
       'instagram',
       projectId,
-      'id, access_token, platform_user_id, connection_error, last_sync_at',
+      'id, access_token, platform_user_id, connection_error, last_sync_at, nango_connection_id, nango_provider_config_key',
     );
 
-    if (connError || !connection?.access_token || !connection?.platform_user_id) {
+    if (connError || !connection) {
       this.logger.warn(`[refreshInstagramStats] No Instagram connection for user ${userId}`);
+      throw new HttpException(
+        { error: 'no_connection', message: 'Instagram is not connected' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const nangoId = connection.nango_connection_id as string | undefined;
+    const nangoKey = connection.nango_provider_config_key as string | undefined;
+    const hasNango = !!(nangoId && nangoKey);
+    const legacyAccess = connection.access_token as string | undefined;
+    const hasLegacy = !!legacyAccess?.trim();
+
+    if (!hasNango && !hasLegacy) {
+      this.logger.warn(`[refreshInstagramStats] No Instagram credentials for user ${userId}`);
+      throw new HttpException(
+        { error: 'no_connection', message: 'Instagram is not connected' },
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (!connection.platform_user_id) {
+      this.logger.warn(`[refreshInstagramStats] Missing platform_user_id for user ${userId}`);
       throw new HttpException(
         { error: 'no_connection', message: 'Instagram is not connected' },
         HttpStatus.BAD_REQUEST,
@@ -1354,7 +2126,33 @@ export class SocialStatsService {
 
     const igConnectionId = connection.id as string;
     const igUserId = connection.platform_user_id as string;
-    const accessToken = connection.access_token as string;
+
+    let accessToken: string;
+    if (hasNango) {
+      try {
+        const userToken = await this.nangoService.getOAuth2AccessToken(nangoId!, nangoKey!);
+        const resolved = await resolveInstagramGraphFromUserAccessToken(userToken);
+        if (!resolved.ok) {
+          const status =
+            resolved.code === 'instagram_api_error' ? HttpStatus.BAD_GATEWAY : HttpStatus.BAD_REQUEST;
+          throw new HttpException({ error: resolved.code, message: resolved.message }, status);
+        }
+        accessToken = resolved.data.pageAccessToken;
+      } catch (e) {
+        if (e instanceof HttpException) throw e;
+        const msg = e instanceof Error ? e.message : String(e);
+        this.logger.warn(`[refreshInstagramStats] Nango token or Graph resolve failed: ${msg}`);
+        throw new HttpException(
+          {
+            error: 'token_refresh_failed',
+            message: 'Failed to get Instagram access from Nango. Reconnect your account.',
+          },
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+    } else {
+      accessToken = legacyAccess as string;
+    }
 
     const profileFields = ['id', 'username', 'name', 'profile_picture_url', 'followers_count', 'media_count'].join(',');
     const profileUrl = `${FACEBOOK_GRAPH_URL}/${igUserId}?fields=${encodeURIComponent(profileFields)}&access_token=${encodeURIComponent(accessToken)}`;
@@ -1390,55 +2188,104 @@ export class SocialStatsService {
     const followersCount = profile.followers_count ?? 0;
     const mediaCount = profile.media_count ?? 0;
 
-    let totalImpressions = 0;
-    try {
-      const insightsUrl = `${FACEBOOK_GRAPH_URL}/${igUserId}/insights?metric=impressions&period=days_28&access_token=${encodeURIComponent(accessToken)}`;
-      const insightsRes = await fetch(insightsUrl);
-      if (insightsRes.ok) {
-        const insights = (await insightsRes.json()) as {
-          data?: Array<{ name?: string; values?: Array<{ value?: string }> }>;
-        };
-        for (const item of insights.data ?? []) {
-          if (item.name === 'impressions') {
-            const val = item.values?.[0]?.value;
-            if (val != null) totalImpressions += parseInt(String(val), 10) || 0;
-          }
-        }
-      }
-    } catch (e) {
-      this.logger.warn('[refreshInstagramStats] Insights fetch failed (non-blocking):', (e as Error)?.message);
+    const days28 = await this.fetchInstagramDays28Summary(accessToken, igUserId);
+    const dayMap = await this.fetchInstagramDaySeries(accessToken, igUserId);
+
+    const sortedDays = [...dayMap.keys()].sort();
+    let prevFollowers = 0;
+    const followerDeltas = new Map<string, number>();
+    for (const day of sortedDays) {
+      const ft = dayMap.get(day)?.followerTotal;
+      if (ft == null) continue;
+      const delta = prevFollowers === 0 ? 0 : ft - prevFollowers;
+      followerDeltas.set(day, delta);
+      prevFollowers = ft;
     }
 
     const nowDate = new Date();
     const now = nowDate.toISOString();
-    const periodStart = this.getUtcDayStartIso(nowDate);
-    const periodEnd = this.getUtcDayEndIso(nowDate);
-    const row = {
-      connection_id: igConnectionId,
-      subscribers_count: followersCount,
-      total_views: totalImpressions,
-      total_watch_hours: 0,
-      total_videos: mediaCount,
-      estimated_revenue: 0,
-      ad_revenue: 0,
-      likes_count: 0,
-      comments_count: 0,
-      shares_count: 0,
-      period_start: periodStart,
-      period_end: periodEnd,
-      fetched_at: now,
-    };
+    const fetchedAt = now;
 
-    const { error: insertError } = await supabase
-      .from('social_channel_stats')
-      .upsert(row, { onConflict: 'connection_id,period_start' });
+    const dailyRows: any[] = [];
 
-    if (insertError) {
-      this.logger.warn('[refreshInstagramStats] Upsert error:', insertError.message);
-      throw new HttpException(
-        { error: 'save_failed', message: insertError.message },
-        HttpStatus.INTERNAL_SERVER_ERROR,
-      );
+    if (dayMap.size === 0) {
+      const periodStart = this.getUtcDayStartIso(nowDate);
+      const periodEnd = this.getUtcDayEndIso(nowDate);
+      const impressions28 = days28.impressions ?? 0;
+      dailyRows.push({
+        connection_id: igConnectionId,
+        subscribers_count: followersCount,
+        total_views: impressions28,
+        total_watch_hours: 0,
+        total_videos: mediaCount,
+        estimated_revenue: 0,
+        ad_revenue: 0,
+        likes_count: 0,
+        comments_count: 0,
+        shares_count: 0,
+        period_start: periodStart,
+        period_end: periodEnd,
+        fetched_at: fetchedAt,
+        platform_metrics: {
+          source: 'instagram_graph',
+          period: 'fallback_single_day',
+          impressions_28d: impressions28,
+          reach_28d: days28.reach,
+          profile_views_28d: days28.profile_views,
+          website_clicks_28d: days28.website_clicks,
+          followers_total: followersCount,
+        },
+      });
+    } else {
+      const lastDay = sortedDays[sortedDays.length - 1];
+      for (const [dayStr, m] of dayMap) {
+        const periodStart = `${dayStr}T00:00:00.000Z`;
+        const periodEnd = `${dayStr}T23:59:59.999Z`;
+        const fDelta = followerDeltas.get(dayStr) ?? 0;
+        const isLast = dayStr === lastDay;
+        dailyRows.push({
+          connection_id: igConnectionId,
+          subscribers_count: fDelta,
+          total_views: m.impressions,
+          total_watch_hours: 0,
+          total_videos: mediaCount,
+          estimated_revenue: 0,
+          ad_revenue: 0,
+          likes_count: 0,
+          comments_count: 0,
+          shares_count: 0,
+          period_start: periodStart,
+          period_end: periodEnd,
+          fetched_at: fetchedAt,
+          platform_metrics: {
+            source: 'instagram_graph',
+            period: 'day',
+            reach: m.reach,
+            ...(isLast && {
+              followers_total: followersCount,
+              impressions_28d: days28.impressions,
+              reach_28d: days28.reach,
+              profile_views_28d: days28.profile_views,
+              website_clicks_28d: days28.website_clicks,
+            }),
+          },
+        });
+      }
+    }
+
+    const BATCH_SIZE = 50;
+    for (let i = 0; i < dailyRows.length; i += BATCH_SIZE) {
+      const batch = dailyRows.slice(i, i + BATCH_SIZE);
+      const { error: upsertErr } = await supabase
+        .from('social_channel_stats')
+        .upsert(batch, { onConflict: 'connection_id,period_start' });
+      if (upsertErr) {
+        this.logger.warn('[refreshInstagramStats] Upsert batch error:', upsertErr.message);
+        throw new HttpException(
+          { error: 'save_failed', message: upsertErr.message },
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
     }
 
     await supabase
@@ -1454,7 +2301,9 @@ export class SocialStatsService {
       })
       .eq('id', igConnectionId);
 
-    this.logger.log(`[refreshInstagramStats] Refreshed stats for connection ${igConnectionId}`);
+    this.logger.log(
+      `[refreshInstagramStats] Refreshed stats for connection ${igConnectionId} (${dailyRows.length} rows)`,
+    );
   }
 
   /** Run daily at 00:00 UTC. Refreshes social stats for all users with connected platforms. */
@@ -1464,7 +2313,7 @@ export class SocialStatsService {
     const { data: rows, error } = await supabase
       .from('social_connections')
       // Select connection `id` so we can write a fallback snapshot even when refresh fails.
-      .select('id, user_id, platform, access_token, refresh_token')
+      .select('id, user_id, platform, access_token, refresh_token, nango_connection_id, nango_provider_config_key')
       .in('platform', ['youtube', 'twitter', 'tiktok', 'instagram']);
 
     if (error) {
@@ -1478,8 +2327,9 @@ export class SocialStatsService {
       const uid = row?.user_id;
       const platform = typeof row?.platform === 'string' ? row.platform.toLowerCase() : '';
       const connectionId = row?.id;
-      const hasToken = row?.access_token != null || row?.refresh_token != null;
-      if (!uid || !platform || !hasToken || !connectionId) continue;
+      const hasLegacyToken = row?.access_token != null || row?.refresh_token != null;
+      const hasNangoToken = !!(row?.nango_connection_id && row?.nango_provider_config_key);
+      if (!uid || !platform || (!hasLegacyToken && !hasNangoToken) || !connectionId) continue;
       if (!byUser.has(uid)) byUser.set(uid, []);
       byUser.get(uid)!.push({ platform, connectionId });
     }
@@ -1579,13 +2429,14 @@ export class SocialStatsService {
             );
           }
 
+          const perConnectionMessage = `${errCode}: ${errMsg}`;
           if (credential) {
             this.logger.debug(
-              `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${String((e as Error)?.message ?? e)}`,
+              `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${perConnectionMessage}`,
             );
           } else {
             this.logger.warn(
-              `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${String((e as Error)?.message ?? e)}`,
+              `[refreshAllUsersSocialStats] ${platform} for user ${userId}: ${perConnectionMessage}`,
             );
           }
         }
@@ -1666,7 +2517,10 @@ export class SocialStatsService {
     return deduped.map((row: any) => ({
       ...row,
       platform: typeof row?.platform === 'string' ? row.platform.toLowerCase() : row?.platform,
-      is_connected: row?.is_connected === true || !!row?.access_token,
+      is_connected:
+        row?.is_connected === true ||
+        !!row?.access_token ||
+        !!(row?.nango_connection_id && row?.nango_provider_config_key),
     }));
   }
 
@@ -1696,29 +2550,117 @@ export class SocialStatsService {
       return { deleted: true };
     }
 
-    let query = supabase
+    let disconnectSelect = supabase
       .from('social_connections')
-      .delete()
+      .select('id, nango_connection_id, nango_provider_config_key')
       .eq('user_id', userId)
       .eq('platform', p);
 
     if (projectId && projectId.trim()) {
-      query = query.eq('project_id', projectId.trim());
+      disconnectSelect = disconnectSelect.eq('project_id', projectId.trim());
     } else {
-      query = query.is('project_id', null);
+      disconnectSelect = disconnectSelect.is('project_id', null);
     }
 
-    const { data, error } = await query.select('id');
+    let { data: rows, error: selectError } = await disconnectSelect;
+    let rowsToDisconnect: Array<{
+      id: string;
+      nango_connection_id?: string | null;
+      nango_provider_config_key?: string | null;
+    }> = (rows ?? []) as Array<{
+      id: string;
+      nango_connection_id?: string | null;
+      nango_provider_config_key?: string | null;
+    }>;
 
-    if (error) {
-      this.logger.warn(`[disconnect] Delete failed for user ${userId} platform ${p}:`, error.message);
+    // DB may not have Nango columns until migration `20260404120000_add_nango_to_social_connections` is applied.
+    if (
+      selectError &&
+      /nango_connection_id|nango_provider_config_key/i.test(selectError.message) &&
+      /does not exist/i.test(selectError.message)
+    ) {
+      this.logger.warn(
+        `[disconnect] Nango columns missing on social_connections; apply migration add_nango_to_social_connections. Disconnecting DB row only.`,
+      );
+      let fallback = supabase.from('social_connections').select('id').eq('user_id', userId).eq('platform', p);
+      if (projectId && projectId.trim()) {
+        fallback = fallback.eq('project_id', projectId.trim());
+      } else {
+        fallback = fallback.is('project_id', null);
+      }
+      const r2 = await fallback;
+      selectError = r2.error;
+      rowsToDisconnect = (r2.data ?? []) as typeof rowsToDisconnect;
+    }
+
+    if (selectError) {
+      this.logger.warn(`[disconnect] Select failed for user ${userId} platform ${p}:`, selectError.message);
       throw new HttpException(
-        { error: 'disconnect_failed', message: error.message },
+        { error: 'disconnect_failed', message: selectError.message },
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
-    const deleted = Array.isArray(data) && data.length > 0;
-    if (deleted) this.logger.log(`[disconnect] Removed connection for user ${userId} platform ${p}`);
-    return { deleted };
+
+    if (!rowsToDisconnect.length) {
+      return { deleted: false };
+    }
+
+    for (const row of rowsToDisconnect) {
+      const nc = row.nango_connection_id;
+      const pk = row.nango_provider_config_key;
+      if (nc && pk) {
+        await this.nangoService.deleteConnection(nc, pk).catch((e) => {
+          this.logger.warn(
+            `[disconnect] Nango delete failed (continuing with DB delete): ${e instanceof Error ? e.message : String(e)}`,
+          );
+        });
+      }
+    }
+
+    const ids = rowsToDisconnect.map((r) => r.id);
+    const { error: deleteError } = await supabase.from('social_connections').delete().in('id', ids);
+
+    if (deleteError) {
+      this.logger.warn(`[disconnect] Delete failed for user ${userId} platform ${p}:`, deleteError.message);
+      throw new HttpException(
+        { error: 'disconnect_failed', message: deleteError.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    this.logger.log(`[disconnect] Removed connection for user ${userId} platform ${p}`);
+    return { deleted: true };
+  }
+
+  /**
+   * Meta deauthorize / data-deletion: remove all Instagram rows for a Facebook app-scoped user id.
+   */
+  async deleteInstagramConnectionsByMetaFacebookUserId(
+    metaFacebookUserId: string,
+  ): Promise<{ deleted: number }> {
+    const supabase = this.supabase.getServiceClient();
+    const { data, error } = await supabase
+      .from('social_connections')
+      .delete()
+      .eq('platform', 'instagram')
+      .eq('meta_facebook_user_id', metaFacebookUserId)
+      .select('id');
+
+    if (error) {
+      this.logger.warn(
+        `[deleteInstagramConnectionsByMetaFacebookUserId] ${error.message}`,
+      );
+      throw new HttpException(
+        { error: 'delete_failed', message: error.message },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+    const n = Array.isArray(data) ? data.length : 0;
+    if (n > 0) {
+      this.logger.log(
+        `[Meta Instagram] Removed ${n} connection(s) for meta_facebook_user_id`,
+      );
+    }
+    return { deleted: n };
   }
 }

@@ -1,10 +1,24 @@
-import { Injectable, Logger, NotFoundException, InternalServerErrorException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  InternalServerErrorException,
+  ForbiddenException,
+  BadRequestException,
+  Logger,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
 import { SupabaseService } from '../supabase/supabase.service';
 import { DotsService } from '../dots/dots.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { WalletService } from './wallet.service';
 import { EmailService } from '../email/email.service';
+import { buildEconomyPath } from './economy-deep-link.util';
+import {
+  routeImmediateDotsPayoutLines,
+  type PayoutLineForDotsRouting,
+} from './payout-execution-dots.helper';
+import { PAYOUT_PRODUCT_DEFAULTS } from './payout-product-defaults';
 
 @Injectable()
 export class EconomyService {
@@ -16,7 +30,25 @@ export class EconomyService {
     private notificationsService: NotificationsService,
     private walletService: WalletService,
     private emailService: EmailService,
+    private readonly configService: ConfigService,
   ) { }
+
+  /** When DB value is missing/invalid: optional PAYOUT_DEFAULT_MODE env, else product default. */
+  private resolveProjectPayoutMode(stored: string | null | undefined): 'immediate' | 'accrual' {
+    const s = (stored ?? '').trim().toLowerCase();
+    if (s === 'immediate') return 'immediate';
+    if (s === 'accrual') return 'accrual';
+    const env = this.configService.get<string>('PAYOUT_DEFAULT_MODE')?.trim()?.toLowerCase();
+    if (env === 'immediate' || env === 'accrual') return env;
+    return PAYOUT_PRODUCT_DEFAULTS.PROJECT_PAYOUT_MODE;
+  }
+
+  /** Default on; set PAYOUT_LINK_SEND_KLOUDBOARD_EMAIL=0 to skip Resend and rely on Dots email for link_sent. */
+  private isPayoutLinkKloudboardEmailEnabled(): boolean {
+    const v = this.configService.get<string>('PAYOUT_LINK_SEND_KLOUDBOARD_EMAIL')?.trim()?.toLowerCase();
+    if (v === '0' || v === 'false' || v === 'no' || v === 'off') return false;
+    return true;
+  }
 
   private static readonly CACHE_TTL_MS = 60 * 1000;
   private static readonly recurringCostsCache = new Map<string, { value: { costs: any[] }; expiresAt: number }>();
@@ -291,6 +323,13 @@ export class EconomyService {
       const payoutDetails = (userRow?.payout_details as unknown) ?? null;
 
       if (isAdmin) {
+        const { data: projectSettings } = await service
+          .from('projects')
+          .select('payout_mode')
+          .eq('id', projectId)
+          .maybeSingle();
+        const payoutMode = this.resolveProjectPayoutMode(projectSettings?.payout_mode as string);
+
         return {
           view_type: 'admin',
           overview: {
@@ -305,6 +344,7 @@ export class EconomyService {
           ,
           payout_method: payoutMethod,
           payout_details: payoutDetails,
+          payout_mode: payoutMode,
         };
       } else {
         return {
@@ -545,6 +585,42 @@ export class EconomyService {
     }
   }
 
+  /**
+   * Return the Dots payout-link claim URL for the freelancer (link_sent only).
+   */
+  async getPayoutLineClaimUrl(
+    projectId: string,
+    userId: string,
+    payoutLineId: string,
+    _accessToken?: string,
+  ): Promise<{ url: string | null }> {
+    const service = this.supabaseService.getServiceClient();
+    const { data: line, error } = await service
+      .from('payout_lines')
+      .select('id, project_id, freelancer_user_id, status, dots_payout_link_id')
+      .eq('id', payoutLineId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+
+    if (error || !line) {
+      throw new NotFoundException('Payout line not found');
+    }
+    if ((line as { freelancer_user_id?: string }).freelancer_user_id !== userId) {
+      throw new ForbiddenException('You do not have access to this payout line');
+    }
+    const status = (line as { status?: string }).status;
+    const linkId = (line as { dots_payout_link_id?: string | null }).dots_payout_link_id;
+    if (status !== 'link_sent' || !linkId?.trim()) {
+      return { url: null };
+    }
+    try {
+      const pl = await this.dotsService.getPayoutLink(linkId.trim());
+      return { url: pl.url ?? null };
+    } catch {
+      return { url: null };
+    }
+  }
+
 
   async createPayoutLine(
     projectId: string,
@@ -631,6 +707,20 @@ export class EconomyService {
       );
     }
 
+    const { data: projectRow } = await service
+      .from('projects')
+      .select('name')
+      .eq('id', projectId)
+      .maybeSingle();
+    const projectLabel = ((projectRow?.name as string) ?? 'Project').trim() || 'Project';
+    this.notifyFreelancerPayoutPendingApproval(
+      inserted.id,
+      freelancer_user_id,
+      amountNum,
+      projectLabel,
+      projectId,
+    ).catch(() => {});
+
     return { id: inserted.id, success: true };
   }
 
@@ -654,6 +744,13 @@ export class EconomyService {
 
     const service = this.supabaseService.getServiceClient();
     const created: Array<{ id: string }> = [];
+
+    const { data: projectRowVideo } = await service
+      .from('projects')
+      .select('name')
+      .eq('id', projectId)
+      .maybeSingle();
+    const projectLabelVideo = ((projectRowVideo?.name as string) ?? 'Project').trim() || 'Project';
 
     for (const c of contributors) {
       const amountNum = Number(c.amount);
@@ -699,6 +796,13 @@ export class EconomyService {
 
       if (!insertError && inserted?.id) {
         created.push({ id: inserted.id });
+        this.notifyFreelancerPayoutPendingApproval(
+          inserted.id,
+          c.user_id,
+          amountNum,
+          projectLabelVideo,
+          projectId,
+        ).catch(() => {});
       }
     }
 
@@ -837,7 +941,6 @@ export class EconomyService {
     payoutLineIds: string[],
     accessToken?: string,
     paymentMethod: 'wallet' | 'dots' | 'card_direct' = 'dots',
-    options?: { skipFundsCollection?: boolean },
   ) {
     const supabase = accessToken
       ? await this.supabaseService.getAuthenticatedClient(accessToken)
@@ -872,6 +975,72 @@ export class EconomyService {
       if (amountCents <= 0) {
         throw new BadRequestException(`Payout line ${line.id} has invalid amount`);
       }
+    }
+
+    const { data: projectRow } = await service
+      .from('projects')
+      .select('name, payout_mode')
+      .eq('id', projectId)
+      .maybeSingle();
+    const projectName = (projectRow?.name as string) ?? 'Project';
+    const payoutMode = this.resolveProjectPayoutMode(projectRow?.payout_mode as string);
+
+    const allowUnfundedDotsRaw = this.configService
+      .get<string>('PAYOUT_ALLOW_UNFUNDED_DOTS')
+      ?.trim()
+      ?.toLowerCase();
+    const allowUnfundedDots =
+      allowUnfundedDotsRaw === '1' || allowUnfundedDotsRaw === 'true' || allowUnfundedDotsRaw === 'yes';
+
+    if (paymentMethod === 'dots' && !allowUnfundedDots) {
+      throw new BadRequestException(
+        'Payouts must be funded: use your Kloudboard wallet (with sufficient balance) or pay with card. Unfunded execution is disabled.',
+      );
+    }
+
+    if (payoutMode === 'accrual') {
+      const missingEmailAccrual = lines.find(
+        (l: { freelancer_email?: string | null }) => !l.freelancer_email?.trim(),
+      );
+      if (missingEmailAccrual) {
+        throw new BadRequestException(
+          `Payout line ${missingEmailAccrual.id} is missing freelancer email. Add email before paying.`,
+        );
+      }
+
+      if (paymentMethod === 'wallet') {
+        const linesForDebit = lines.map((l: { id: string; amount: number }) => ({
+          id: l.id,
+          amount_cents: Math.round(Number(l.amount) * 100),
+        }));
+        await this.walletService.debitForPayout(userId, linesForDebit, projectId);
+      }
+
+      const paidAtAccrual = new Date().toISOString();
+      const { error: accrualPaidErr } = await service
+        .from('payout_lines')
+        .update({ status: 'paid', paid_at: paidAtAccrual, initiated_by_user_id: userId })
+        .in(
+          'id',
+          lines.map((l: { id: string }) => l.id),
+        )
+        .eq('project_id', projectId)
+        .in('status', ['approved_unpaid', 'pending_payout']);
+      if (accrualPaidErr) {
+        console.warn('Failed to mark accrual payout lines paid:', accrualPaidErr.message);
+      }
+
+      for (const line of lines) {
+        this.notifyFreelancerOfPayout(line, projectName, projectId, 'accrual_withdrawable').catch(() => {});
+      }
+
+      return {
+        success: true,
+        direct_paid: lines.length,
+        link_sent: 0,
+        payout_links: [],
+        payout_mode: 'accrual' as const,
+      };
     }
 
     // Wallet path: debit owner wallet then route to Dots
@@ -915,64 +1084,13 @@ export class EconomyService {
       }
     }
 
-    // Fetch project name for notification emails
-    const { data: projectRow } = await service
-      .from('projects')
-      .select('name')
-      .eq('id', projectId)
-      .maybeSingle();
-    const projectName = (projectRow?.name as string) ?? 'Project';
-
-    const directPaidLineIds: string[] = [];
-    const linkSentLineIds: string[] = [];
-    const linkResults: { lineId: string; dotsPayoutLinkId: string; url?: string | null }[] = [];
-
-    for (const line of lines) {
-      const amountCents = Math.round(Number(line.amount) * 100);
-      const freelancerInfo = line.freelancer_user_id
-        ? freelancerDotsMap.get(line.freelancer_user_id)
-        : null;
-
-      const isReturningFreelancer =
-        freelancerInfo?.dots_user_id?.trim() &&
-        freelancerInfo?.bank_details_completed_at;
-
-      if (isReturningFreelancer) {
-        // Direct payout — no claim email from Dots
-        try {
-          await this.dotsService.sendPayout({
-            dotsUserId: freelancerInfo!.dots_user_id!,
-            amountCents,
-            message: `Payment of $${(amountCents / 100).toFixed(2)} from ${projectName}`,
-          });
-          directPaidLineIds.push(line.id);
-        } catch (err) {
-          // eslint-disable-next-line no-console
-          console.warn(`[executePayoutLines] sendPayout failed for ${line.id}, falling back to payout link:`, err instanceof Error ? err.message : err);
-          // Fall back to payout link
-          const result = await this.dotsService.createPayoutLink({
-            amountCents,
-            currency: line.currency ?? 'USD',
-            recipientEmail: line.freelancer_email.trim(),
-            recipientFirstName: line.freelancer_name ?? undefined,
-            externalId: line.id,
-          });
-          linkResults.push({ lineId: line.id, dotsPayoutLinkId: result.id, url: result.url ?? null });
-          linkSentLineIds.push(line.id);
-        }
-      } else {
-        // First payout — Dots sends the setup/claim email
-        const result = await this.dotsService.createPayoutLink({
-          amountCents,
-          currency: line.currency ?? 'USD',
-          recipientEmail: line.freelancer_email.trim(),
-          recipientFirstName: line.freelancer_name ?? undefined,
-          externalId: line.id,
-        });
-        linkResults.push({ lineId: line.id, dotsPayoutLinkId: result.id, url: result.url ?? null });
-        linkSentLineIds.push(line.id);
-      }
-    }
+    const { directPaidLineIds, linkSentLineIds, linkResults } = await routeImmediateDotsPayoutLines({
+      lines: lines as PayoutLineForDotsRouting[],
+      projectName,
+      freelancerDotsMap,
+      dotsService: this.dotsService,
+      log: this.logger,
+    });
 
     // Mark directly-paid lines
     if (directPaidLineIds.length > 0) {
@@ -991,32 +1109,73 @@ export class EconomyService {
       for (const lineId of directPaidLineIds) {
         const line = lines.find((l: { id: string }) => l.id === lineId);
         if (!line) continue;
-        this.notifyFreelancerOfPayout(line, projectName, projectId).catch(() => { });
+        this.notifyFreelancerOfPayout(line, projectName, projectId, 'dots_settled_ledger').catch(() => { });
       }
     }
 
-    // Mark link-sent lines
-    if (linkSentLineIds.length > 0) {
-      const { error: updateError } = await service
-        .from('payout_lines')
-        .update({ status: 'link_sent', initiated_by_user_id: userId })
-        .in('id', linkSentLineIds)
-        .eq('project_id', projectId)
-        .in('status', ['approved_unpaid', 'pending_payout']);
-      if (updateError) {
-        // eslint-disable-next-line no-console
-        console.warn('Failed to mark payout lines as link_sent:', updateError.message);
-      }
-
+    // Mark link-sent lines (single update per row: status, link id, link_sent_at)
+    const linkSentAtIso = new Date().toISOString();
+    if (linkResults.length > 0) {
       for (const { lineId, dotsPayoutLinkId } of linkResults) {
         const { error: linkUpdateError } = await service
           .from('payout_lines')
-          .update({ dots_payout_link_id: dotsPayoutLinkId })
+          .update({
+            status: 'link_sent',
+            initiated_by_user_id: userId,
+            dots_payout_link_id: dotsPayoutLinkId,
+            link_sent_at: linkSentAtIso,
+          })
           .eq('id', lineId)
-          .eq('project_id', projectId);
+          .eq('project_id', projectId)
+          .in('status', ['approved_unpaid', 'pending_payout']);
         if (linkUpdateError) {
           // eslint-disable-next-line no-console
-          console.warn(`Could not set dots_payout_link_id for ${lineId}:`, linkUpdateError.message);
+          console.warn(`Could not set link_sent for ${lineId}:`, linkUpdateError.message);
+        }
+      }
+      for (const r of linkResults) {
+        const line = lines.find((l: { id: string }) => l.id === r.lineId);
+        if (line?.freelancer_user_id) {
+          this.notifyFreelancerPayoutLinkSent(
+            {
+              id: line.id,
+              freelancer_user_id: line.freelancer_user_id,
+              amount: (line as { amount: number }).amount,
+              currency: (line as { currency?: string }).currency,
+            },
+            projectName,
+            projectId,
+            r.url,
+          ).catch(() => {});
+        }
+        const emailTo = (line as { freelancer_email?: string | null } | undefined)?.freelancer_email?.trim();
+        if (line && emailTo && this.emailService && this.isPayoutLinkKloudboardEmailEnabled()) {
+          const info = line.freelancer_user_id
+            ? freelancerDotsMap.get(line.freelancer_user_id)
+            : null;
+          const firstPayoutSetup = !(
+            info?.dots_user_id?.trim() && info?.bank_details_completed_at
+          );
+          const amountStr = new Intl.NumberFormat('en-US', {
+            style: 'currency',
+            currency: (line as { currency?: string }).currency ?? 'USD',
+          }).format(Number((line as { amount: number }).amount));
+          this.emailService
+            .sendPayoutLinkCreatedEmail({
+              to: emailTo,
+              recipientName: (line as { freelancer_name?: string | null }).freelancer_name?.trim() || undefined,
+              amount: amountStr,
+              projectName,
+              projectId,
+              payoutLineId: line.id,
+              dotsClaimUrl: r.url ?? null,
+              firstPayoutSetup,
+            })
+            .catch((err) =>
+              this.logger.warn(
+                `[Economy] sendPayoutLinkCreatedEmail failed: ${err instanceof Error ? err.message : err}`,
+              ),
+            );
         }
       }
     }
@@ -1029,24 +1188,114 @@ export class EconomyService {
         lineId: r.lineId,
         url: r.url ?? null,
       })),
+      payout_mode: 'immediate' as const,
     };
   }
 
   /**
-   * Send in-app notification and email to a freelancer when their payout is completed directly
-   * (i.e. funds sent to their saved payout method without requiring a claim link).
+   * Sum amounts (cents) for payout lines that are payable for the project.
+   */
+  async sumPayoutLineAmountsCentsForIds(
+    projectId: string,
+    payoutLineIds: string[],
+  ): Promise<{ sumCents: number }> {
+    if (!payoutLineIds?.length) {
+      throw new BadRequestException('No payout lines selected');
+    }
+    const service = this.supabaseService.getServiceClient();
+    const { data: rows, error } = await service
+      .from('payout_lines')
+      .select('amount')
+      .eq('project_id', projectId)
+      .in('id', payoutLineIds)
+      .in('status', ['approved_unpaid', 'pending_payout']);
+    if (error) {
+      throw new InternalServerErrorException(`Failed to load payout lines: ${error.message}`);
+    }
+    if ((rows?.length ?? 0) !== payoutLineIds.length) {
+      throw new BadRequestException(
+        'One or more payout lines were not found or are not ready to pay (must be approved or pending funding)',
+      );
+    }
+    let sum = 0;
+    for (const r of rows || []) {
+      sum += Math.round(Number((r as { amount: number }).amount) * 100);
+    }
+    return { sumCents: sum };
+  }
+
+  private async notifyFreelancerPayoutPendingApproval(
+    payoutLineId: string,
+    freelancerUserId: string,
+    amount: number,
+    projectName: string,
+    projectId: string,
+  ): Promise<void> {
+    const amountStr = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(
+      Number(amount),
+    );
+    await this.notificationsService
+      .createNotification({
+        userId: freelancerUserId,
+        type: 'payout_pending_approval',
+        title: 'Payout pending review',
+        message: `A payout of ${amountStr} from ${projectName} is waiting for approval.`,
+        link: buildEconomyPath(projectId, payoutLineId),
+        metadata: { payout_line_id: payoutLineId, project_id: projectId },
+      })
+      .catch((err) =>
+        console.warn('[Economy] Failed to create pending approval notification:', err),
+      );
+  }
+
+  private async notifyFreelancerPayoutLinkSent(
+    line: { id: string; freelancer_user_id: string; amount: number; currency?: string },
+    projectName: string,
+    projectId: string,
+    dotsUrl?: string | null,
+  ): Promise<void> {
+    const amountStr = new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: line.currency ?? 'USD',
+    }).format(Number(line.amount));
+    await this.notificationsService
+      .createNotification({
+        userId: line.freelancer_user_id,
+        type: 'payout_link_sent',
+        title: 'Claim your payment',
+        message: `A payment link for ${amountStr} from ${projectName} is ready. Check your email or open Kloudboard to continue.`,
+        link: buildEconomyPath(projectId, line.id),
+        metadata: {
+          payout_line_id: line.id,
+          project_id: projectId,
+          dots_link_url: dotsUrl ?? null,
+        },
+      })
+      .catch((err) =>
+        console.warn('[Economy] Failed to create payout link sent notification:', err),
+      );
+  }
+
+  /**
+   * Send in-app notification and email to a freelancer when their payout is completed.
+   * @param walletCreditMode accrual_withdrawable = internal wallet credit (withdraw);
+   *   dots_settled_ledger = Dots already paid out; store ledger row only (not withdrawable again).
    */
   private async notifyFreelancerOfPayout(
     line: { id: string; freelancer_user_id?: string | null; freelancer_name?: string | null; freelancer_email?: string | null; amount: number; currency?: string },
     projectName: string,
     projectId: string,
+    walletCreditMode: 'accrual_withdrawable' | 'dots_settled_ledger',
   ): Promise<void> {
     const formatAmount = (amount: number, currency = 'USD') =>
       new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(Number(amount));
 
     const amountStr = formatAmount(line.amount, line.currency);
 
-    // Credit the freelancer's Kloudboard wallet so the balance shows in "My Earnings"
+    const depositMethod =
+      walletCreditMode === 'accrual_withdrawable' ? 'payout' : 'payout_ledger';
+
+    // Credit ledger / withdrawable balance (accrual) or history-only row (Dots-settled immediate)
     if (line.freelancer_user_id) {
       try {
         const amountCents = Math.round(Number(line.amount) * 100);
@@ -1055,7 +1304,7 @@ export class EconomyService {
           await supabase.from('wallet_deposits').insert({
             user_id: line.freelancer_user_id,
             amount_cents: amountCents,
-            method: 'payout',
+            method: depositMethod,
             note: `Payment of ${amountStr} from ${projectName}`,
             status: 'completed',
           });
@@ -1065,6 +1314,11 @@ export class EconomyService {
       }
     }
 
+    const inAppMessage =
+      walletCreditMode === 'accrual_withdrawable'
+        ? `You received a payment of ${amountStr} from ${projectName}. Funds have been added to your wallet.`
+        : `You received a payment of ${amountStr} from ${projectName}. It has been sent to your payout method.`;
+
     // In-app notification
     if (line.freelancer_user_id) {
       this.notificationsService
@@ -1072,8 +1326,8 @@ export class EconomyService {
           userId: line.freelancer_user_id,
           type: 'payout_received',
           title: 'Payment received',
-          message: `You received a payment of ${amountStr} from ${projectName}. Funds have been added to your wallet.`,
-          link: '/economy',
+          message: inAppMessage,
+          link: buildEconomyPath(projectId, line.id),
           metadata: { payout_line_id: line.id, project_id: projectId },
         })
         .catch((err) =>
@@ -1083,18 +1337,30 @@ export class EconomyService {
 
     // Email notification with PDF invoice attachment via EmailService
     if (line.freelancer_email?.trim() && this.emailService) {
-      this.emailService
-        .sendPayoutNotificationEmail({
+      try {
+        const result = await this.emailService.sendPayoutNotificationEmail({
           to: line.freelancer_email.trim(),
           recipientName: line.freelancer_name?.trim() || undefined,
           amount: amountStr,
           projectName,
           date: new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }),
           payoutLineId: line.id,
-        })
-        .catch((err) =>
-          console.warn('[Economy] Failed to send freelancer payout email:', err),
+          projectId,
+        });
+        if (!result.success) {
+          const errStr = String(result.error ?? '');
+          const detail = `[Economy] Freelancer payout email failed projectId=${projectId} payoutLineId=${line.id} error=${errStr}`;
+          if (errStr === 'invoice_pdf_failed') {
+            this.logger.error(detail);
+          } else {
+            this.logger.warn(detail);
+          }
+        }
+      } catch (err) {
+        this.logger.error(
+          `[Economy] Freelancer payout email threw projectId=${projectId} payoutLineId=${line.id}: ${err instanceof Error ? err.message : err}`,
         );
+      }
     }
   }
 
@@ -1208,8 +1474,8 @@ export class EconomyService {
             type: 'payment_sent',
             title: 'Payment completed',
             message: `Payment of ${amountStr} to ${name} has been completed.`,
-            link: '/economy',
-            metadata: { payout_line_id: line.id },
+            link: buildEconomyPath(line.project_id, line.id),
+            metadata: { payout_line_id: line.id, project_id: line.project_id },
           })
           .catch((err) =>
             console.warn('[Economy] Failed to create payment confirmation notification:', err),
@@ -1221,6 +1487,7 @@ export class EconomyService {
         { id: line.id, freelancer_user_id: line.freelancer_user_id, freelancer_name: line.freelancer_name, freelancer_email: line.freelancer_email, amount: line.amount ?? 0, currency: line.currency },
         projectName,
         line.project_id,
+        'dots_settled_ledger',
       ).catch(() => { });
     }
 
@@ -1574,7 +1841,6 @@ export class EconomyService {
   }
 
   private async generateRecurringForProject(projectId: string) {
-
     const service = this.supabaseService.getServiceClient();
     const { data: payoutConfigRows, error: configError } = await service
       .from('payout_config')
@@ -1586,7 +1852,6 @@ export class EconomyService {
     }
 
     const memberIds = [...new Set(payoutConfigRows.map((r: any) => r.member_id))];
-    // Use service client so RLS does not block member/user lookup (access already verified above)
     const { data: members } = await service
       .from('project_members')
       .select('id, user_id, joined_at')

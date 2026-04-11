@@ -3,6 +3,7 @@ import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { WalletService } from './wallet.service';
 import { DotsService } from '../dots/dots.service';
 import { extractAccessToken } from '../common/utils/request.util';
+import { depositMethodLabel } from './wallet-deposit-labels.util';
 
 @Controller('api/wallet')
 @UseGuards(SupabaseAuthGuard)
@@ -36,18 +37,19 @@ export class WalletController {
         this.walletService.getWithdrawals(userId, accessToken),
         this.walletService.getPayoutDebits(userId),
       ]);
-      const depositTx = deposits.map((d) => ({
-        id: d.id,
-        type: 'deposit' as const,
-        amount: d.amount_cents / 100,
-        amount_cents: d.amount_cents,
-        description: d.note
-          ? `${d.note} (${d.method === 'card' ? 'Card' : 'Bank Transfer'})`
-          : `Deposit via ${d.method === 'card' ? 'Card' : 'Bank Transfer'}`,
-        date: d.created_at,
-        status: (d.status ?? '').toLowerCase(),
-        method: d.method,
-      }));
+      const depositTx = deposits.map((d) => {
+        const channel = depositMethodLabel(d.method);
+        return {
+          id: d.id,
+          type: 'deposit' as const,
+          amount: d.amount_cents / 100,
+          amount_cents: d.amount_cents,
+          description: d.note ? `${d.note} (${channel})` : `Deposit via ${channel}`,
+          date: d.created_at,
+          status: (d.status ?? '').toLowerCase(),
+          method: d.method,
+        };
+      });
       const withdrawalTx = withdrawals.map((w) => ({
         id: w.id,
         type: 'withdrawal' as const,
@@ -92,6 +94,7 @@ export class WalletController {
           dots_transfer_id: d.dots_transfer_id,
           amount_cents: d.amount_cents,
           method: d.method,
+          method_label: depositMethodLabel(d.method),
           status: d.status,
           created_at: d.created_at,
           user_email: d.user_email,
@@ -344,6 +347,45 @@ export class WalletController {
       return await this.walletService.getAppAchStatus(userId);
     } catch (error: any) {
       const message = error?.message ?? 'Failed to check app bank account status';
+      const status = error?.status ?? error?.getStatus?.() ?? HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(message, status);
+    }
+  }
+
+  @Post('freelancer-withdraw-dots')
+  async freelancerWithdrawDots(
+    @Request() req: any,
+    @Body() body: { amount: number; note?: string },
+  ) {
+    try {
+      const userId = req.user?.userId;
+      if (!userId) {
+        throw new HttpException('Unauthorized', HttpStatus.UNAUTHORIZED);
+      }
+      const amount = Number(body?.amount);
+      if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+        throw new HttpException('Amount must be a positive number', HttpStatus.BAD_REQUEST);
+      }
+      const amountCents = Math.round(amount * 100);
+      const record = await this.walletService.freelancerWithdrawViaDots(
+        userId,
+        amountCents,
+        body?.note,
+      );
+      return {
+        success: true,
+        transaction: {
+          id: record.id,
+          type: 'withdrawal',
+          amount: record.amount_cents / 100,
+          amount_cents: record.amount_cents,
+          description: record.note?.trim() || 'Withdrawal to your payout method (Dots)',
+          date: record.created_at,
+          status: record.status,
+        },
+      };
+    } catch (error: any) {
+      const message = error?.message ?? 'Withdrawal failed';
       const status = error?.status ?? error?.getStatus?.() ?? HttpStatus.INTERNAL_SERVER_ERROR;
       throw new HttpException(message, status);
     }

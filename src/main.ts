@@ -7,8 +7,11 @@ import { existsSync } from "fs";
 import { AppModule } from "./app.module";
 import { SupabaseService } from "./supabase/supabase.service";
 import { JwtExceptionFilter } from "./common/filters/jwt-exception.filter";
+import * as dns from "node:dns";
 
 async function bootstrap() {
+  // Prefer IPv4 first — avoids long connect timeouts when IPv6 is broken but IPv4 works (common on some networks).
+  dns.setDefaultResultOrder("ipv4first");
   const cwd = process.cwd();
   const frontendEnvPaths = [
     resolve(cwd, "..", "kloudboard-frontend", ".env.local"),
