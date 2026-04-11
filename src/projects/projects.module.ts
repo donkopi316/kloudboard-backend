@@ -10,6 +10,7 @@ import { PaymentProfilesController } from './payment-profiles.controller';
 import { TeamPayoutConfigController } from './team-payout-config.controller';
 import { VideosController } from './videos.controller';
 import { PermissionsRoleController } from './permissions-role.controller';
+import { MemberPermissionsController } from './member-permissions.controller';
 import { SupabaseModule } from '../supabase/supabase.module';
 import { AuthModule } from '../auth/auth.module';
 import { EmailModule } from '../email/email.module';
@@ -18,9 +19,10 @@ import { EconomyModule } from '../economy/economy.module';
 import { MeetingsModule } from '../meetings/meetings.module';
 import { EventsModule } from '../events/events.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { StripeModule } from '../stripe/stripe.module';
 
 @Module({
-  imports: [SupabaseModule, AuthModule, EmailModule, StorageModule, EconomyModule, NotificationsModule, MeetingsModule, EventsModule],
+  imports: [SupabaseModule, AuthModule, EmailModule, StorageModule, EconomyModule, NotificationsModule, MeetingsModule, EventsModule, StripeModule],
   controllers: [
     ProjectsController,
     StagesController,
@@ -31,6 +33,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
     TeamPayoutConfigController,
     VideosController,
     PermissionsRoleController,
+    MemberPermissionsController,
   ],
   providers: [ProjectsService, StagesService],
   exports: [ProjectsService, StagesService],
