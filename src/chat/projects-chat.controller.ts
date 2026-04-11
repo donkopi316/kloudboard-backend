@@ -326,6 +326,30 @@ export class ProjectsChatController {
     }
   }
 
+  @Delete('channels/:channelId')
+  async deleteChannel(
+    @Param('projectId') projectId: string,
+    @Param('channelId') channelId: string,
+    @Request() req: any,
+  ) {
+    try {
+      const accessToken = extractAccessToken(req);
+      return await this.chatService.deleteChannel(
+        projectId,
+        channelId,
+        req.user.userId,
+        accessToken || undefined,
+      );
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      const message = error instanceof Error ? error.message : '';
+      throw new HttpException(
+        message || 'Failed to delete channel',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
+
   @Get('inbox')
   async getInbox(
     @Param('projectId') projectId: string,

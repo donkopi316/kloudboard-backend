@@ -1,17 +1,25 @@
 import {
   Injectable,
+  Logger,
   NotFoundException,
   ForbiddenException,
+  BadRequestException,
 } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
 import { ChatAccessService } from './chat-access.service';
 import { ChatCategoriesService } from './chat-categories.service';
+import {
+  getOrCreateBroadcastChannel,
+  removeBroadcastChannelFromCache,
+} from './chat-broadcast.helper';
 import { CreateDmDto } from './dto/create-dm.dto';
 import { CreateChannelDto } from './dto/create-channel.dto';
 import { UpdateChannelDto } from './dto/update-channel.dto';
 
 @Injectable()
 export class ChatChannelsService {
+  private readonly logger = new Logger(ChatChannelsService.name);
+
   constructor(
     private supabaseService: SupabaseService,
     private chatAccessService: ChatAccessService,
@@ -397,5 +405,106 @@ export class ChatChannelsService {
     }
 
     return { channel: updated };
+  }
+
+  async deleteChannel(
+    projectId: string,
+    channelId: string,
+    userId: string,
+    _accessToken?: string,
+  ) {
+    const supabase = this.supabaseService.getServiceClient();
+
+    const { isOwner } =
+      await this.chatAccessService.verifyProjectAccess(projectId, userId);
+
+    if (!isOwner) {
+      throw new ForbiddenException(
+        'Only the project owner can delete channels',
+      );
+    }
+
+    const { data: channel, error: fetchError } = await supabase
+      .from('chat_channels')
+      .select('id, project_id, type, name')
+      .eq('id', channelId)
+      .eq('project_id', projectId)
+      .maybeSingle();
+
+    if (fetchError || !channel) {
+      throw new NotFoundException('Channel not found');
+    }
+
+    if (channel.type === 'general') {
+      throw new BadRequestException('The general channel cannot be deleted');
+    }
+
+    if (channel.type === 'dm') {
+      throw new BadRequestException(
+        'DM channels cannot be deleted through this endpoint',
+      );
+    }
+
+    // Collect message ids for cleaning up dependent rows that may not have
+    // ON DELETE CASCADE FKs yet.
+    const { data: messageRows } = await supabase
+      .from('channel_messages')
+      .select('id')
+      .eq('channel_id', channelId);
+    const messageIds = (messageRows || []).map((m: { id: string }) => m.id);
+
+    if (messageIds.length > 0) {
+      await supabase
+        .from('message_reactions')
+        .delete()
+        .in('message_id', messageIds);
+      await supabase
+        .from('pinned_messages')
+        .delete()
+        .in('message_id', messageIds);
+    }
+
+    await supabase
+      .from('channel_messages')
+      .delete()
+      .eq('channel_id', channelId);
+
+    await supabase
+      .from('channel_members')
+      .delete()
+      .eq('channel_id', channelId);
+
+    const { error: deleteError } = await supabase
+      .from('chat_channels')
+      .delete()
+      .eq('id', channelId)
+      .eq('project_id', projectId);
+
+    if (deleteError) {
+      throw new Error(`Failed to delete channel: ${deleteError.message}`);
+    }
+
+    try {
+      const broadcastChannel = await getOrCreateBroadcastChannel(
+        supabase,
+        channelId,
+      );
+      await broadcastChannel.send({
+        type: 'broadcast',
+        event: 'channel_deleted',
+        payload: {
+          channel_id: channelId,
+          project_id: projectId,
+        },
+      });
+    } catch (err) {
+      this.logger.warn(
+        `[deleteChannel] broadcast failed for channel ${channelId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      removeBroadcastChannelFromCache(channelId);
+    }
+
+    return { success: true };
   }
 }

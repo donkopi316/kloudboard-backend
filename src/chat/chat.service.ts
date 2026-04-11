@@ -119,6 +119,20 @@ export class ChatService {
     );
   }
 
+  async deleteChannel(
+    projectId: string,
+    channelId: string,
+    userId: string,
+    accessToken?: string,
+  ) {
+    return this.chatChannelsService.deleteChannel(
+      projectId,
+      channelId,
+      userId,
+      accessToken,
+    );
+  }
+
   async listChannelCategories(projectId: string, userId: string) {
     return this.chatCategoriesService.listCategories(projectId, userId);
   }
