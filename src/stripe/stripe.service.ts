@@ -1,10 +1,17 @@
-import { Injectable, ForbiddenException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  ForbiddenException,
+  BadRequestException,
+  NotFoundException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SupabaseService } from '../supabase/supabase.service';
 import Stripe from 'stripe';
 
 @Injectable()
 export class StripeService {
+  private readonly logger = new Logger(StripeService.name);
   private readonly stripe: Stripe;
 
   private readonly proMonthlyPriceId: string;
@@ -84,26 +91,21 @@ export class StripeService {
     return customer.id;
   }
 
-  private async countUserSeats(userId: string): Promise<number> {
+  /**
+   * Counts billable seats for a workspace (project): owner + all non-guest
+   * members. Guests are always free.
+   */
+  private async countWorkspaceSeats(projectId: string): Promise<number> {
     const supabase = this.supabaseService.getServiceClient();
 
-    // Get all projects owned by this user
-    const { data: ownedProjects } = await supabase
-      .from('projects')
-      .select('id')
-      .eq('user_id', userId);
-
-    if (!ownedProjects?.length) return 1; // At minimum, the owner counts as 1 seat
-
-    const projectIds = ownedProjects.map((p) => p.id);
-
-    // Count unique non-guest members across all owned projects (including the owner)
     const { data: members } = await supabase
       .from('project_members')
       .select('user_id, role_tier')
-      .in('project_id', projectIds)
+      .eq('project_id', projectId)
       .neq('role_tier', 'guest');
 
+    // project_members typically contains the owner row too. If it doesn't,
+    // the minimum billable count is still 1 (the owner).
     if (!members?.length) return 1;
 
     const uniqueUserIds = new Set(members.map((m) => m.user_id));
@@ -111,96 +113,148 @@ export class StripeService {
   }
 
   /**
-   * Recounts seats for a project owner and updates their Stripe subscription quantity.
+   * Verifies that `userId` is the owner of `projectId`. Throws 404/403.
+   * Returns the project row.
+   */
+  private async assertWorkspaceOwner(projectId: string, userId: string) {
+    const supabase = this.supabaseService.getServiceClient();
+    const { data: project, error } = await supabase
+      .from('projects')
+      .select('id, user_id, plan, stripe_subscription_id')
+      .eq('id', projectId)
+      .maybeSingle();
+
+    if (error) {
+      this.logger.error(
+        `[assertWorkspaceOwner] Supabase error loading project ${projectId}: ${error.message}`,
+      );
+      throw new NotFoundException('Workspace not found');
+    }
+    if (!project) {
+      this.logger.warn(
+        `[assertWorkspaceOwner] Project ${projectId} not found (caller=${userId})`,
+      );
+      throw new NotFoundException('Workspace not found');
+    }
+    if (project.user_id !== userId) {
+      this.logger.warn(
+        `[assertWorkspaceOwner] 403: project ${projectId} owned by ${project.user_id}, caller is ${userId}`,
+      );
+      throw new ForbiddenException(
+        'Only the workspace owner can manage billing for this workspace',
+      );
+    }
+    return project as {
+      id: string;
+      user_id: string;
+      plan: string | null;
+      stripe_subscription_id: string | null;
+    };
+  }
+
+  /**
+   * Recounts seats for a workspace and updates its Stripe subscription quantity.
    * - Adding seats: charges prorated amount immediately via a new invoice
    * - Removing seats: credits prorated amount on the next invoice
+   *
+   * Looks up the Stripe subscription id directly from the project row, so it
+   * no longer depends on user-level subscription fields.
    */
   async syncSeatsForProjectOwner(projectId: string, memberRemoved = false): Promise<void> {
     const supabase = this.supabaseService.getServiceClient();
 
     const { data: project } = await supabase
       .from('projects')
-      .select('user_id')
+      .select('plan, stripe_subscription_id')
       .eq('id', projectId)
       .maybeSingle();
 
-    if (!project?.user_id) return;
+    if (!project?.stripe_subscription_id || project.plan !== 'pro') return;
 
-    const { data: owner } = await supabase
-      .from('users')
-      .select('subscription_status, stripe_customer_id')
-      .eq('id', project.user_id)
-      .maybeSingle();
+    const newSeatCount = await this.countWorkspaceSeats(projectId);
 
-    if (owner?.subscription_status !== 'active' || !owner.stripe_customer_id) return;
+    const sub = await this.stripe.subscriptions.retrieve(project.stripe_subscription_id);
+    if (sub.status !== 'active' && sub.status !== 'trialing') return;
 
-    const newSeatCount = await this.countUserSeats(project.user_id);
+    const subItem = sub.items.data[0];
+    if (!subItem || subItem.quantity === newSeatCount) return;
 
-    const subscriptions = await this.stripe.subscriptions.list({
-      customer: owner.stripe_customer_id,
-      status: 'active',
-      limit: 10,
-    });
-
-    const proSub = subscriptions.data.find((sub) => {
-      const priceId = sub.items.data[0]?.price?.id;
-      return priceId && this.isProPrice(priceId);
-    });
-
-    if (!proSub) return;
-
-    const subItem = proSub.items.data[0];
-    if (subItem.quantity === newSeatCount) return;
-
-    await this.stripe.subscriptions.update(proSub.id, {
+    await this.stripe.subscriptions.update(sub.id, {
       items: [{ id: subItem.id, quantity: newSeatCount }],
       // Adding seats: charge immediately. Removing seats: credit on next invoice.
       proration_behavior: memberRemoved ? 'create_prorations' : 'always_invoice',
     });
 
     await supabase
-      .from('users')
+      .from('projects')
       .update({ seat_count: newSeatCount })
-      .eq('id', project.user_id);
+      .eq('id', projectId);
   }
 
   async createCheckoutSession(
     userId: string,
     email: string,
-    body: { type: 'pro'; interval: 'monthly' | 'annual' } | { type: 'storage'; tier: string },
+    body:
+      | { type: 'pro'; interval: 'monthly' | 'annual'; workspaceId: string }
+      | { type: 'storage'; tier: string },
   ): Promise<{ url: string }> {
     const customerId = await this.getOrCreateStripeCustomer(userId, email);
     const frontendUrl = this.getFrontendUrl();
 
     if (body.type === 'pro') {
-      const priceId = body.interval === 'monthly' ? this.proMonthlyPriceId : this.proAnnualPriceId;
-      const seatCount = await this.countUserSeats(userId);
+      // Per-workspace billing: caller must own the workspace they're upgrading.
+      const project = await this.assertWorkspaceOwner(body.workspaceId, userId);
+
+      if (project.plan === 'pro') {
+        throw new BadRequestException('Workspace is already on the Pro plan');
+      }
+
+      const priceId =
+        body.interval === 'monthly' ? this.proMonthlyPriceId : this.proAnnualPriceId;
+      const seatCount = await this.countWorkspaceSeats(body.workspaceId);
 
       const session = await this.stripe.checkout.sessions.create({
         customer: customerId,
         mode: 'subscription',
         line_items: [{ price: priceId, quantity: seatCount }],
         allow_promotion_codes: true,
-        success_url: `${frontendUrl}/dashboard?checkout=success`,
+        success_url: `${frontendUrl}/dashboard?checkout=success&workspace=${body.workspaceId}`,
         cancel_url: `${frontendUrl}/pricing?checkout=cancelled`,
-        subscription_data: { metadata: { user_id: userId } },
-        metadata: { user_id: userId },
+        // workspace_id is the primary key the webhook uses to route the
+        // subscription to the right project row. user_id is kept for audit.
+        subscription_data: {
+          metadata: { workspace_id: body.workspaceId, user_id: userId },
+        },
+        metadata: {
+          workspace_id: body.workspaceId,
+          user_id: userId,
+          type: 'pro',
+        },
       });
 
       return { url: session.url! };
     }
 
-    // Storage add-on
+    // Storage add-on — requires the caller to own at least one Pro workspace.
     const supabase = this.supabaseService.getServiceClient();
+    const { data: proProjects } = await supabase
+      .from('projects')
+      .select('id')
+      .eq('user_id', userId)
+      .eq('plan', 'pro')
+      .limit(1);
+
+    if (!proProjects?.length) {
+      throw new ForbiddenException(
+        'An active Pro workspace is required for storage add-ons',
+      );
+    }
+
     const { data: user } = await supabase
       .from('users')
-      .select('subscription_status, storage_subscription_id')
+      .select('storage_subscription_id')
       .eq('id', userId)
       .maybeSingle();
-
-    if (user?.subscription_status !== 'active') {
-      throw new ForbiddenException('An active PRO subscription is required for storage add-ons');
-    }
 
     const storagePriceId = this.storagePriceIds[body.tier];
     if (!storagePriceId) {
@@ -208,7 +262,7 @@ export class StripeService {
     }
 
     // If user already has a storage subscription, update it instead
-    if (user.storage_subscription_id) {
+    if (user?.storage_subscription_id) {
       const existingSub = await this.stripe.subscriptions.retrieve(user.storage_subscription_id);
       const itemId = existingSub.items.data[0]?.id;
       if (itemId) {
@@ -316,26 +370,40 @@ export class StripeService {
   }
 
   async handleSubscriptionCreatedOrUpdated(sub: Stripe.Subscription): Promise<void> {
-    const userId = sub.metadata?.user_id;
-    if (!userId) return;
-
     const priceId = sub.items.data[0]?.price?.id;
     if (!priceId) return;
 
     const supabase = this.supabaseService.getServiceClient();
 
     if (this.isProPrice(priceId)) {
+      // Pro is per-workspace. Prefer workspace_id from metadata, fall back to
+      // looking up the existing stripe_subscription_id on projects (handles
+      // edge cases where metadata was not set, e.g. migrated subs).
+      const workspaceId =
+        sub.metadata?.workspace_id ||
+        (await this.findWorkspaceBySubscriptionId(sub.id));
+      if (!workspaceId) return;
+
       const interval = sub.items.data[0]?.price?.recurring?.interval;
+      const isActive = sub.status === 'active' || sub.status === 'trialing';
       await supabase
-        .from('users')
+        .from('projects')
         .update({
-          subscription_status: sub.status === 'active' ? 'active' : sub.status,
-          subscription_plan: interval === 'year' ? 'annual' : 'monthly',
-          stripe_customer_id: sub.customer as string,
+          plan: isActive ? 'pro' : 'free',
+          subscription_status: sub.status,
+          subscription_interval: interval === 'year' ? 'annual' : 'monthly',
+          stripe_subscription_id: sub.id,
           seat_count: sub.items.data[0]?.quantity ?? 1,
         })
-        .eq('id', userId);
-    } else if (this.isStoragePrice(priceId)) {
+        .eq('id', workspaceId);
+      return;
+    }
+
+    if (this.isStoragePrice(priceId)) {
+      // Storage add-on is still keyed to the user who purchased it. When
+      // storage is migrated to per-workspace, update this block the same way.
+      const userId = sub.metadata?.user_id;
+      if (!userId) return;
       const tier = this.priceIdToStorageTier(priceId);
       await supabase
         .from('users')
@@ -348,24 +416,33 @@ export class StripeService {
   }
 
   async handleSubscriptionDeleted(sub: Stripe.Subscription): Promise<void> {
-    const userId = sub.metadata?.user_id;
-    if (!userId) return;
-
     const priceId = sub.items.data[0]?.price?.id;
     if (!priceId) return;
 
     const supabase = this.supabaseService.getServiceClient();
 
     if (this.isProPrice(priceId)) {
+      const workspaceId =
+        sub.metadata?.workspace_id ||
+        (await this.findWorkspaceBySubscriptionId(sub.id));
+      if (!workspaceId) return;
+
       await supabase
-        .from('users')
+        .from('projects')
         .update({
+          plan: 'free',
           subscription_status: 'cancelled',
-          subscription_plan: null,
+          subscription_interval: null,
+          stripe_subscription_id: null,
           seat_count: 0,
         })
-        .eq('id', userId);
-    } else if (this.isStoragePrice(priceId)) {
+        .eq('id', workspaceId);
+      return;
+    }
+
+    if (this.isStoragePrice(priceId)) {
+      const userId = sub.metadata?.user_id;
+      if (!userId) return;
       await supabase
         .from('users')
         .update({
@@ -376,15 +453,41 @@ export class StripeService {
     }
   }
 
+  private async findWorkspaceBySubscriptionId(subId: string): Promise<string | null> {
+    const supabase = this.supabaseService.getServiceClient();
+    const { data } = await supabase
+      .from('projects')
+      .select('id')
+      .eq('stripe_subscription_id', subId)
+      .maybeSingle();
+    return data?.id ?? null;
+  }
+
   async handlePaymentFailed(invoice: Stripe.Invoice): Promise<void> {
     const subId = (invoice as any).subscription as string | null;
     if (!subId) return;
 
     const sub = await this.stripe.subscriptions.retrieve(subId);
-    const userId = sub.metadata?.user_id;
-    if (!userId) return;
+    const priceId = sub.items.data[0]?.price?.id;
+    if (!priceId) return;
 
     const supabase = this.supabaseService.getServiceClient();
+
+    if (this.isProPrice(priceId)) {
+      const workspaceId =
+        sub.metadata?.workspace_id ||
+        (await this.findWorkspaceBySubscriptionId(sub.id));
+      if (!workspaceId) return;
+      await supabase
+        .from('projects')
+        .update({ subscription_status: 'past_due' })
+        .eq('id', workspaceId);
+      return;
+    }
+
+    // Storage add-on fallback — still user-scoped.
+    const userId = sub.metadata?.user_id;
+    if (!userId) return;
     await supabase
       .from('users')
       .update({ subscription_status: 'past_due' })

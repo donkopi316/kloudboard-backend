@@ -1,4 +1,4 @@
-import { IsString, IsIn, ValidateIf } from 'class-validator';
+import { IsString, IsIn, IsUUID, ValidateIf } from 'class-validator';
 
 export class CreateCheckoutSessionDto {
   @IsString()
@@ -9,6 +9,13 @@ export class CreateCheckoutSessionDto {
   @IsString()
   @IsIn(['monthly', 'annual'])
   interval?: 'monthly' | 'annual';
+
+  // Pro is billed per-workspace. Frontend must send the id of the project
+  // being upgraded so the backend can verify ownership and scope the
+  // Stripe subscription to that workspace.
+  @ValidateIf((o) => o.type === 'pro')
+  @IsUUID()
+  workspaceId?: string;
 
   @ValidateIf((o) => o.type === 'storage')
   @IsString()

@@ -26,6 +26,7 @@ export class StripeController {
       return this.stripeService.createCheckoutSession(userId, email, {
         type: 'pro',
         interval: dto.interval!,
+        workspaceId: dto.workspaceId!,
       });
     }
 
