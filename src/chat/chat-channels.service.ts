@@ -324,6 +324,74 @@ export class ChatChannelsService {
     });
   }
 
+  /**
+   * Resolves whether a user has the `chat_manage_channels` grant for a
+   * specific channel, mirroring the frontend's `resolveChannelPermission` in
+   * `lib/permissions/chat-channel-permissions.ts`. Owner check is intentionally
+   * NOT done here — callers should short-circuit on owner first.
+   *
+   * Layer order:
+   *  1. per-channel, per-user override (channel_member_permissions)
+   *  2. channel default (chat_channels.default_permissions)
+   *  3. project-level fallback (project_members.permissions)
+   */
+  private async hasManageChannelGrant(
+    projectId: string,
+    channelId: string,
+    userId: string,
+  ): Promise<boolean> {
+    const supabase = this.supabaseService.getServiceClient();
+
+    const { data: override } = await supabase
+      .from('channel_member_permissions')
+      .select('permissions')
+      .eq('channel_id', channelId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    const overridePerms = (override?.permissions ?? null) as Record<
+      string,
+      boolean
+    > | null;
+    if (overridePerms && 'chat_manage_channels' in overridePerms) {
+      return overridePerms.chat_manage_channels === true;
+    }
+
+    // Channel-level defaults. The `default_permissions` column may not exist
+    // in every environment yet, so tolerate select errors and fall through.
+    try {
+      const { data: channel, error: defaultsError } = await supabase
+        .from('chat_channels')
+        .select('default_permissions')
+        .eq('id', channelId)
+        .maybeSingle();
+      if (!defaultsError) {
+        const defaults = (channel?.default_permissions ?? null) as Record<
+          string,
+          boolean
+        > | null;
+        if (defaults && 'chat_manage_channels' in defaults) {
+          return defaults.chat_manage_channels === true;
+        }
+      }
+    } catch (err) {
+      this.logger.debug(
+        `[hasManageChannelGrant] default_permissions lookup skipped: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const { data: member } = await supabase
+      .from('project_members')
+      .select('permissions')
+      .eq('project_id', projectId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    const memberPerms = (member?.permissions ?? null) as Record<
+      string,
+      boolean
+    > | null;
+    return memberPerms?.chat_manage_channels === true;
+  }
+
   async updateChannel(
     projectId: string,
     channelId: string,
@@ -344,7 +412,7 @@ export class ChatChannelsService {
       .maybeSingle();
 
     if (fetchError || !channel) {
-      throw new Error('Channel not found');
+      throw new NotFoundException('Channel not found');
     }
 
     if (channel.type === 'dm') {
@@ -352,9 +420,13 @@ export class ChatChannelsService {
     }
 
     const isCreator = channel.created_by === userId;
-    if (!isOwner && !isCreator) {
+    const canManage =
+      isOwner ||
+      isCreator ||
+      (await this.hasManageChannelGrant(projectId, channelId, userId));
+    if (!canManage) {
       throw new ForbiddenException(
-        'Only the project owner or channel creator can update this channel',
+        'You do not have permission to update this channel',
       );
     }
 
@@ -418,12 +490,6 @@ export class ChatChannelsService {
     const { isOwner } =
       await this.chatAccessService.verifyProjectAccess(projectId, userId);
 
-    if (!isOwner) {
-      throw new ForbiddenException(
-        'Only the project owner can delete channels',
-      );
-    }
-
     const { data: channel, error: fetchError } = await supabase
       .from('chat_channels')
       .select('id, project_id, type, name')
@@ -435,8 +501,20 @@ export class ChatChannelsService {
       throw new NotFoundException('Channel not found');
     }
 
+    // The general channel can never be deleted, even by owners with the
+    // permission. This must be checked before the permission gate so that
+    // grantees who try to delete general get the same 400 owners do.
     if (channel.type === 'general') {
       throw new BadRequestException('The general channel cannot be deleted');
+    }
+
+    const canManage =
+      isOwner ||
+      (await this.hasManageChannelGrant(projectId, channelId, userId));
+    if (!canManage) {
+      throw new ForbiddenException(
+        'You do not have permission to delete this channel',
+      );
     }
 
     if (channel.type === 'dm') {
