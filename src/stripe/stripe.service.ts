@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SupabaseService } from '../supabase/supabase.service';
+import { AffiliateService } from '../affiliate/affiliate.service';
 import Stripe from 'stripe';
 
 @Injectable()
@@ -26,9 +27,12 @@ export class StripeService {
     '1m': 1000000,
   };
 
+  private readonly referralCouponId: string;
+
   constructor(
     private readonly configService: ConfigService,
     private readonly supabaseService: SupabaseService,
+    private readonly affiliateService: AffiliateService,
   ) {
     this.stripe = new Stripe(this.configService.get<string>('STRIPE_SECRET_KEY')!.trim());
 
@@ -50,6 +54,8 @@ export class StripeService {
       '250k': this.configService.get<string>('STRIPE_TOKENS_250K_PRICE_ID')!,
       '1m': this.configService.get<string>('STRIPE_TOKENS_1M_PRICE_ID')!,
     };
+
+    this.referralCouponId = this.configService.get<string>('STRIPE_REFERRAL_COUPON_ID') || 'REFERRAL_20_3MO';
   }
 
   private getFrontendUrl(): string {
@@ -200,6 +206,7 @@ export class StripeService {
   ): Promise<{ url: string }> {
     const customerId = await this.getOrCreateStripeCustomer(userId, email);
     const frontendUrl = this.getFrontendUrl();
+    const discountParams = await this.buildDiscountParams(customerId, email);
 
     if (body.type === 'pro') {
       // Per-workspace billing: caller must own the workspace they're upgrading.
@@ -217,7 +224,7 @@ export class StripeService {
         customer: customerId,
         mode: 'subscription',
         line_items: [{ price: priceId, quantity: seatCount }],
-        allow_promotion_codes: true,
+        ...discountParams,
         success_url: `${frontendUrl}/dashboard?checkout=success&workspace=${body.workspaceId}`,
         cancel_url: `${frontendUrl}/pricing?checkout=cancelled`,
         // workspace_id is the primary key the webhook uses to route the
@@ -284,7 +291,7 @@ export class StripeService {
       customer: customerId,
       mode: 'subscription',
       line_items: [{ price: storagePriceId, quantity: 1 }],
-      allow_promotion_codes: true,
+      ...discountParams,
       success_url: `${frontendUrl}/dashboard?checkout=storage-success`,
       cancel_url: `${frontendUrl}/dashboard?checkout=cancelled`,
       metadata: { user_id: userId, type: 'storage', tier: body.tier },
@@ -450,6 +457,49 @@ export class StripeService {
           storage_subscription_id: null,
         })
         .eq('id', userId);
+    }
+  }
+
+  private async buildDiscountParams(
+    customerId: string,
+    email: string,
+  ): Promise<
+    | { discounts: { promotion_code: string }[] }
+    | { allow_promotion_codes: true }
+  > {
+    const { eligible } = await this.affiliateService.getReferralEligibility(email);
+    if (!eligible) {
+      return { allow_promotion_codes: true };
+    }
+
+    try {
+      // Check if this customer already has a referral promo code
+      const existing = await this.stripe.promotionCodes.list({
+        customer: customerId,
+        limit: 10,
+      });
+
+      const alreadyUsed = existing.data.some((pc) => {
+        const coupon = pc.promotion.coupon;
+        const couponId = typeof coupon === 'string' ? coupon : coupon?.id;
+        return couponId === this.referralCouponId;
+      });
+
+      if (alreadyUsed) {
+        return { allow_promotion_codes: true };
+      }
+
+      // Create a single-use promotion code locked to this customer
+      const promoCode = await this.stripe.promotionCodes.create({
+        promotion: { type: 'coupon', coupon: this.referralCouponId },
+        customer: customerId,
+        max_redemptions: 1,
+      });
+
+      return { discounts: [{ promotion_code: promoCode.id }] };
+    } catch (err) {
+      this.logger.error(`Failed to create referral promo code: ${(err as Error).message}`);
+      return { allow_promotion_codes: true };
     }
   }
 
