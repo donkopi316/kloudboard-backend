@@ -1,5 +1,6 @@
 import {
   Injectable,
+  Logger,
   NotFoundException,
   ForbiddenException,
   BadRequestException,
@@ -77,6 +78,8 @@ function jsonSafeObject(obj: Record<string, unknown>): Record<string, unknown> {
 
 @Injectable()
 export class ProjectsService {
+  private readonly logger = new Logger(ProjectsService.name);
+
   constructor(
     private supabaseService: SupabaseService,
     private emailService: EmailService,
@@ -1217,13 +1220,7 @@ export class ProjectsService {
         ]);
 
         if (membersError) {
-          const isNetworkError =
-            membersError.message?.includes('timeout') ||
-            membersError.message?.includes('fetch failed');
-
-          if (isNetworkError) {
-            return { members: [], invitations: [] };
-          }
+          this.logger.warn(`[getTeam] project_members query error for project=${projectId} user=${userId}: ${membersError.message}`);
           return { members: [], invitations: [] };
         }
 
@@ -1271,14 +1268,7 @@ export class ProjectsService {
           });
         }
       } catch (membersError: any) {
-        const isNetworkError =
-          membersError?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
-          membersError?.message?.includes('timeout') ||
-          membersError?.message?.includes('fetch failed');
-
-        if (isNetworkError) {
-          return { members: [], invitations: [] };
-        }
+        this.logger.warn(`[getTeam] members block exception for project=${projectId} user=${userId}: ${membersError?.message}`);
         return { members: [], invitations: [] };
       }
 
@@ -1290,10 +1280,13 @@ export class ProjectsService {
           .eq('project_id', projectId)
           .eq('status', 'pending');
 
-        if (!invError) {
+        if (invError) {
+          this.logger.warn(`[getTeam] invitations query error for project=${projectId}: ${invError.message}`);
+        } else {
           invitations = invs || [];
         }
-      } catch {
+      } catch (invEx: any) {
+        this.logger.warn(`[getTeam] invitations block exception for project=${projectId}: ${invEx?.message}`);
       }
 
       return { members, invitations };
@@ -1301,6 +1294,7 @@ export class ProjectsService {
       if (error instanceof NotFoundException || error instanceof ForbiddenException) {
         throw error;
       }
+      this.logger.warn(`[getTeam] outer exception for project=${projectId} user=${userId}: ${error?.message}`);
       return { members: [], invitations: [] };
     }
   }

@@ -153,6 +153,41 @@ export class InvitationsService {
       const invitePerms = invitation.permissions ?? invitation.custom_permissions;
       if (invitePerms != null && typeof invitePerms === 'object' && Object.keys(invitePerms).length > 0) {
         memberPayload.permissions = invitePerms;
+      } else if ((memberPayload.role_tier || 'member') !== 'guest') {
+        // Non-guest members without explicit permissions get full access defaults
+        memberPayload.permissions = {
+          page_dashboard: true, page_board: true, page_economy: true, page_wallet: true,
+          page_chat: true, page_team: true, page_settings: true, page_calendar: true,
+          page_drive: true, page_templates: true, page_memory: true,
+          dashboard_view_stats: true, dashboard_view_analytics: true, dashboard_view_inbox: true,
+          dashboard_view_platforms: true, dashboard_view_revenue: true, dashboard_export_reports: true,
+          dashboard_manage_channels: true, dashboard_refresh_stats: true,
+          board_view_all_videos: true, board_view_assigned_only: true, board_create_video: true,
+          board_edit_video: true, board_delete_video: true, board_move_video: true,
+          board_manage_stages: true, board_assign_members: true, board_manage_labels: true,
+          board_view_analytics: true,
+          chat_send_messages: true, chat_delete_own_messages: true, chat_delete_any_message: true,
+          chat_create_channels: true, chat_manage_channels: true, chat_view_all_channels: true,
+          chat_send_attachments: true, chat_mention_everyone: true, chat_start_threads: true,
+          chat_pin_messages: true, chat_manage_permissions: true,
+          team_view_members: true, team_view_roles: true, team_invite_members: true,
+          team_remove_members: true, team_change_roles: true, team_create_roles: true,
+          team_edit_roles: true, team_delete_roles: true, team_view_invitations: true,
+          team_cancel_invitations: true, team_resend_invitations: true,
+          settings_view_project: true, settings_edit_project: true, settings_manage_branding: true,
+          settings_manage_integrations: true, settings_manage_billing: true, settings_manage_api: true,
+          settings_export_project: true, settings_delete_project: true, settings_transfer_ownership: true,
+          calendar_view_schedule: true, calendar_create_events: true, calendar_edit_events: true,
+          calendar_delete_events: true, calendar_manage_publishing: true, calendar_view_subscriptions: true,
+          calendar_view_expenses: true, calendar_view_deadlines: true,
+          drive_view_files: true, drive_upload_files: true, drive_download_files: true,
+          drive_delete_files: true, drive_create_folders: true, drive_manage_folders: true,
+          drive_share_files: true,
+          templates_view: true, templates_create: true, templates_edit: true,
+          templates_delete: true, templates_apply: true,
+          memory_view: true, memory_add: true, memory_edit: true, memory_delete: true,
+          role_tier: 'member',
+        };
       }
 
       const { error: teamError } = await supabase
