@@ -32,6 +32,10 @@ export class BoardTemplatesService {
     projectId: string;
     boardId: string;
     userId: string;
+    name?: string;
+    description?: string;
+    visibility?: string;
+    templateId?: string;
     includeCards?: boolean;
     includeLabels?: boolean;
   }) {
@@ -49,6 +53,12 @@ export class BoardTemplatesService {
     if (boardError || !board) {
       throw new HttpException('Board not found', HttpStatus.NOT_FOUND);
     }
+
+    const templateName = params.name?.trim() || board.name;
+    const templateDescription = params.description?.trim() || null;
+    const templateVisibility = ['private', 'workspace', 'shared', 'marketplace'].includes(params.visibility || '')
+      ? params.visibility!
+      : 'shared';
 
     // Fetch columns (stages) for this board; fall back to legacy rows with null board_id
     let stages: any[] = [];
@@ -122,28 +132,39 @@ export class BoardTemplatesService {
       cards,
     };
 
-    // Check if template already exists for this board (match by board_id or by name+project as fallback)
+    // Check if template already exists — explicit template_id, by board_id, or by name+project
     let existing: { id: string; slug: string; affiliate_code: string | null } | null = null;
 
-    const { data: byBoardId } = await service
-      .from('board_templates')
-      .select('id, slug, affiliate_code')
-      .eq('board_id', params.boardId)
-      .eq('created_by', params.userId)
-      .maybeSingle();
-
-    if (byBoardId) {
-      existing = byBoardId;
-    } else {
-      // Fallback: match by project + name (covers templates created with null board_id)
-      const { data: byName } = await service
+    if (params.templateId) {
+      const { data: byId } = await service
         .from('board_templates')
         .select('id, slug, affiliate_code')
-        .eq('project_id', params.projectId)
-        .eq('name', board.name)
+        .eq('id', params.templateId)
         .eq('created_by', params.userId)
         .maybeSingle();
-      existing = byName;
+      existing = byId;
+    }
+
+    if (!existing) {
+      const { data: byBoardId } = await service
+        .from('board_templates')
+        .select('id, slug, affiliate_code')
+        .eq('board_id', params.boardId)
+        .eq('created_by', params.userId)
+        .maybeSingle();
+
+      if (byBoardId) {
+        existing = byBoardId;
+      } else {
+        const { data: byName } = await service
+          .from('board_templates')
+          .select('id, slug, affiliate_code')
+          .eq('project_id', params.projectId)
+          .eq('name', templateName)
+          .eq('created_by', params.userId)
+          .maybeSingle();
+        existing = byName;
+      }
     }
 
     if (existing) {
@@ -158,11 +179,12 @@ export class BoardTemplatesService {
         .from('board_templates')
         .update({
           board_id: params.boardId,
-          name: board.name,
+          name: templateName,
+          description: templateDescription,
           snapshot,
           include_cards: params.includeCards || false,
           include_labels: params.includeLabels !== false,
-          visibility: 'shared',
+          visibility: templateVisibility,
           ...(affiliateCode && { affiliate_code: affiliateCode }),
           updated_at: new Date().toISOString(),
         })
@@ -181,7 +203,7 @@ export class BoardTemplatesService {
     }
 
     // Create new template
-    const slug = generateSlug(board.name);
+    const slug = generateSlug(templateName);
     const affiliateCode = await this.ensureAffiliateCode(params.userId);
 
     const { data: template, error: insertError } = await service
@@ -190,9 +212,10 @@ export class BoardTemplatesService {
         board_id: params.boardId,
         project_id: params.projectId,
         created_by: params.userId,
-        name: board.name,
+        name: templateName,
+        description: templateDescription,
         slug,
-        visibility: 'shared',
+        visibility: templateVisibility,
         include_cards: params.includeCards || false,
         include_labels: params.includeLabels !== false,
         affiliate_code: affiliateCode,
@@ -222,6 +245,49 @@ export class BoardTemplatesService {
 
     if (error) return { templates: [] };
     return { templates: templates || [] };
+  }
+
+  async getMarketplaceTemplates() {
+    const service = this.supabase.getServiceClient();
+
+    const { data: templates, error } = await service
+      .from('board_templates')
+      .select('id, name, description, slug, created_by, use_count, snapshot, created_at, updated_at')
+      .eq('visibility', 'marketplace')
+      .order('use_count', { ascending: false });
+
+    if (error) return { templates: [] };
+
+    // Enrich with creator info
+    const userIds = [...new Set((templates || []).map(t => t.created_by))];
+    let usersMap: Record<string, { full_name: string; avatar_url: string }> = {};
+    if (userIds.length > 0) {
+      const { data: users } = await service
+        .from('users')
+        .select('id, full_name, avatar_url')
+        .in('id', userIds);
+      if (users) {
+        usersMap = Object.fromEntries(users.map(u => [u.id, u]));
+      }
+    }
+
+    const enriched = (templates || []).map(t => {
+      const snapshot = (t.snapshot || {}) as { columns?: any[]; cards?: any[] };
+      const user = usersMap[t.created_by];
+      return {
+        id: t.id,
+        name: t.name,
+        description: t.description,
+        use_count: t.use_count || 0,
+        stage_count: snapshot.columns?.length || 0,
+        card_count: snapshot.cards?.length || 0,
+        creator_name: user?.full_name || null,
+        creator_avatar_url: user?.avatar_url || null,
+        created_at: t.created_at,
+      };
+    });
+
+    return { templates: enriched };
   }
 
   async getTemplateBySlug(slug: string) {
@@ -413,6 +479,74 @@ export class BoardTemplatesService {
       .eq('id', template.id);
 
     return { board };
+  }
+
+  async updateTemplateVisibility(
+    templateId: string,
+    userId: string,
+    visibility: string,
+  ) {
+    const service = this.supabase.getServiceClient();
+
+    if (!['private', 'workspace', 'shared', 'marketplace'].includes(visibility)) {
+      throw new HttpException('Invalid visibility value', HttpStatus.BAD_REQUEST);
+    }
+
+    const { data: template } = await service
+      .from('board_templates')
+      .select('id, created_by')
+      .eq('id', templateId)
+      .maybeSingle();
+
+    if (!template) {
+      throw new HttpException('Template not found', HttpStatus.NOT_FOUND);
+    }
+
+    if (template.created_by !== userId) {
+      throw new HttpException('You do not have permission to modify this template', HttpStatus.FORBIDDEN);
+    }
+
+    const { data: updated, error } = await service
+      .from('board_templates')
+      .update({ visibility, updated_at: new Date().toISOString() })
+      .eq('id', templateId)
+      .select('id, visibility')
+      .single();
+
+    if (error) {
+      throw new HttpException(error.message || 'Failed to update template', HttpStatus.INTERNAL_SERVER_ERROR);
+    }
+
+    return { template: updated };
+  }
+
+  async deleteTemplate(templateId: string, userId: string) {
+    const service = this.supabase.getServiceClient();
+
+    const { data: template } = await service
+      .from('board_templates')
+      .select('id, created_by')
+      .eq('id', templateId)
+      .maybeSingle();
+
+    if (!template) {
+      throw new HttpException('Template not found', HttpStatus.NOT_FOUND);
+    }
+
+    if (template.created_by !== userId) {
+      throw new HttpException('You do not have permission to delete this template', HttpStatus.FORBIDDEN);
+    }
+
+    const { error } = await service
+      .from('board_templates')
+      .delete()
+      .eq('id', templateId);
+
+    if (error) {
+      throw new HttpException(error.message || 'Failed to delete template', HttpStatus.INTERNAL_SERVER_ERROR);
+    }
+
+    return { success: true };
   }
 
   async trackReferral(params: { newUserEmail: string; newUserId: string; refCode: string }) {

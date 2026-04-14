@@ -2,6 +2,8 @@ import {
   Controller,
   Get,
   Post,
+  Patch,
+  Delete,
   Body,
   Param,
   UseGuards,
@@ -36,6 +38,10 @@ export class BoardTemplatesController {
     @Param('boardId') boardId: string,
     @Request() req: any,
     @Body() body: {
+      name?: string;
+      description?: string;
+      visibility?: string;
+      template_id?: string;
       include_cards?: boolean;
       include_labels?: boolean;
     },
@@ -47,8 +53,12 @@ export class BoardTemplatesController {
       projectId,
       boardId,
       userId: req.user.userId,
-      includeCards: body.include_cards,
-      includeLabels: body.include_labels,
+      name: body.name,
+      description: body.description,
+      visibility: body.visibility,
+      templateId: body.template_id,
+      includeCards: body.include_cards ?? true,
+      includeLabels: body.include_labels ?? true,
     });
   }
 
@@ -56,6 +66,11 @@ export class BoardTemplatesController {
   @UseGuards(SupabaseAuthGuard)
   async getUserTemplates(@Request() req: any) {
     return this.boardTemplatesService.getUserTemplates(req.user.userId);
+  }
+
+  @Get('board-templates/marketplace')
+  async getMarketplaceTemplates() {
+    return this.boardTemplatesService.getMarketplaceTemplates();
   }
 
   @Get('board-templates/:slug')
@@ -121,6 +136,29 @@ export class BoardTemplatesController {
     if (!tierDefault) {
       throw new ForbiddenException("You don't have permission to apply templates in this project");
     }
+  }
+
+  @Patch('board-templates/:templateId')
+  @UseGuards(SupabaseAuthGuard)
+  async updateTemplateVisibility(
+    @Param('templateId') templateId: string,
+    @Request() req: any,
+    @Body() body: { visibility: string },
+  ) {
+    return this.boardTemplatesService.updateTemplateVisibility(
+      templateId,
+      req.user.userId,
+      body.visibility,
+    );
+  }
+
+  @Delete('board-templates/:templateId')
+  @UseGuards(SupabaseAuthGuard)
+  async deleteTemplate(
+    @Param('templateId') templateId: string,
+    @Request() req: any,
+  ) {
+    return this.boardTemplatesService.deleteTemplate(templateId, req.user.userId);
   }
 
   @Post('auth/track-referral')
