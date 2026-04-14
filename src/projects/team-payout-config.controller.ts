@@ -9,6 +9,7 @@ import {
   HttpException,
   HttpStatus,
 } from '@nestjs/common';
+import { UpdateTeamPayoutConfigDto } from './dto/update-team-payout-config.dto';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
 import { SupabaseService } from '../supabase/supabase.service';
 import { extractAccessToken } from '../common/utils/request.util';
@@ -46,7 +47,7 @@ export class TeamPayoutConfigController {
     @Param('projectId') projectId: string,
     @Param('memberId') memberId: string,
     @Request() req: any,
-    @Body() body: Record<string, unknown>,
+    @Body() body: UpdateTeamPayoutConfigDto,
   ) {
     const accessToken = extractAccessToken(req);
     await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);

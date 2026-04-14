@@ -21,6 +21,7 @@ import { UpdateProjectDto } from './dto/update-project.dto';
 import { AddTeamMemberDto } from './dto/add-team-member.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
 import { InviteTeamMemberDto } from './dto/invite-team-member.dto';
+import { UpdateTeamMemberDto } from './dto/update-team-member.dto';
 import { extractAccessToken } from '../common/utils/request.util';
 import { EconomyService } from '../economy/economy.service';
 import { MeetingsService } from '../meetings/meetings.service';
@@ -465,7 +466,7 @@ export class ProjectsController {
     @Param('projectId') projectId: string,
     @Param('memberId') memberId: string,
     @Request() req: any,
-    @Body() body: { role_tier?: string; permissions?: Record<string, unknown> },
+    @Body() body: UpdateTeamMemberDto,
   ) {
     try {
       const accessToken = extractAccessToken(req);
