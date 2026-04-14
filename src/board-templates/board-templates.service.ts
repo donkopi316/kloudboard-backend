@@ -313,21 +313,40 @@ export class BoardTemplatesService {
     return { template };
   }
 
-  async useTemplate(slug: string, params: {
+  async useTemplate(slugOrId: string, params: {
     projectId: string;
     userId: string;
     boardName?: string;
   }) {
     const service = this.supabase.getServiceClient();
 
-    const { data: template, error: tplError } = await service
-      .from('board_templates')
-      .select('*')
-      .eq('slug', slug)
-      .eq('visibility', 'shared')
-      .maybeSingle();
+    // Try lookup by ID first (UUID format), then by slug
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(slugOrId);
 
-    if (tplError || !template) {
+    let template: any = null;
+    if (isUuid) {
+      const { data } = await service
+        .from('board_templates')
+        .select('*')
+        .eq('id', slugOrId)
+        .maybeSingle();
+      template = data;
+    }
+    if (!template) {
+      const { data } = await service
+        .from('board_templates')
+        .select('*')
+        .eq('slug', slugOrId)
+        .maybeSingle();
+      template = data;
+    }
+
+    if (!template) {
+      throw new HttpException('Template not found', HttpStatus.NOT_FOUND);
+    }
+
+    // Only the owner or shared/marketplace templates can be used
+    if (template.created_by !== params.userId && template.visibility === 'private') {
       throw new HttpException('Template not found', HttpStatus.NOT_FOUND);
     }
 
