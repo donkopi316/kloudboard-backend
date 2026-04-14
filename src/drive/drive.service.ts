@@ -167,21 +167,20 @@ export class DriveService {
         .eq('project_id', projectId);
 
       if (trashedOnly) {
-        query = query.eq('trashed', true).eq('uploaded_by', userId);
+        query = query.eq('trashed', true);
       } else if (allFilesOnly) {
-        query = query.eq('type', 'file').eq('trashed', false).eq('uploaded_by', userId);
+        query = query.eq('type', 'file').eq('trashed', false);
       } else if (starredOnly) {
-        query = query.eq('starred', true).eq('type', 'file').eq('trashed', false).eq('uploaded_by', userId);
+        query = query.eq('starred', true).eq('type', 'file').eq('trashed', false);
       } else if (searchQuery) {
         query = query
           .eq('trashed', false)
-          .eq('uploaded_by', userId)
           .ilike('name', `%${searchQuery}%`);
       } else {
         if (parentId) {
           query = query.eq('parent_id', parentId).eq('trashed', false);
         } else {
-          query = query.is('parent_id', null).eq('trashed', false).eq('uploaded_by', userId);
+          query = query.is('parent_id', null).eq('trashed', false);
         }
       }
 
@@ -360,32 +359,18 @@ export class DriveService {
       .or(`user_id.eq.${userId},user_id.is.null`);
     const sharedFolderIds = [...new Set((permRows || []).map((r: any) => r.folder_id).filter(Boolean))];
 
-    const [ownResult, sharedResult] = await Promise.all([
-      serviceClient
-        .from('drive_files')
-        .select('id, name, parent_id')
-        .eq('project_id', projectId)
-        .eq('type', 'folder')
-        .eq('trashed', false)
-        .eq('uploaded_by', userId)
-        .order('name', { ascending: true }),
-      sharedFolderIds.length > 0
-        ? serviceClient
-            .from('drive_files')
-            .select('id, name, parent_id')
-            .eq('project_id', projectId)
-            .eq('type', 'folder')
-            .eq('trashed', false)
-            .in('id', sharedFolderIds)
-            .order('name', { ascending: true })
-        : { data: [] as any[] },
-    ]);
+    // All project folders are shared — no need to split own vs shared
+    const { data: allFolders } = await serviceClient
+      .from('drive_files')
+      .select('id, name, parent_id')
+      .eq('project_id', projectId)
+      .eq('type', 'folder')
+      .eq('trashed', false)
+      .order('name', { ascending: true });
 
-    const own = ownResult.data ?? [];
-    const shared = sharedResult.data ?? [];
-    const seen = new Set<string>();
     const merged: { id: string; name: string; parent_id: string | null }[] = [];
-    for (const f of [...own, ...shared]) {
+    const seen = new Set<string>();
+    for (const f of (allFolders ?? [])) {
       if (seen.has(f.id)) continue;
       seen.add(f.id);
       merged.push(f);
@@ -1051,12 +1036,11 @@ export class DriveService {
   ) {
     const serviceClient = this.supabase.getServiceClient();
 
-    // Fetch all trashed items for this user in the project
+    // Fetch all trashed items in the project (shared drive)
     const { data: trashedFiles, error: listError } = await serviceClient
       .from('drive_files')
       .select('id, type, storage_path')
       .eq('project_id', projectId)
-      .eq('uploaded_by', userId)
       .eq('trashed', true);
 
     if (listError) {
@@ -1087,7 +1071,6 @@ export class DriveService {
       .from('drive_files')
       .delete()
       .eq('project_id', projectId)
-      .eq('uploaded_by', userId)
       .eq('trashed', true)
       .in('id', idsToDelete);
 
