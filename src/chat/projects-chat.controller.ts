@@ -496,12 +496,38 @@ export class ProjectsChatController {
   ) {
     try {
       const accessToken = extractAccessToken(req);
-      return await this.chatService.getAttachmentsForChannel(
+      const result = await this.chatService.getAttachmentsForChannel(
         projectId,
         channelId,
         req.user.userId,
         accessToken || undefined,
       );
+
+      // Convert raw B2 URLs to presigned download URLs
+      const bucket = B2_BUCKETS.CHAT_ATTACHMENTS;
+      const signed = await Promise.all(
+        result.attachments.map(async (att) => {
+          try {
+            const parsed = new URL(att.url.trim());
+            const pathParts = parsed.pathname.replace(/^\//, '').split('/').filter(Boolean);
+            let key: string | null = null;
+            if (pathParts[0] === 'file' && pathParts[1] === bucket && pathParts.length >= 3) {
+              key = pathParts.slice(2).join('/');
+            } else if (pathParts[0] === bucket && pathParts.length >= 2) {
+              key = pathParts.slice(1).join('/');
+            }
+            if (key) {
+              const signedUrl = await this.b2Service.getSignedDownloadUrl(bucket, key);
+              return { ...att, url: signedUrl };
+            }
+          } catch {
+            // If URL parsing or signing fails, return as-is
+          }
+          return att;
+        }),
+      );
+
+      return { attachments: signed };
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
       if (message.includes('not found')) {
