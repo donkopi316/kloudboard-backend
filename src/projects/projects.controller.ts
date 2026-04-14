@@ -600,6 +600,32 @@ export class ProjectsController {
     }
   }
 
+  @Post(':projectId/invitations/:invitationId/resend')
+  async resendInvitation(
+    @Param('projectId') projectId: string,
+    @Param('invitationId') invitationId: string,
+    @Request() req: any,
+  ) {
+    try {
+      return await this.projectsService.resendInvitation(
+        projectId,
+        req.user.userId,
+        invitationId,
+        req.user?.email,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const status =
+        error instanceof HttpException
+          ? error.getStatus()
+          : HttpStatus.INTERNAL_SERVER_ERROR;
+      throw new HttpException(
+        message || 'Failed to resend invitation',
+        status,
+      );
+    }
+  }
+
   @Post(':projectId/tasks/from-chat')
   async createTaskFromChat(
     @Param('projectId') projectId: string,

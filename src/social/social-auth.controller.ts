@@ -392,18 +392,24 @@ export class SocialAuthController {
     const backendUrl = (
       this.config.get<string>('BACKEND_URL') ||
       this.config.get<string>('NEXT_PUBLIC_BACKEND_URL') ||
-      'http://localhost:5000'
+      `http://localhost:${process.env.PORT || '5000'}`
     ).replace(/\/$/, '').replace(/\/api\/?$/, '');
     let redirectUri: string;
     if (p === 'twitter') {
-      // Build from incoming request so it matches the URL the callback will see when X redirects back.
-      const fromRequest = this.buildTwitterCallbackUrlFromRequest(req);
-      redirectUri =
-        fromRequest ||
-        getTwitterRedirectUri({
+      // Prefer explicit env var over request-derived URL (request Host header is
+      // unreliable behind frontend proxies like app.localhost:3000).
+      const explicitTwitterRedirect = this.config.get<string>('TWITTER_REDIRECT_URI')?.trim();
+      if (explicitTwitterRedirect) {
+        redirectUri = getTwitterRedirectUri({
           backendUrl,
-          explicitRedirect: this.config.get<string>('TWITTER_REDIRECT_URI')?.trim(),
+          explicitRedirect: explicitTwitterRedirect,
         });
+      } else {
+        const fromRequest = this.buildTwitterCallbackUrlFromRequest(req);
+        redirectUri =
+          fromRequest ||
+          getTwitterRedirectUri({ backendUrl });
+      }
     } else {
       if ((p === 'google' || p === 'youtube') && explicitGoogleRedirect) {
         redirectUri = explicitGoogleRedirect;

@@ -800,7 +800,7 @@ export class SocialStatsService {
     const supabase = this.supabase.getServiceClient();
     const endDate = new Date();
     const startDate = new Date();
-    startDate.setFullYear(startDate.getFullYear() - 1);
+    startDate.setMonth(startDate.getMonth() - 18);
     const startStr = startDate.toISOString().slice(0, 10);
     const endStr = endDate.toISOString().slice(0, 10);
 
@@ -2370,48 +2370,9 @@ export class SocialStatsService {
           }
           const connectionError = `${errCode}: ${String(errMsg)}`.slice(0, 1000);
 
-          // Prevent analytics from showing a blank window by storing a fallback snapshot row
-          // stamped with `fetched_at=now`.
-          // For YouTube: only copy from a real daily-analytics row (period_start NOT NULL)
-          // to avoid writing cumulative lifetime totals into a daily bucket.
-          try {
-            let latestQuery = supabase
-              .from('social_channel_stats')
-              .select('subscribers_count,total_views,total_watch_hours,total_videos,estimated_revenue,ad_revenue,likes_count,comments_count,shares_count')
-              .eq('connection_id', connectionId);
-
-            if (platform === 'youtube') {
-              latestQuery = latestQuery.not('period_start', 'is', null);
-            }
-
-            const { data: latest } = await latestQuery
-              .order('fetched_at', { ascending: false })
-              .limit(1)
-              .maybeSingle();
-
-            await supabase.from('social_channel_stats').upsert(
-              {
-                connection_id: connectionId,
-                subscribers_count: latest?.subscribers_count ?? 0,
-                total_views: latest?.total_views ?? 0,
-                total_watch_hours: latest?.total_watch_hours ?? 0,
-                total_videos: latest?.total_videos ?? 0,
-                estimated_revenue: latest?.estimated_revenue ?? 0,
-                ad_revenue: latest?.ad_revenue ?? 0,
-                likes_count: latest?.likes_count ?? 0,
-                comments_count: latest?.comments_count ?? 0,
-                shares_count: latest?.shares_count ?? 0,
-                period_start: periodStart,
-                period_end: periodEnd,
-                fetched_at: now,
-              },
-              { onConflict: 'connection_id,period_start' },
-            );
-          } catch (fallbackErr) {
-            this.logger.warn(
-              `[refreshAllUsersSocialStats] ${platform} fallback snapshot failed for user ${userId} (${connectionId}): ${(fallbackErr as Error)?.message}`,
-            );
-          }
+          // Skip writing fallback daily rows — cloning the last row's values into
+          // today produces fake flat-line data in the charts. The snapshot row
+          // (period_start IS NULL) already preserves "last known state" for cards.
 
           // Record the refresh failure for visibility, even if the snapshot insert failed.
           try {

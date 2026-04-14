@@ -378,12 +378,10 @@ export class ProjectsService {
     projectId: string,
     userId: string,
     inviteTeamMemberDto: InviteTeamMemberDto,
-    accessToken?: string,
+    _accessToken?: string,
     inviterEmail?: string,
   ) {
-    const supabase = accessToken
-      ? await this.supabaseService.getAuthenticatedClient(accessToken)
-      : this.supabaseService.getClient();
+    const supabase = this.supabaseService.getServiceClient();
 
     const { data: project, error: projectError } = await supabase
       .from('projects')
@@ -494,15 +492,71 @@ export class ProjectsService {
   }
 
 
+  async resendInvitation(
+    projectId: string,
+    userId: string,
+    invitationId: string,
+    inviterEmail?: string,
+  ) {
+    const supabase = this.supabaseService.getServiceClient();
+
+    const { data: invitation, error } = await supabase
+      .from('project_invitations')
+      .select('*')
+      .eq('id', invitationId)
+      .eq('project_id', projectId)
+      .single();
+
+    if (error || !invitation) {
+      throw new NotFoundException('Invitation not found');
+    }
+
+    // Reset expiry to 7 days from now
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + 7);
+
+    const { data: updated, error: updateError } = await supabase
+      .from('project_invitations')
+      .update({ expires_at: expiresAt.toISOString() })
+      .eq('id', invitationId)
+      .select()
+      .single();
+
+    if (updateError) {
+      throw new BadRequestException('Failed to update invitation');
+    }
+
+    // Re-send the email
+    const { data: project } = await supabase
+      .from('projects')
+      .select('name')
+      .eq('id', projectId)
+      .maybeSingle();
+
+    const appUrl =
+      this.config.get<string>('APP_URL') ??
+      this.config.get<string>('FRONTEND_URL') ??
+      'http://localhost:3000';
+    const inviteLink = `${appUrl.replace(/\/$/, '')}/invite/${invitation.token}`;
+
+    await this.emailService.sendInvitationEmail({
+      to: invitation.email,
+      projectName: project?.name ?? 'Project',
+      inviterEmail: inviterEmail ?? 'A team member',
+      role: invitation.role,
+      inviteLink,
+    });
+
+    return { success: true, invitation: updated };
+  }
+
   async cancelInvitation(
     projectId: string,
     userId: string,
     invitationId: string,
-    accessToken?: string,
+    _accessToken?: string,
   ) {
-    const supabase = accessToken
-      ? await this.supabaseService.getAuthenticatedClient(accessToken)
-      : this.supabaseService.getClient();
+    const supabase = this.supabaseService.getServiceClient();
 
     const { data: project, error: projectError } = await supabase
       .from('projects')
