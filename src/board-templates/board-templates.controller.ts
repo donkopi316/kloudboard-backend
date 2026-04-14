@@ -6,6 +6,7 @@ import {
   Delete,
   Body,
   Param,
+  Query,
   UseGuards,
   Request,
   ForbiddenException,
@@ -64,8 +65,11 @@ export class BoardTemplatesController {
 
   @Get('board-templates')
   @UseGuards(SupabaseAuthGuard)
-  async getUserTemplates(@Request() req: any) {
-    return this.boardTemplatesService.getUserTemplates(req.user.userId);
+  async getUserTemplates(
+    @Request() req: any,
+    @Query('project_id') projectId?: string,
+  ) {
+    return this.boardTemplatesService.getUserTemplates(req.user.userId, projectId);
   }
 
   @Get('board-templates/marketplace')

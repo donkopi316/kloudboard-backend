@@ -234,14 +234,20 @@ export class BoardTemplatesService {
     return { template };
   }
 
-  async getUserTemplates(userId: string) {
+  async getUserTemplates(userId: string, projectId?: string) {
     const service = this.supabase.getServiceClient();
 
-    const { data: templates, error } = await service
+    let query = service
       .from('board_templates')
       .select('*')
       .eq('created_by', userId)
       .order('created_at', { ascending: false });
+
+    if (projectId) {
+      query = query.eq('project_id', projectId);
+    }
+
+    const { data: templates, error } = await query;
 
     if (error) return { templates: [] };
     return { templates: templates || [] };
