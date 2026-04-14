@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { formatDotsPayoutApiError } from './dots-user-messages';
 import { ConfigService } from '@nestjs/config';
 import { DotsHttpClient } from './dots-http.client';
 
@@ -218,9 +219,10 @@ export class DotsService {
 
     if (!response.ok) {
       const message = await DotsHttpClient.parseErrorBody(response);
-      throw new Error(
-        `Dots create payout link failed (${response.status}): ${message}`,
+      this.logger.warn(
+        `Dots createPayoutLink HTTP ${response.status}: ${message}`,
       );
+      throw new Error(formatDotsPayoutApiError(response.status, message));
     }
 
     const data = (await response.json()) as { id: string; url?: string };
@@ -250,7 +252,8 @@ export class DotsService {
     );
     if (!response.ok) {
       const message = await DotsHttpClient.parseErrorBody(response);
-      throw new Error(`Dots get payout link failed (${response.status}): ${message}`);
+      this.logger.warn(`Dots getPayoutLink HTTP ${response.status}: ${message}`);
+      throw new Error(formatDotsPayoutApiError(response.status, message));
     }
     const data = (await response.json()) as { id?: string; status?: string; url?: string };
     return { id: data?.id ?? payoutLinkId, status: data?.status, url: data?.url };
@@ -291,9 +294,8 @@ export class DotsService {
 
     if (!response.ok) {
       const message = await DotsHttpClient.parseErrorBody(response);
-      throw new Error(
-        `Dots send payout failed (${response.status}): ${message}`,
-      );
+      this.logger.warn(`Dots sendPayout HTTP ${response.status}: ${message}`);
+      throw new Error(formatDotsPayoutApiError(response.status, message));
     }
 
     const data = (await response.json()) as { id?: string; status?: string };
