@@ -203,7 +203,7 @@ export class ChatMessagesService {
   private static readonly DEFAULT_MESSAGE_LIMIT = 50;
   private static readonly MAX_MESSAGE_LIMIT = 100;
   private static readonly MESSAGE_LIST_COLUMNS =
-    'id, channel_id, user_id, content, parent_id, is_edited, is_deleted, created_at, updated_at, attachments, sort_index, client_id, type' as const;
+    'id, channel_id, user_id, content, parent_id, is_edited, is_deleted, created_at, updated_at, attachments, sort_index, client_id, type, voice_metadata' as const;
 
   async getMessagesForChannel(
     projectId: string,
