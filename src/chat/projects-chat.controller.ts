@@ -750,10 +750,12 @@ export class ProjectsChatController {
         { skipTypeValidation: false },
       );
       const fileName = file.originalname || 'file';
+      const clientId = req.body?.client_id || undefined;
       const createMessageDto: CreateMessageDto = {
         channelId,
         content: `📎 ${fileName}`,
         attachments: [result.url],
+        client_id: clientId,
       };
       return await this.chatService.createMessageForProject(
         projectId,
