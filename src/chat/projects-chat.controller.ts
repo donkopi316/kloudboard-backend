@@ -734,6 +734,7 @@ export class ProjectsChatController {
     @Param('channelId') channelId: string,
     @Request() req: any,
     @UploadedFile() file: Express.Multer.File,
+    @Query('upload_only') uploadOnly?: string,
   ) {
     if (!file) {
       throw new BadRequestException('No file provided');
@@ -749,6 +750,12 @@ export class ProjectsChatController {
         file.mimetype || 'application/octet-stream',
         { skipTypeValidation: false },
       );
+
+      // If upload_only=true, just return the URL without creating a message
+      if (uploadOnly === 'true') {
+        return { url: result.url };
+      }
+
       const fileName = file.originalname || 'file';
       const clientId = req.body?.client_id || undefined;
       const createMessageDto: CreateMessageDto = {
