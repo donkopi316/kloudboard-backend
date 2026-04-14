@@ -250,7 +250,18 @@ export class BoardTemplatesService {
     const { data: templates, error } = await query;
 
     if (error) return { templates: [] };
-    return { templates: templates || [] };
+
+    const enriched = (templates || []).map(t => {
+      const snapshot = (t.snapshot || {}) as { columns?: any[]; cards?: any[]; labels?: any[] };
+      return {
+        ...t,
+        stage_count: snapshot.columns?.length || 0,
+        card_count: snapshot.cards?.length || 0,
+        label_count: snapshot.labels?.length || 0,
+      };
+    });
+
+    return { templates: enriched };
   }
 
   async getMarketplaceTemplates() {
