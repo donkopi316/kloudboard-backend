@@ -1,4 +1,11 @@
-import { Injectable, BadRequestException, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadGatewayException,
+  BadRequestException,
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Stripe from 'stripe';
 import { SupabaseService } from '../supabase/supabase.service';
@@ -18,6 +25,14 @@ function isDotsDepositConfigurationError(message: string): boolean {
   if (message.includes('Dots deposit requires the app UUID')) return true;
   if (message.includes('not the publishable key')) return true;
   if (/invalid uuid/i.test(message)) return true;
+  return false;
+}
+
+/** Dots returned 5xx or generic "unknown error" — upstream / provider issue, not our DB. */
+function isDotsDepositUpstreamError(message: string): boolean {
+  if (!message) return false;
+  if (/unknown error occurred/i.test(message)) return true;
+  if (/Dots deposit failed \((?:500|502|503|504)\)/.test(message)) return true;
   return false;
 }
 
@@ -168,6 +183,14 @@ export class WalletService {
         throw new BadRequestException(
           'Dots ACH is misconfigured on the server: set DOTS_APP_ID to your Dots app UUID (Dashboard → App, not pk_dev_/pk_live_). ' +
             'Set DOTS_ORG_CLIENT_ID and DOTS_ORG_API_KEY for org API access. ' +
+            `Detail: ${message}`,
+        );
+      }
+      if (isDotsDepositUpstreamError(errMessage)) {
+        throw new BadGatewayException(
+          'The payment provider (Dots) could not complete this deposit. ' +
+            'In the Dots dashboard, confirm this app has a bank account linked for the app wallet and that DOTS_ORG_CLIENT_ID / DOTS_ORG_API_KEY belong to the same Dots organization as this app. ' +
+            'Retry later or contact Dots support if it persists. ' +
             `Detail: ${message}`,
         );
       }

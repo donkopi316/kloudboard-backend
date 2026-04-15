@@ -189,6 +189,26 @@ export class DotsService {
     return this.http.getBaseUrl();
   }
 
+  /** Parse Dots JSON error body; prefers message, error, detail, errors[]. */
+  private static parseDotsApiErrorBody(text: string): string {
+    const trimmed = text?.trim();
+    if (!trimmed) return 'Unknown error';
+    try {
+      const json = JSON.parse(trimmed) as Record<string, unknown>;
+      const msg = json.message ?? json.error ?? json.detail;
+      if (typeof msg === 'string' && msg.trim()) return msg;
+      if (Array.isArray(json.errors)) {
+        const parts = json.errors
+          .map((e) => (typeof e === 'string' ? e : JSON.stringify(e)))
+          .filter(Boolean);
+        if (parts.length) return parts.join('; ');
+      }
+      return JSON.stringify(json);
+    } catch {
+      return trimmed || 'Unknown error';
+    }
+  }
+
   /**
    * Create a payout link via Dots API. Throws on failure.
    * See https://docs.dots.dev/apireference/payout-links/create-a-payout-link
@@ -580,25 +600,33 @@ export class DotsService {
       amount: amountCents,
       idempotency_key: idempotencyKey,
     };
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: this.orgAuthHeader,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    });
-    const text = await response.text();
+    const postDeposit = (): Promise<Response> =>
+      fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: this.orgAuthHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+
+    let response = await postDeposit();
+    let text = await response.text();
+
+    // One retry on transient Dots/server errors (same idempotency_key is safe per Dots docs).
+    if (!response.ok && [500, 502, 503, 504].includes(response.status)) {
+      this.logger.warn(
+        `Dots deposit transient ${response.status}, retrying once app_id=${appId} amountCents=${amountCents}`,
+      );
+      await new Promise((r) => setTimeout(r, 1200));
+      response = await postDeposit();
+      text = await response.text();
+    }
+
     if (!response.ok) {
-      let message: string;
-      try {
-        const json = JSON.parse(text);
-        message = json.message ?? json.error ?? JSON.stringify(json);
-      } catch {
-        message = text || response.statusText;
-      }
+      const message = DotsService.parseDotsApiErrorBody(text);
       this.logger.error(
-        `Dots deposit failed status=${response.status} app_id=${appId} body=${message}`,
+        `Dots deposit failed status=${response.status} app_id=${appId} body=${message} raw=${text.slice(0, 2000)}`,
       );
       let hint = '';
       if (/invalid uuid/i.test(message)) {
@@ -607,6 +635,12 @@ export class DotsService {
       } else if (/no payment method registered/i.test(message) || /payment method.*registered/i.test(message)) {
         hint =
           ' Link a bank account (ACH) for your app in the Dots dashboard so the app wallet can receive deposits: Dots Dashboard → your App → Bank Account / Wallet settings, or use the Add App ACH Account API.';
+      } else if (
+        /unknown error/i.test(message) ||
+        [500, 502, 503, 504].includes(response.status)
+      ) {
+        hint =
+          ' Often: org credentials (DOTS_ORG_CLIENT_ID / DOTS_ORG_API_KEY) must belong to the same Dots organization as this app; app bank account must be linked in Dots; Dots may be temporarily down. Contact Dots support with this timestamp if it persists.';
       }
       throw new Error(
         `Dots deposit failed (${response.status}): ${message}. App id used: ${appId}.${hint}`,
