@@ -547,6 +547,32 @@ export class VoiceChannelController {
           `Marked ${missedCalls.length} DM call(s) as missed`,
         );
       }
+
+      // Also clean up ghost active calls — active for over 2 minutes
+      // with no voice_participants left (happens when webhook misses cleanup)
+      const twoMinutesAgo = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+      const { data: activeCalls } = await supabase
+        .from('dm_calls')
+        .select('id, channel_id')
+        .eq('status', 'active')
+        .lt('created_at', twoMinutesAgo);
+
+      if (activeCalls && activeCalls.length > 0) {
+        for (const call of activeCalls) {
+          const { data: participants } = await supabase
+            .from('voice_participants')
+            .select('user_id')
+            .eq('channel_id', call.channel_id);
+
+          if (!participants || participants.length === 0) {
+            await supabase
+              .from('dm_calls')
+              .update({ status: 'ended', ended_at: new Date().toISOString() })
+              .eq('id', call.id);
+            this.logger.log(`Ended ghost active DM call ${call.id}`);
+          }
+        }
+      }
     } catch (err) {
       this.logger.error('Error in DM call cleanup', err);
     }

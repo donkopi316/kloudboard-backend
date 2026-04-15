@@ -57,7 +57,10 @@ export class LivekitWebhookController {
 
           const remainingCount = remaining?.length ?? 0;
 
-          // If 0 or 1 participants left, end the active call
+          // If 0 or 1 participants left, end active calls only.
+          // Don't touch ringing calls — during ringing only the caller is
+          // in the room, so participant_left would kill it immediately.
+          // The 30-second cleanup interval handles ringing timeouts.
           if (remainingCount <= 1) {
             await supabase
               .from('dm_calls')
@@ -66,7 +69,7 @@ export class LivekitWebhookController {
                 ended_at: new Date().toISOString(),
               })
               .eq('channel_id', channelId)
-              .in('status', ['ringing', 'active']);
+              .eq('status', 'active');
 
             // Clean up any remaining participant
             if (remainingCount === 1) {
