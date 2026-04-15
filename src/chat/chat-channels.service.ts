@@ -167,7 +167,7 @@ export class ChatChannelsService {
       .from('chat_channels')
       .insert({
         project_id: projectId,
-        type: 'channel',
+        type: createChannelDto.type || 'channel',
         name: createChannelDto.name,
         description: createChannelDto.description || null,
         created_by: userId,

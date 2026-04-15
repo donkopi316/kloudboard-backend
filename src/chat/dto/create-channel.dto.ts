@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsArray, IsUUID } from 'class-validator';
+import { IsString, IsOptional, IsArray, IsUUID, IsIn } from 'class-validator';
 
 export class CreateChannelDto {
   @IsString()
@@ -15,4 +15,8 @@ export class CreateChannelDto {
   @IsArray()
   @IsString({ each: true })
   member_ids!: string[];
+
+  @IsOptional()
+  @IsIn(['channel', 'voice'])
+  type?: 'channel' | 'voice';
 }
