@@ -44,6 +44,7 @@ import { AffiliateModule } from "./affiliate/affiliate.module";
         ".env",
         resolve(process.cwd(), "..", "kloudboard-frontend", ".env.local"),
         resolve(process.cwd(), "kloudboard-frontend", ".env.local"),
+        resolve("/home/ubuntu", ".env.livekit"),
       ],
     }),
     SupabaseModule,
