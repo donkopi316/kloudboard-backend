@@ -148,9 +148,11 @@ export class WalletService {
         .update({ status: 'failed' })
         .eq('id', record.id);
       record.status = 'failed';
-      throw new InternalServerErrorException(
-        errMessage.includes('Dots deposit failed') ? errMessage : `Deposit failed: ${errMessage}`,
-      );
+      const message = errMessage.includes('Dots deposit failed') ? errMessage : `Deposit failed: ${errMessage}`;
+      if (/no payment method registered|payment method.*registered/i.test(errMessage)) {
+        throw new BadRequestException(message);
+      }
+      throw new InternalServerErrorException(message);
     }
 
     return record;
