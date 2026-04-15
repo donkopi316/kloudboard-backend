@@ -273,7 +273,10 @@ export class ChatChannelsService {
     });
 
     let channels = allChannels
-      .filter((channel) => userMemberChannelIds.has(channel.id))
+      .filter(
+        (channel) =>
+          userMemberChannelIds.has(channel.id) || channel.type === 'voice',
+      )
       .map((channel) => ({
         ...channel,
         members: membersByChannel.get(channel.id) || [],

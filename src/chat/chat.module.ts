@@ -2,7 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { ChatController } from './chat.controller';
 import { ProjectsChatController } from './projects-chat.controller';
-import { VoiceController } from './voice.controller';
+import { VoiceChannelController } from './voice.controller';
 import { LivekitWebhookController } from './livekit-webhook.controller';
 import { ChatService } from './chat.service';
 import { ChatAccessService } from './chat-access.service';
@@ -22,7 +22,7 @@ import { StorageModule } from '../storage/storage.module';
   controllers: [
     ChatController,
     ProjectsChatController,
-    VoiceController,
+    VoiceChannelController,
     LivekitWebhookController,
   ],
   providers: [

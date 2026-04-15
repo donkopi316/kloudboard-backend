@@ -21,13 +21,20 @@ ALTER PUBLICATION supabase_realtime ADD TABLE public.voice_participants;
 -- RLS: users can see participants in channels they belong to
 ALTER TABLE public.voice_participants ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY "Users can view voice participants in their channels"
+CREATE POLICY "Project members can view voice participants"
   ON public.voice_participants FOR SELECT
   USING (
     EXISTS (
-      SELECT 1 FROM public.channel_members cm
-      WHERE cm.channel_id = voice_participants.channel_id
-        AND cm.user_id = auth.uid()
+      SELECT 1 FROM public.chat_channels cc
+      JOIN public.project_members pm ON pm.project_id = cc.project_id
+      WHERE cc.id = voice_participants.channel_id
+        AND pm.user_id = auth.uid()
+    )
+    OR EXISTS (
+      SELECT 1 FROM public.chat_channels cc
+      JOIN public.projects p ON p.id = cc.project_id
+      WHERE cc.id = voice_participants.channel_id
+        AND p.user_id = auth.uid()
     )
   );
 
@@ -35,3 +42,8 @@ CREATE POLICY "Service role full access on voice_participants"
   ON public.voice_participants
   USING (auth.role() = 'service_role')
   WITH CHECK (auth.role() = 'service_role');
+
+-- Allow 'voice' as a channel type
+ALTER TABLE public.chat_channels DROP CONSTRAINT IF EXISTS chat_channels_type_check;
+ALTER TABLE public.chat_channels ADD CONSTRAINT chat_channels_type_check
+  CHECK (type = ANY (ARRAY['general'::text, 'channel'::text, 'dm'::text, 'voice'::text]));

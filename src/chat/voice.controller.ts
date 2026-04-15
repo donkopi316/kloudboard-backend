@@ -17,7 +17,7 @@ import { SupabaseService } from '../supabase/supabase.service';
 
 @Controller('api/projects/:projectId/chat/channels/:channelId/voice')
 @UseGuards(SupabaseAuthGuard)
-export class VoiceController {
+export class VoiceChannelController {
   constructor(
     private chatAccessService: ChatAccessService,
     private livekitService: LivekitService,
