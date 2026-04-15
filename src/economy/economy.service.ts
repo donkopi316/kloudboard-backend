@@ -1399,8 +1399,18 @@ export class EconomyService {
           );
         }
       } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        // If Dots no longer recognizes this payout link id, move rows out of link_sent
+        // so we don't retry-and-warn on every payout-lines refresh.
+        if (/payout link does not exist/i.test(message)) {
+          await this.markPayoutLinesAsDeniedByDotsLinkId(
+            linkId,
+            'Payout link no longer exists in Dots. Please re-send payout to generate a new link.',
+          );
+          continue;
+        }
         // eslint-disable-next-line no-console
-        console.warn(`Sync payout link ${linkId} failed:`, e instanceof Error ? e.message : e);
+        console.warn(`Sync payout link ${linkId} failed:`, message);
       }
     }
     return { synced };
