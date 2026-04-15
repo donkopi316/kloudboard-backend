@@ -35,16 +35,57 @@ export class LivekitWebhookController {
         event.room?.name &&
         event.participant?.identity
       ) {
-        // Room name format: voice_{channelId}
-        const channelId = event.room.name.replace('voice_', '');
+        const roomName = event.room.name;
         const userId = event.participant.identity;
-
         const supabase = this.supabaseService.getServiceClient();
-        await supabase
-          .from('voice_participants')
-          .delete()
-          .eq('channel_id', channelId)
-          .eq('user_id', userId);
+
+        if (roomName.startsWith('dm_call_')) {
+          // DM call room: dm_call_{channelId}
+          const channelId = roomName.replace('dm_call_', '');
+
+          await supabase
+            .from('voice_participants')
+            .delete()
+            .eq('channel_id', channelId)
+            .eq('user_id', userId);
+
+          // Check remaining participants in the room
+          const { data: remaining } = await supabase
+            .from('voice_participants')
+            .select('user_id')
+            .eq('channel_id', channelId);
+
+          const remainingCount = remaining?.length ?? 0;
+
+          // If 0 or 1 participants left, end the active call
+          if (remainingCount <= 1) {
+            await supabase
+              .from('dm_calls')
+              .update({
+                status: 'ended',
+                ended_at: new Date().toISOString(),
+              })
+              .eq('channel_id', channelId)
+              .in('status', ['ringing', 'active']);
+
+            // Clean up any remaining participant
+            if (remainingCount === 1) {
+              await supabase
+                .from('voice_participants')
+                .delete()
+                .eq('channel_id', channelId);
+            }
+          }
+        } else {
+          // Regular voice channel: voice_{channelId}
+          const channelId = roomName.replace('voice_', '');
+
+          await supabase
+            .from('voice_participants')
+            .delete()
+            .eq('channel_id', channelId)
+            .eq('user_id', userId);
+        }
       }
 
       return { received: true };
