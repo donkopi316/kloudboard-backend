@@ -9,6 +9,18 @@ export type DepositMethod = 'bank_transfer' | 'card' | 'payout' | 'payout_ledger
 /** Deposit methods that count toward withdrawable balance (excludes ledger-only Dots-settled rows). */
 export const WITHDRAWABLE_DEPOSIT_METHODS: DepositMethod[] = ['bank_transfer', 'card', 'payout'];
 
+/**
+ * Dots deposit errors that indicate server/env misconfiguration (wrong app id, UUID, etc.).
+ * These should be 400 so ops can distinguish from transient 500s.
+ */
+function isDotsDepositConfigurationError(message: string): boolean {
+  if (!message) return false;
+  if (message.includes('Dots deposit requires the app UUID')) return true;
+  if (message.includes('not the publishable key')) return true;
+  if (/invalid uuid/i.test(message)) return true;
+  return false;
+}
+
 export interface CreateDepositParams {
   amountCents: number;
   /** Owner add-funds only; freelancer accrual uses service inserts on `wallet_deposits`. */
@@ -151,6 +163,13 @@ export class WalletService {
       const message = errMessage.includes('Dots deposit failed') ? errMessage : `Deposit failed: ${errMessage}`;
       if (/no payment method registered|payment method.*registered/i.test(errMessage)) {
         throw new BadRequestException(message);
+      }
+      if (isDotsDepositConfigurationError(errMessage)) {
+        throw new BadRequestException(
+          'Dots ACH is misconfigured on the server: set DOTS_APP_ID to your Dots app UUID (Dashboard → App, not pk_dev_/pk_live_). ' +
+            'Set DOTS_ORG_CLIENT_ID and DOTS_ORG_API_KEY for org API access. ' +
+            `Detail: ${message}`,
+        );
       }
       throw new InternalServerErrorException(message);
     }
