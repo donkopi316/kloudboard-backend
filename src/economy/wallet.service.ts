@@ -157,13 +157,21 @@ export class WalletService {
         // Mirror Dots status more closely: only treat explicit "completed" as completed.
         // "created" or "pending" remain pending until a later sync updates them.
         const nextStatus = status === 'completed' ? 'completed' : 'pending';
-        await supabase
+        const { error: updateError } = await supabase
           .from('wallet_deposits')
           .update({
             dots_transfer_id: transferId || null,
             status: nextStatus,
           })
           .eq('id', record.id);
+        if (updateError) {
+          this.logger.error(
+            `Failed to persist wallet deposit status for ${record.id}: ${updateError.message}`,
+          );
+          throw new InternalServerErrorException(
+            `Deposit recorded with Dots but failed to update database: ${updateError.message}`,
+          );
+        }
         record.dots_transfer_id = transferId || null;
         record.status = nextStatus;
       }
@@ -334,7 +342,10 @@ export class WalletService {
             .update({ status: 'completed' })
             .eq('id', record.id);
         } else {
-          const completedStatus = status === 'completed' || status === 'created' ? 'completed' : 'pending';
+          // Match deposit semantics: only explicit "completed" is done. "created"/"pending"
+          // stay pending until a later sync confirms completion — otherwise we'd mark funds
+          // as sent before Dots has actually processed the transfer.
+          const completedStatus = status === 'completed' ? 'completed' : 'pending';
           await supabase
             .from('wallet_withdrawals')
             .update({

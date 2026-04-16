@@ -466,11 +466,19 @@ export class EconomyService {
         if (allIds.length > 0) {
           projectIdsToQuery = [...new Set(allIds)];
         }
-        this.postGenerateRecurring(projectId, userId, accessToken).catch(() => { });
-        this.syncLinkSentPayoutsFromDots(projectId).catch(() => { });
+        this.postGenerateRecurring(projectId, userId, accessToken).catch((err) => {
+          this.logger.error(`postGenerateRecurring failed for ${projectId}: ${err?.message || err}`);
+        });
+        this.syncLinkSentPayoutsFromDots(projectId).catch((err) => {
+          this.logger.error(`syncLinkSentPayoutsFromDots failed for ${projectId}: ${err?.message || err}`);
+        });
       } else {
-        this.postGenerateRecurring(projectId, userId, accessToken).catch(() => { });
-        this.syncLinkSentPayoutsFromDots(projectId).catch(() => { });
+        this.postGenerateRecurring(projectId, userId, accessToken).catch((err) => {
+          this.logger.error(`postGenerateRecurring failed for ${projectId}: ${err?.message || err}`);
+        });
+        this.syncLinkSentPayoutsFromDots(projectId).catch((err) => {
+          this.logger.error(`syncLinkSentPayoutsFromDots failed for ${projectId}: ${err?.message || err}`);
+        });
       }
 
       let query = service.from('payout_lines').select('*');

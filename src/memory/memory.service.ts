@@ -111,6 +111,10 @@ export class MemoryService {
       .delete()
       .eq('id', memoryId);
 
+    if (deleteError) {
+      throw new InternalServerErrorException(`Failed to clear pending memory: ${deleteError.message}`);
+    }
+
     return { success: true };
   }
 
@@ -190,6 +194,10 @@ export class MemoryService {
       .from('pending_memories')
       .delete()
       .in('id', memoryIds);
+
+    if (deleteError) {
+      throw new InternalServerErrorException(`Failed to clear pending memories: ${deleteError.message}`);
+    }
 
     return { success: true, approved: pendingMemories.length };
   }

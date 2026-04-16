@@ -59,10 +59,10 @@ export class StorageService {
       };
 
       (members || []).forEach((member: any) => {
-        const role = member.role_tier || member.role || 'guest';
-        if (role === 'owner' || role === 'Owner') {
+        const role = (member.role_tier || member.role || 'guest').toString().toLowerCase();
+        if (role === 'owner') {
           teamCounts.owners++;
-        } else if (role === 'member' || role === 'Member') {
+        } else if (role === 'member') {
           teamCounts.members++;
         } else {
           teamCounts.guests++;

@@ -238,7 +238,13 @@ export class DocumentsService {
       throw new NotFoundException('Comment not found');
     }
 
-    await serviceClient.from('document_comment_replies').delete().eq('comment_id', commentId);
+    const { error: repliesError } = await serviceClient
+      .from('document_comment_replies')
+      .delete()
+      .eq('comment_id', commentId);
+    if (repliesError) {
+      throw new Error(`Failed to delete comment replies: ${repliesError.message}`);
+    }
     const { error: deleteError } = await serviceClient
       .from('document_comments')
       .delete()

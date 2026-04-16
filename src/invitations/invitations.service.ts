@@ -124,7 +124,7 @@ export class InvitationsService {
       .maybeSingle();
 
     if (existingMemberError) {
-      console.error('Error checking existing member:', existingMemberError);
+      throw new Error(`Failed to check existing membership: ${existingMemberError.message}`);
     }
 
     const { data, error } = await supabase
@@ -195,7 +195,10 @@ export class InvitationsService {
         .insert(memberPayload);
 
       if (teamError) {
-        throw new Error(`Failed to add team member: ${teamError.message}`);
+        const code = (teamError as { code?: string }).code;
+        if (code !== '23505') {
+          throw new Error(`Failed to add team member: ${teamError.message}`);
+        }
       }
 
       // Update Stripe seat count if project owner has PRO subscription

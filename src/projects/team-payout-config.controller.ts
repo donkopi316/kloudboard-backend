@@ -8,6 +8,7 @@ import {
   Request,
   HttpException,
   HttpStatus,
+  ForbiddenException,
 } from '@nestjs/common';
 import { UpdateTeamPayoutConfigDto } from './dto/update-team-payout-config.dto';
 import { SupabaseAuthGuard } from '../auth/guards/supabase-auth.guard';
@@ -23,6 +24,41 @@ export class TeamPayoutConfigController {
     private readonly projectsService: ProjectsService,
   ) { }
 
+  private async assertCanAccessMemberConfig(
+    projectId: string,
+    memberId: string,
+    userId: string,
+  ): Promise<void> {
+    const service = this.supabaseService.getServiceClient();
+    const [{ data: project }, { data: callerMembership }, { data: targetMembership }] =
+      await Promise.all([
+        service.from('projects').select('user_id').eq('id', projectId).single(),
+        service
+          .from('project_members')
+          .select('user_id, role_tier')
+          .eq('project_id', projectId)
+          .eq('user_id', userId)
+          .maybeSingle(),
+        service
+          .from('project_members')
+          .select('user_id')
+          .eq('project_id', projectId)
+          .eq('id', memberId)
+          .maybeSingle(),
+      ]);
+
+    const isOwner = !!project && project.user_id === userId;
+    const callerTier = (callerMembership?.role_tier || '').toString().toLowerCase();
+    const isTrustedMember = callerTier === 'owner' || callerTier === 'member';
+    const isSelf = !!targetMembership && targetMembership.user_id === userId;
+
+    if (!isOwner && !isTrustedMember && !isSelf) {
+      throw new ForbiddenException(
+        'You do not have permission to access this payout config',
+      );
+    }
+  }
+
   @Get()
   async getConfig(
     @Param('projectId') projectId: string,
@@ -31,6 +67,7 @@ export class TeamPayoutConfigController {
   ) {
     const accessToken = extractAccessToken(req);
     await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.assertCanAccessMemberConfig(projectId, memberId, req.user.userId);
     const service = this.supabaseService.getServiceClient();
     const { data: config, error } = await service
       .from('payout_config')
@@ -51,6 +88,7 @@ export class TeamPayoutConfigController {
   ) {
     const accessToken = extractAccessToken(req);
     await this.projectsService.ensureProjectAccess(projectId, req.user.userId, accessToken);
+    await this.assertCanAccessMemberConfig(projectId, memberId, req.user.userId);
     const service = this.supabaseService.getServiceClient();
     const { data: existing } = await service
       .from('payout_config')
