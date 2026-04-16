@@ -1209,7 +1209,7 @@ export class ProjectsService {
         const [{ data: project }, { data: membersData, error: membersError }] = await Promise.all([
           supabase
             .from('projects')
-            .select('user_id')
+            .select('user_id, created_at')
             .eq('id', projectId)
             .single(),
           supabase
@@ -1249,6 +1249,7 @@ export class ProjectsService {
             avatar_url: user?.avatar_url ?? null,
             is_owner: isProjectOwner || !!member.is_owner,
             role_tier: isProjectOwner ? 'owner' : (member.role_tier ?? 'member'),
+            joined_at: member.created_at ?? null,
           };
         });
 
@@ -1265,6 +1266,7 @@ export class ProjectsService {
             avatar_url: ownerUser?.avatar_url ?? null,
             is_owner: true,
             role_tier: 'owner',
+            joined_at: (project as { created_at?: string } | null)?.created_at ?? null,
           });
         }
       } catch (membersError: any) {
