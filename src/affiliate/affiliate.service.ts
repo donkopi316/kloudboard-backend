@@ -30,7 +30,8 @@ export interface EnrollResponse {
 export class AffiliateService {
   private readonly logger = new Logger(AffiliateService.name);
   private readonly apiKey: string | undefined;
-  private readonly baseUrl = 'https://firstpromoter.com/api/v1';
+  private readonly accountId: string | undefined;
+  private readonly baseUrl = 'https://v2.firstpromoter.com/api/v2/company';
   private readonly cache = new Map<string, CachedResult>();
   private readonly CACHE_TTL = 5 * 60 * 1000; // 5 minutes
 
@@ -39,10 +40,11 @@ export class AffiliateService {
     private readonly supabase: SupabaseService,
   ) {
     this.apiKey = this.config.get<string>('FIRSTPROMOTER_API_KEY')?.trim();
+    this.accountId = this.config.get<string>('FIRSTPROMOTER_ACCOUNT_ID')?.trim();
   }
 
   private get enabled(): boolean {
-    return !!this.apiKey;
+    return !!this.apiKey && !!this.accountId;
   }
 
   private readonly NOT_PROMOTER: AffiliateResponse = { isPromoter: false };
@@ -54,16 +56,19 @@ export class AffiliateService {
     }
 
     if (!this.enabled) {
-      this.logger.warn('FirstPromoter API key not configured');
+      this.logger.warn('FirstPromoter API credentials not configured');
       return this.NOT_PROMOTER;
     }
 
     try {
       const res = await fetch(
-        `${this.baseUrl}/promoters/show?promoter_email=${encodeURIComponent(email)}`,
+        `${this.baseUrl}/promoters?email=${encodeURIComponent(email)}`,
         {
           method: 'GET',
-          headers: { 'x-api-key': this.apiKey! },
+          headers: {
+            Authorization: `Bearer ${this.apiKey!}`,
+            'Account-ID': this.accountId!,
+          },
         },
       );
 
@@ -74,7 +79,11 @@ export class AffiliateService {
         return this.cacheAndReturn(email, this.NOT_PROMOTER);
       }
 
-      const promoter = await res.json() as any;
+      const payload = await res.json() as any;
+      const promoter = this.extractPromoter(payload);
+      if (!promoter) {
+        return this.cacheAndReturn(email, this.NOT_PROMOTER);
+      }
 
       const result: AffiliateResponse = {
         isPromoter: true,
@@ -90,7 +99,7 @@ export class AffiliateService {
 
   async enrollPromoter(userId: string, email: string): Promise<EnrollResponse> {
     if (!this.enabled) {
-      this.logger.warn('FirstPromoter API key not configured');
+      this.logger.warn('FirstPromoter API credentials not configured');
       return { error: 'Failed to create promoter' };
     }
 
@@ -113,10 +122,11 @@ export class AffiliateService {
     const lastName = nameParts.slice(1).join(' ') || '';
 
     try {
-      const res = await fetch(`${this.baseUrl}/promoters/create`, {
+      const res = await fetch(`${this.baseUrl}/promoters`, {
         method: 'POST',
         headers: {
-          'x-api-key': this.apiKey!,
+          Authorization: `Bearer ${this.apiKey!}`,
+          'Account-ID': this.accountId!,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -140,7 +150,8 @@ export class AffiliateService {
         return { error: 'Failed to create promoter' };
       }
 
-      const promoter = await res.json() as any;
+      const payload = await res.json() as any;
+      const promoter = this.extractPromoter(payload) || payload;
       const promoterData = this.mapPromoter(promoter);
 
       this.cache.delete(email);
@@ -157,16 +168,20 @@ export class AffiliateService {
 
     try {
       const res = await fetch(
-        `${this.baseUrl}/leads/show?email=${encodeURIComponent(email)}`,
+        `${this.baseUrl}/leads?email=${encodeURIComponent(email)}`,
         {
           method: 'GET',
-          headers: { 'x-api-key': this.apiKey! },
+          headers: {
+            Authorization: `Bearer ${this.apiKey!}`,
+            'Account-ID': this.accountId!,
+          },
         },
       );
 
       if (!res.ok) return { eligible: false };
 
-      const lead = await res.json() as any;
+      const payload = await res.json() as any;
+      const lead = this.extractLead(payload);
       const createdAt = lead?.created_at ? new Date(lead.created_at) : null;
 
       if (!createdAt) return { eligible: false };
@@ -182,15 +197,78 @@ export class AffiliateService {
 
   private mapPromoter(promoter: any): PromoterData {
     const promotion = Array.isArray(promoter.promotions) ? promoter.promotions[0] : null;
+    const revenue = promoter?.revenue || promoter?.stats?.revenue || {};
+    const balance = promoter?.balance || {};
 
     return {
       referral_link: promotion?.referral_link || promoter.referral_link || '',
-      clicks: promoter.visitors_count ?? 0,
-      signups: promoter.leads_count ?? 0,
-      customers: promoter.customers_count ?? 0,
-      commissions_total: promoter.earnings_balance ?? 0,
+      clicks: this.pickFirstNumber(
+        promoter.clicks_count,
+        promoter.visitors_count,
+        promoter.clicks,
+        promoter.stats?.clicks_count,
+        promoter.stats?.visitors_count,
+      ),
+      signups: this.pickFirstNumber(
+        promoter.signups_count,
+        promoter.leads_count,
+        promoter.signups,
+        promoter.stats?.signups_count,
+        promoter.stats?.leads_count,
+      ),
+      customers: this.pickFirstNumber(
+        promoter.customers_count,
+        promoter.customers,
+        promoter.stats?.customers_count,
+      ),
+      commissions_total: this.pickFirstNumber(
+        promoter.commissions_total,
+        promoter.earnings_balance,
+        promoter.earnings_total,
+        revenue.total,
+        revenue.commissions_total,
+        balance.commissions,
+      ),
       currency: promoter.default_currency || 'USD',
     };
+  }
+
+  private extractPromoter(payload: any): any | null {
+    if (!payload) return null;
+    if (Array.isArray(payload)) return payload[0] ?? null;
+    if (payload.promoter) return payload.promoter;
+    if (Array.isArray(payload.promoters)) return payload.promoters[0] ?? null;
+    if (Array.isArray(payload.data)) return payload.data[0] ?? null;
+    if (payload.data && typeof payload.data === 'object') return payload.data;
+    if (payload.id || payload.email || payload.referral_link || payload.promotions) return payload;
+    return null;
+  }
+
+  private extractLead(payload: any): any | null {
+    if (!payload) return null;
+    if (Array.isArray(payload)) return payload[0] ?? null;
+    if (payload.lead) return payload.lead;
+    if (Array.isArray(payload.leads)) return payload.leads[0] ?? null;
+    if (Array.isArray(payload.data)) return payload.data[0] ?? null;
+    if (payload.data && typeof payload.data === 'object') return payload.data;
+    return payload;
+  }
+
+  private pickFirstNumber(...values: unknown[]): number {
+    for (const value of values) {
+      const parsed = this.parseNumber(value);
+      if (parsed !== null) return parsed;
+    }
+    return 0;
+  }
+
+  private parseNumber(value: unknown): number | null {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim().length > 0) {
+      const parsed = Number(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return null;
   }
 
   private cacheAndReturn(email: string, data: AffiliateResponse): AffiliateResponse {
