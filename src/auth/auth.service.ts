@@ -293,6 +293,23 @@ export class AuthService {
     }
   }
 
+  async checkEmailExists(email: string): Promise<{ exists: boolean }> {
+    const service = this.supabaseService.getServiceClient();
+    const { data, error } = await service
+      .from('users')
+      .select('id')
+      .eq('email', email)
+      .maybeSingle();
+
+    if (error) {
+      console.warn('[AUTH SERVICE] checkEmailExists query failed:', error.message);
+      // Don't block signup on lookup failure
+      return { exists: false };
+    }
+
+    return { exists: !!data };
+  }
+
   async syncFullNameToPayoutLines(userId: string, fullName: string): Promise<void> {
     const service = this.supabaseService.getServiceClient();
 

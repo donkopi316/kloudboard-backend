@@ -9,6 +9,14 @@ import { SupabaseAuthGuard } from './guards/supabase-auth.guard';
 export class AuthController {
   constructor(private authService: AuthService) { }
 
+  @Post('check-email')
+  async checkEmail(@Body('email') email: string) {
+    if (!email || typeof email !== 'string') {
+      throw new BadRequestException('email is required');
+    }
+    return this.authService.checkEmailExists(email.trim().toLowerCase());
+  }
+
   @Post('signup')
   async signUp(@Body() signUpDto: SignUpDto): Promise<AuthResponseDto> {
     return this.authService.signUp(signUpDto);
