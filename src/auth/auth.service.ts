@@ -295,19 +295,26 @@ export class AuthService {
 
   async checkEmailExists(email: string): Promise<{ exists: boolean }> {
     const service = this.supabaseService.getServiceClient();
-    const { data, error } = await service
+
+    // Use service role to query auth.users directly via SQL function
+    const { data, error } = await service.rpc('check_email_exists', {
+      lookup_email: email,
+    });
+
+    if (!error && typeof data === 'boolean') {
+      return { exists: data };
+    }
+
+    // Fallback: check public.users table
+    if (error) {
+      console.warn('[AUTH SERVICE] check_email_exists RPC failed:', error.message);
+    }
+    const { data: publicUser } = await service
       .from('users')
       .select('id')
       .eq('email', email)
       .maybeSingle();
-
-    if (error) {
-      console.warn('[AUTH SERVICE] checkEmailExists query failed:', error.message);
-      // Don't block signup on lookup failure
-      return { exists: false };
-    }
-
-    return { exists: !!data };
+    return { exists: !!publicUser };
   }
 
   async syncFullNameToPayoutLines(userId: string, fullName: string): Promise<void> {
