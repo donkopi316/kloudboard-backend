@@ -1033,11 +1033,37 @@ export class VideosController {
       throw new BadRequestException('file_url is required');
     }
     fileUrl = fileUrl.trim();
-    // Node fetch requires an absolute URL; resolve relative URLs against the request origin.
+    // Node fetch requires an absolute URL. Resolve relative paths against the **app** origin (Next),
+    // not the API host — when the browser hits Next and the rewrite proxies to Nest, Host is often
+    // the backend (e.g. localhost:5000), which would 404 for /api/chat/proxy-attachment.
     if (fileUrl.startsWith('/')) {
-      const host = req.headers?.host || 'localhost:5000';
-      const proto = req.headers?.['x-forwarded-proto'] === 'https' ? 'https' : 'http';
-      fileUrl = `${proto}://${host}${fileUrl}`;
+      const forwardedHost = (req.headers?.['x-forwarded-host'] as string)?.split(',')[0]?.trim();
+      const forwardedProtoRaw = (req.headers?.['x-forwarded-proto'] as string)?.split(',')[0]?.trim();
+      const proto =
+        forwardedProtoRaw === 'https' || forwardedProtoRaw === 'http'
+          ? forwardedProtoRaw
+          : req.headers?.['x-forwarded-proto'] === 'https'
+            ? 'https'
+            : 'http';
+
+      if (forwardedHost) {
+        fileUrl = `${proto}://${forwardedHost}${fileUrl}`;
+      } else {
+        const envBase = process.env.FRONTEND_URL || process.env.APP_URL;
+        if (envBase) {
+          try {
+            const base = envBase.match(/^https?:\/\//) ? envBase : `http://${envBase}`;
+            const u = new URL(base);
+            fileUrl = `${u.origin}${fileUrl}`;
+          } catch {
+            const host = req.headers?.host || 'localhost:5000';
+            fileUrl = `${proto}://${host}${fileUrl}`;
+          }
+        } else {
+          const host = req.headers?.host || 'localhost:5000';
+          fileUrl = `${proto}://${host}${fileUrl}`;
+        }
+      }
     }
     try {
       const accessToken = extractAccessToken(req);
